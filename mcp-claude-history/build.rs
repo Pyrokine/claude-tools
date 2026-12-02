@@ -1,5 +1,43 @@
 use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn rust_sources(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            rust_sources(&path, paths)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn source_fingerprint() -> io::Result<String> {
+    let mut paths = ["Cargo.lock", "Cargo.toml", "build.rs"].map(PathBuf::from).to_vec();
+    rust_sources(Path::new("src"), &mut paths)?;
+    paths.sort();
+    let mut hash = 0xcbf29ce484222325u64;
+    for path in paths {
+        let name = path.to_string_lossy().replace('\\', "/");
+        let bytes = fs::read(path)?;
+        // Length prefixes keep file names and contents distinct across file boundaries.
+        for byte in (name.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(name.bytes())
+            .chain((bytes.len() as u64).to_le_bytes())
+            .chain(bytes)
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(format!("fnv1a64:{hash:016x}"))
+}
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).output().ok()?;
@@ -59,4 +97,6 @@ fn main() {
     println!("cargo:rustc-env=MCP_HISTORY_BUILD_DIRTY={dirty}");
     println!("cargo:rustc-env=MCP_HISTORY_BUILD_TARGET={target}");
     println!("cargo:rustc-env=MCP_HISTORY_BUILD_PROFILE={profile}");
+    let fingerprint = source_fingerprint().expect("read History build inputs");
+    println!("cargo:rustc-env=MCP_HISTORY_SOURCE_FINGERPRINT={fingerprint}");
 }

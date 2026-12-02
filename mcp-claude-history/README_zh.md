@@ -4,7 +4,7 @@
 
 Claude Code 对话历史搜索工具
 
-模块版本：2.2.2
+模块版本：2.3.0
 
 会话列表同时显示自定义名称与 UUID，大规模历史检索保留精确匹配数、筛选条件和分页
 
@@ -118,12 +118,11 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 
 ### history_projects
 
-每个项目返回权威 `id`、展示用
-`path`、`path_approximate`、会话数和最后活动时间现存本地路径会根据文件系统还原，保留连字符、下划线、点号和空格无法唯一解析到现存路径时，
-`path`
-使用可读的近似值并返回 `path_approximate=true`；调用其他工具时应使用
-`id`Windows 下现存的盘符路径和 UNC 路径也可作为项目参数，先 canonicalize，再按大小写不敏感规则匹配；多个项目对应同一路径时返回
-`project_ambiguous`
+每个项目返回权威 `id`、用于展示的 `path`、`path_approximate`、会话数和最后活动时间；现存本地路径按文件系统还原，保留连字符、下划线、点号和空格
+
+无法唯一解析到现存路径时，`path` 返回可读近似值，`path_approximate=true`，调用其他工具时使用 `id`
+
+Windows 下可用现存的盘符或 UNC 路径选择项目，匹配时使用规范路径，忽略大小写；固定盘符和普通或扩展 `\\localhost\...` 路径经 Windows 确认为同一目录时匹配同一项目，多个项目匹配时返回 `project_ambiguous`
 
 ### history_sessions
 
@@ -153,6 +152,8 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 | `sessions`                | string   | -                      | 会话 ID（逗号分隔）                                |
 | `sources`                 | string[] | -                      | 最多 128 个精确来源，与 source 互斥                |
 | `output_content`          | string   | preview                | 文件正文 preview 或 full，与 structured 独立       |
+| `export_snapshot`         | string   |                        | 从导出返回的 `next_query` 原样传入，继续导出       |
+| `bounded_lines`           | boolean  | false                  | normal 读到最后一个允许的物理行                    |
 | `release`                 | boolean  | false                  | 使用 cursor 释放 sources 目录                      |
 | `source`                  | string   | -                      | search 或 scan metadata 返回的精确物理来源         |
 | `since`                   | string   | -                      | 起始时间：RFC3339、UTC 日期或 `today`（含边界）    |
@@ -166,7 +167,7 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 | `case_sensitive`          | boolean  | false                  | 区分大小写                                         |
 | `subagents`               | boolean  | false                  | 包含 sidechain 和 remote-agent transcript          |
 | `summary`                 | boolean  | false                  | 在 `stats.summary` 中包含聚合计数                  |
-| `aggregate`               | boolean  | false                  | 仅返回聚合计数，不返回结果行                       |
+| `aggregate`               | boolean  | false                  | 返回聚合计数，响应正文省略结果行                   |
 | `dry_run`                 | boolean  | false                  | 只预览项目、会话和文件，不读取消息正文             |
 | `failed_tool_results`     | boolean  | false                  | 只返回 harness 标记 `is_error=true` 的 tool_result |
 | `tool_payload_errors`     | boolean  | false                  | 只返回 JSON payload 自身报告错误的 tool_result     |
@@ -220,6 +221,9 @@ normal 和 scan 都支持 `source`，CLI 使用 `--source`，原样使用 search
 error 条件必须由同一个 block 同时满足，返回的 tool name、input、result 和 error 字段也来自该 block 及其关联的
 `tool_use_id`
 
+`by_tool` 和 `by_server` 按命中消息计数，每条消息在每个汇总维度最多计一次，无工具筛选时采用第一个工具块，有筛选时采用第一个满足全部条件的工具块
+同一条多工具消息在全量汇总里可归到工具 A，按工具 B 筛选时也可以计入 B
+
 `tools` 中的名称按 OR 匹配，完整名称 `mcp__server__tool`
 绑定同一个工具块的 server 和 tool，短名跨 server 匹配 tool；可以混合本地工具名（如 `Bash`）和完整 MCP 工具名；显式
 `servers` 与 `tools` 按 AND 组合，完整工具名不会增加全局 server 过滤条件 `stats.effective_filters` 和 `next_query`
@@ -253,8 +257,8 @@ scheme 中含冒号的完整凭证及 SignedHeaders 中的分号
 普通文本与 JSON 编码的工具字符串均保留后续诊断、下一条 header 和后续 JSON 字段，普通与 indexed 记录使用相同边界，range
 与凭证相交时返回一个脱敏标记
 
-`auto` 和 `strict` 对 `Cookie:` 与 `Cookie=` 遮蔽完整 header 值，分号和 cookie-pair 内部引号保留在同一值范围
-扫描在实际或 JSON 解码后的 CR/LF、外层字符串边界停止，空 header 保留下一行
+`auto` 和 `strict` 遮蔽文本中的完整 `Cookie` 和 `Set-Cookie` 值，包括 cookie-pair、属性和引号，支持 `:` 与 `=` 两种分隔符
+遮蔽范围到实际或 JSON 解码后的 CR/LF、外层字符串结束处为止，保留下一条 header
 正文、结构化预览、range 与导出使用相同边界
 
 完整 JSON 正文脱敏后仍可按 JSON 解析，包含 tool-result text 中嵌入的 JSON；敏感数字、布尔值、null 和字符串均替换为 JSON 字符串标记，非敏感值保持原类型，range 继续使用原文字符坐标，
@@ -287,24 +291,30 @@ Authorization/Cookie，带引号的 JSON 键和结构化敏感字段仍按完整
 `token=foo(bar)` 无法证明值是代码还是凭证；`off`
 保留原文各消息工具与导出共享这些规则，range 在全文脱敏判定后按原始 Unicode 坐标选取
 
+`auto` 也会保留 `const unsigned token` 声明中的小整数，以及键和值均从循环变量取字段的 `by_key` 字典推导式
+`history_get(view="record")` 保留 assistant 记录 `message.usage` 中标准 token 计数的无符号整数，字符串值与工具输入输出中的同名字段继续按常规规则脱敏
+
 仅在 strict 中判为位置字段的未加引号名称保留双冒号命名空间与日志分隔符，例如 `host::method()` 和
 `ghost_appearance :: description`，`password::value` 等凭证字段、引用字段、`host:::1`
 等三冒号值及独立私有 IP/URL 检查保持原有保护
 
 `output` 接受文件路径或目录，`tmp:relative/path` 写入受控临时目录，`cwd:relative/path`
-持久化到当前工作目录；未加前缀的相对路径也写入受控临时目录；每次导出发布一个目录，包含正文、manifest 和图片；默认给目录名增加唯一后缀；显式文件名
+以 History 进程的工作目录为基准，调用方所在的 Git worktree 不改变这个基准
+未加前缀的相对路径也写入受控临时目录；每次导出发布一个目录，包含正文、manifest 和图片；默认给目录名增加唯一后缀；显式文件名
 `results.jsonl` 对应 `results.export-<唯一后缀>/results.jsonl`，设置 `overwrite=true` 后目标固定为
 `results.export/results.jsonl`；要覆盖某次唯一文件导出，可将返回的正文路径作为 `output`，并设置
 `overwrite=true`；search 的正文路径为 `output.results`，其他工具为 `output.content`；它们与 `output.manifest`、提供的
 `output_path` 都是实际路径；将带归属标记的旧导出目录作为 `output`，并指定 `overwrite=true`（CLI 为
-`--overwrite`）即可替换该目录，目录名带点时同样保持目标位置，无关目录不接受覆盖；文件在目标目录同级暂存并同步后发布；覆盖过程被中断时，下次使用
-`overwrite=true` 会恢复目录；其他进程留下的恢复记录须超过 30 秒，且能确认原进程已退出，否则返回
+`--overwrite`）即可替换该目录，目录名带点时同样保持目标位置，无关目录不接受覆盖
+search 校验输出文件扩展名，get 校验字符范围，通过后才创建或恢复导出；临时导出才会初始化临时会话
+文件在目标目录同级暂存并同步后发布；检查恢复记录期间目标目录重新出现时，覆盖请求仍按目录处理该路径；覆盖中断后，可用 `overwrite=true` 恢复带归属标记的目录，包括名称带点的目录
+其他进程留下的恢复记录须超过 30 秒，且能确认原进程已退出，否则返回
 `output_busy`；新目录尚未发布则恢复旧目录，已确认发布则保留新目录并清理旧备份；状态无法确认时返回
 `output_restore_failed`，不删除两个目录；Windows 输出路径拒绝 ADS、保留设备名、非法字符和末尾空格或点号；私有 ACL 创建或校验失败返回
 `privacy_not_enforced_on_windows`；MCP 服务启动或首次使用临时输出时，只清理归属标记匹配、超过 24 小时且原进程已退出的临时会话，旧版目录、无标记目录及
 `cwd:` 输出保留；成功导出到 `tmp:` 后，响应的 `output.retention` 给出清理条件；`cwd:`
 响应不带该字段；每次临时会话最多 256 项、128
-MiB 绝对 output 路径须解析到当前工作目录或受控临时会话内，已有 symlink 的真实目标在 `..`
+MiB，绝对 `output` 路径须解析到 History 进程的工作目录或受控临时会话内，已有 symlink 的真实目标在 `..`
 之前解析，末尾目录尚不存在时也使用相同规则，相对路径继续拒绝 `..` 组件
 
 发布前同步已存在的正文与 manifest，保留文件内容并要求文件已经存在，Windows 文件同步使用可写句柄，同步失败时返回错误，清理未发布的暂存目录并保留原
@@ -342,11 +352,14 @@ normal 保留时间排序、UUID 去重、regex 和 slice，收集到 50,000 个
 Rust regex 不支持 look-around 和 backreference
 normal 与 scan 完整验证 JSON，跳过缓存正文和未知外层字段的内存构造；文件名 pattern 仍匹配消息正文，时间、类型、工具归因和脱敏规则保持，精确选择物理文件使用 `source`
 重复的同名外层字段沿用最后值；`user` 和 `assistant` 记录必须带 `message`，显式 `null` 有效
-normal 的时间或行范围筛选仍完整校验范围外记录，保留工具关联，全文匹配只处理范围内记录
+`lines_scanned` 统计读取的 JSONL 物理行，`records_in_scope` 统计行号和时间范围内、类型和正文筛选前的有效可查询记录，`total_matches` 统计实际命中
+normal 默认校验整个来源；`bounded_lines=true`（CLI 为 `--bounded-lines`）读到 `lines` 排除后最后一个允许的物理行，例如 `lines="1-100,!91-100"` 读到第 90 行
+停止行之前的记录仍用于工具关联，包括被筛选范围排除的行；时间戳可乱序，仅设置日期时仍需读取文件
+用精确 `source` 限制物理来源，来源较多时用 `mode="sources"` 配合分组 scan 分批读取
 
 被 `max_total` 缩减的 metadata 在 `stats.metadata_dimensions` 中按字段列出，例如 `coverage.searched_files` 和
-`summary.by_tool` 每个受影响维度返回 `total`、`returned`、`omitted`，被删为空数组不表示真实零分布 `response_too_large`
-报告所需字节数，能够恢复时提供 `next_query` 或精确 `history_get` 指针，续查保留返回的过滤条件
+`summary.by_tool`，每个受影响维度返回 `total`、`returned`、`omitted`，被删为空数组不表示真实零分布
+只缩减元数据时，命中结果的完整状态保持不变；`response_too_large` 报告所需字节数，能够恢复时提供 `next_query` 或精确 `history_get` 指针，续查保留返回的过滤条件
 
 `structured=preview` 限制结构化 tool 字段，`original_bytes` 是完整脱敏 JSON 在 preview 截断前的 UTF-8 字节数 `get`
 指针保留完整 ref、project、source、view、原始 block 下标和 redaction 模式 normal 默认 `full`，scan 默认 `preview`；显式
@@ -356,10 +369,16 @@ normal 的时间或行范围筛选仍完整校验范围外记录，保留工具�
 
 `output_content=preview` 保持原有单条正文预览上限，传入 `output_content=full` 和 `output` 导出完整脱敏正文
 `max_content`、`max_content_tool_result` 仍控制对话预览及结构化 preview，`structured`
-独立选择完整工具 JSON 或带精确 get 指针的预览排序阶段保存有界来源与记录位置，写入阶段重新验证来源，流式脱敏并转义 JSON
-每次最多 20,000 条、16
-MiB，容量停止在上一条完整 JSONL 边界；来源变化、取消或写入失败时终止发布 manifest 分别报告
-`record_set_complete`、`content_complete` 与 `output_content`，`unexported_range` 是排序命中集合中的绝对半开范围
+独立选择完整工具 JSON 或带精确 get 指针的预览，排序阶段保存记录位置，写入时逐条生成正文
+`aggregate=true` 时，响应与 manifest 返回所有已收集命中的聚合计数，导出正文仍写入选中的行
+
+每个导出包最多 20,000 条、16 MiB，停在完整 JSONL 行末；已得到完整排序结果且写出至少一条时，达到条数或字节上限会返回 `next_query`
+续读时保留返回的筛选条件、范围和 `export_snapshot`（CLI 为 `--export-snapshot`），写入新的导出包
+续读校验已扫描的来源内容、命中顺序和剩余范围；内容、筛选条件或范围变化，或已选精确来源消失时，返回 `source_changed`，不发布新分段
+
+首条超过字节上限时，`output.blocked_record` 提供精确的 `history_get` 查询，指向正文或导致超限的原始 `tool_input`、`tool_result` 块
+达到脱敏上限时保留之前已写入的完整行，报告 `redaction_index_limit` 和未写入范围，不返回 `next_query`；取消或写入失败时终止发布
+manifest 分别报告 `record_set_complete`、`content_complete` 与绝对半开范围 `unexported_range`；扫描缺口设置 `unexported_range_exact=false`，此时用更小的来源组或逐批 scan 读取
 
 #### 来源目录与分组扫描
 
@@ -394,8 +413,8 @@ CLI `search --mode sources` 输出目录页，`search --mode scan --grouped`
 scan 按确定的文件和物理行顺序返回，保留重复 UUID 的来源，冻结筛选、时间边界和来源字节边界；追加后缀不计入快照，文件替换、截短和检测到的来源变化明确失败；空结果页仍可推进，继续读取至
 `scan_complete=true` 且 `has_more=false`
 
-`scan_bytes` 包括索引和投影等处理读取，因此能够大于文件的唯一来源字节数，`scan_ms`
-限制单批主动处理时间；scan 拒绝 regex、slice、非零 offset、output 和 dry_run；响应分别返回 `scan_id`、累计
+行扫描、索引和正文投影共用单批 `scan_bytes`，长行可跨批次处理，累计 `stats.bytes_processed` 包含重复读取，数值可超过来源文件的字节数
+`scan_ms` 限制单批主动处理时间；scan 拒绝 regex、slice、非零 offset、output 和 dry_run；响应分别返回 `scan_id`、累计
 `stats`、`scan_complete`、`counts_exact` 和 `attribution_complete`
 完整 coverage、有效筛选、summary 桶、warning 和归因记录通过 `history_scan_metadata`
 读取；非法 UTF-8 和损坏 JSON，包括损坏超大记录，计入
@@ -406,7 +425,9 @@ KiB 被拒绝，普通、引用、Unicode 和嵌套 JSON 转义字段沿用现�
 KiB 解码后 UTF-8 索引限制
 
 普通搜索与索引扫描跳过内部元数据，包括没有消息 UUID 的 `api-request-blob` 缓存记录，这些记录仍可通过
-`history_get(view="record")` 读取，损坏 JSON、非法 UTF-8 和缺少必填字段的对话消息继续报告诊断
+`history_get(view="record")` 读取；带字符串 `prompt` 的 `queued_command` 附件和带字符串 `content` 的 `enqueue` 记录可以用 `types="other"` 搜索正文
+两类队列记录保留物理来源和行号，没有 UUID 时也能作为 `history_context` 锚点，记录类型固定为 `other`
+损坏 JSON、非法 UTF-8 和缺少必填字段的对话消息继续报告诊断
 
 冻结来源名称保存在私有目录中，每次扫描最多 128 MiB，长路径不再重复占用 metadata 内存；coverage 分页完整还原 project、session 和 source，32 MiB 诊断 metadata 配额保持有效，
 扫描释放、过期、取消或进程正常退出时清理目录
@@ -414,8 +435,9 @@ KiB 解码后 UTF-8 索引限制
 normal 在 `stats.metadata_dimensions` 中说明 coverage 条目的省略情况，`stats.total_matches_exact` 继续说明命中计数的精确性，每条返回结果保留自己的精确
 `source`，已定位来源后传入 `source` 可将后续查询限定到该物理文件，`max_total` 仍覆盖包含 metadata 的完整响应
 
-normal 与 scan 在所选项目和 subagents 范围内校验 `sessions`，不存在时返回 `session_not_found`；来源有歧义时返回 `session_ambiguous` 和至多两个精确候选，
-更多候选时标记 `sources_truncated=true`，使用 `source` 选择一份，或通过 `sources` 显式选择多份
+normal 与 scan 在所选项目和 subagents 范围内校验 `sessions`，不存在时返回 `session_not_found`，附 `available.missing_sessions` 和 `available.matched_sessions`，后者可用于查询已匹配的子集
+来源有歧义时返回 `session_ambiguous` 和至多两个精确候选，更多候选时标记 `sources_truncated=true`，使用 `source` 选择一份，或通过 `sources` 显式选择多份
+选择多个会话时，MCP 使用逗号分隔的 `sessions="abcdef01,23456789"`，CLI 重复传参：`--sessions abcdef01 --sessions 23456789`
 
 cursor 绑定当前 MCP 实例，按相同预算重试最近成功请求时原样重放改变重放预算、冻结筛选，使用旧 cursor
 或其他实例都会返回明确错误单条记录无法容纳时保留该记录，
@@ -456,6 +478,11 @@ CLI `search --mode scan` 在一个进程中驱动全部批次，先输出 NDJSON
 | `overwrite` | bool   | 覆盖已存在且带归属标记的导出目录                                                  |
 | `project`   | string | 项目 ID                                                                           |
 | `redaction` | string | `auto`、`strict` 或 `off`，默认 `auto`                                            |
+
+`output="cwd:relative/path"` 按 History 进程的工作目录解析；向其他 worktree 导出时，可使用允许范围内的绝对路径，或用
+`tmp:` 导出后查看 `output.content` 返回的实际路径
+
+同一 History 进程重复读取未变化的来源时，可复用近期的行位置；发现来源变化时，从文件开头重新定位请求的行
 
 直接返回过大时会返回 `content_too_large`，包含 `content_size`、`valid_range`、`parsed_range`、`head`、`tail`、
 `range_suggestion` 和
@@ -559,10 +586,10 @@ object，trace 导出使用同一份脱敏 preview未设置 `until_type` 或 `un
 
 ### history_build_info
 
-返回当前运行二进制的 package
-version、commit、target、profile、UTC 构建时间、dirty 状态和构建身份是否可复现，本地 dirty 构建不会标记为可复现，CLI 对应命令为
-`mcp-claude-history build-info`，CLI 还支持 `mcp-claude-history --version` MCP redaction schema 列出
-`auto`、`strict`、`off`，旧参数 `none` 和 `raw` 仍按 `off` 解析
+返回当前运行二进制的包版本、commit、target、profile、UTC 构建时间、dirty 状态和构建身份是否可复现
+`source_fingerprint` 根据模块的 Rust 源码、构建脚本、Cargo manifest 和 lockfile 的文件内容生成，可区分同一 commit 的本地改动
+CLI 对应命令为 `mcp-claude-history build-info`，也支持 `mcp-claude-history --version`
+MCP redaction schema 列出 `auto`、`strict`、`off`，旧参数 `none` 和 `raw` 仍按 `off` 解析
 
 ## 使用示例
 

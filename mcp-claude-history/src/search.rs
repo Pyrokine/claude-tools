@@ -11,8 +11,10 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn compare_results(a: &SearchResult, b: &SearchResult) -> std::cmp::Ordering {
@@ -44,6 +46,7 @@ pub struct SearchParams {
     pub servers: Vec<String>,
     pub tools: Vec<String>,
     pub lines: Vec<Range>,
+    pub bounded_lines: bool,
     pub use_regex: bool,
     pub case_sensitive: bool,
     pub offset: usize,
@@ -63,6 +66,7 @@ pub struct SearchParams {
     pub warnings: Vec<String>,
     pub output: Option<String>,
     pub output_format: Option<String>,
+    pub export_snapshot: Option<String>,
     pub overwrite: bool,
     /// 是否包含 agent 子会话（默认 false）
     pub subagents: bool,
@@ -86,6 +90,7 @@ impl Default for SearchParams {
             servers: Vec::new(),
             tools: Vec::new(),
             lines: Vec::new(),
+            bounded_lines: false,
             use_regex: false,
             case_sensitive: false,
             offset: 0,
@@ -104,6 +109,7 @@ impl Default for SearchParams {
             warnings: Vec::new(),
             output: None,
             output_format: None,
+            export_snapshot: None,
             overwrite: false,
             subagents: false,
             structured: None,
@@ -125,14 +131,42 @@ pub const MAX_CONTENT_LIMIT: usize = 1_000_000;
 pub const MIN_TOTAL_LIMIT: usize = 512;
 pub const MAX_TOTAL_LIMIT: usize = 10_000_000;
 
+#[derive(Default)]
+pub(crate) struct SearchScopeCounts {
+    pub records_in_scope: usize,
+    pub invalid_timestamps: usize,
+}
+
+impl SearchScopeCounts {
+    fn observe(&mut self, time_match: TimeRangeMatch) -> bool {
+        match time_match {
+            TimeRangeMatch::Matches => {
+                self.records_in_scope += 1;
+                true
+            }
+            TimeRangeMatch::UnparseableTimestamp => {
+                self.invalid_timestamps += 1;
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+struct ExportSourceSnapshot {
+    metadata: Arc<std::fs::Metadata>,
+    fingerprint: u64,
+}
+
 struct FileSearchResult {
     lines_scanned: usize,
+    scope: SearchScopeCounts,
+    snapshot: Option<ExportSourceSnapshot>,
     results: Vec<SearchResult>,
     truncated: bool,
     read_errors: usize,
     parse_errors: usize,
     metadata_parse_errors: usize,
-    invalid_timestamps: usize,
     metadata_issues: Vec<String>,
     attribution_issues: Vec<String>,
     result_bytes: usize,
@@ -252,7 +286,9 @@ pub(crate) struct SearchInputs {
 struct SearchCollection {
     files_scanned: usize,
     lines_scanned: usize,
+    records_in_scope: usize,
     invalid_timestamps: usize,
+    snapshots: Vec<Option<ExportSourceSnapshot>>,
     results: Vec<SearchResult>,
     incomplete_reasons: Vec<String>,
     attribution_issues: Vec<String>,
@@ -338,6 +374,20 @@ fn validate_search_params(params: &SearchParams) -> Result<(), ErrorResponse> {
     {
         return Err(invalid_arguments("structured 仅支持 preview 或 full"));
     }
+    if let Some(snapshot) = &params.export_snapshot
+        && (params.output.is_none()
+            || params.dry_run
+            || !snapshot
+                .strip_prefix("v1:")
+                .is_some_and(|value| value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    {
+        return Err(invalid_arguments(
+            "export_snapshot 仅接受导出续读返回的 v1 标识，并要求实际 output",
+        ));
+    }
+    if params.bounded_lines && last_search_line(&params.lines) == usize::MAX {
+        return Err(invalid_arguments("bounded_lines=true 需要有结束行的 lines 范围"));
+    }
     if params.overwrite && params.output.is_none() {
         return Err(invalid_arguments("overwrite=true 需要 output"));
     }
@@ -395,7 +445,7 @@ pub(crate) fn prepare_search_inputs(config: &Config, params: &SearchParams) -> R
     let (project_dirs, mut files) = if params.source.is_some() || !params.sources.is_empty() {
         let sources = params.source.iter().chain(&params.sources);
         let files = sources
-            .map(|source| crate::session_files::resolve_exact_source(config, source))
+            .map(|source| crate::session_files::resolve_exact_source(config, source, params.export_snapshot.is_some()))
             .collect::<Result<Vec<_>, _>>()?;
         let project_dirs = if params.projects.is_empty() && !params.all_projects {
             files
@@ -502,6 +552,7 @@ fn build_dry_run_response(
         stats: SearchStats {
             files_scanned: 0,
             lines_scanned: 0,
+            records_in_scope: 0,
             skipped_invalid_timestamps: 0,
             total_matches: 0,
             returned_count: 0,
@@ -541,6 +592,7 @@ fn collect_search_results(
     let mut results = Vec::new();
     let mut files_scanned = 0;
     let mut lines_scanned = 0;
+    let mut records_in_scope = 0;
     let mut incomplete_reasons = Vec::new();
     let mut attribution_issues = Vec::new();
     let mut read_errors = 0usize;
@@ -549,6 +601,7 @@ fn collect_search_results(
     let mut invalid_timestamps = 0usize;
     let mut oversized_lines = 0usize;
     let mut remaining_bytes = MAX_SEARCH_RESULTS_BYTES;
+    let mut snapshots = Vec::new();
 
     for (project_id, session_id, path) in files {
         crate::record_reader::check_work()?;
@@ -577,7 +630,8 @@ fn collect_search_results(
         read_errors += file_result.read_errors;
         parse_errors += file_result.parse_errors;
         metadata_parse_errors += file_result.metadata_parse_errors;
-        invalid_timestamps += file_result.invalid_timestamps;
+        invalid_timestamps += file_result.scope.invalid_timestamps;
+        records_in_scope += file_result.scope.records_in_scope;
         for issue in file_result.metadata_issues {
             push_unique(&mut incomplete_reasons, issue);
         }
@@ -585,6 +639,9 @@ fn collect_search_results(
             push_unique(&mut attribution_issues, issue);
         }
         results.extend(file_result.results);
+        if params.output.is_some() {
+            snapshots.push(file_result.snapshot);
+        }
         if remaining_bytes == 0 || file_result.memory_capped {
             push_unique(&mut incomplete_reasons, "result_memory_cap");
             break;
@@ -627,7 +684,9 @@ fn collect_search_results(
     Ok(SearchCollection {
         files_scanned,
         lines_scanned,
+        records_in_scope,
         invalid_timestamps,
+        snapshots,
         results,
         incomplete_reasons,
         attribution_issues,
@@ -730,6 +789,7 @@ fn build_search_response(
         stats: SearchStats {
             files_scanned: collection.files_scanned,
             lines_scanned: collection.lines_scanned,
+            records_in_scope: collection.records_in_scope,
             skipped_invalid_timestamps: collection.invalid_timestamps,
             total_matches,
             returned_count,
@@ -1080,6 +1140,16 @@ fn apply_response_budget(
         return Ok(response);
     }
 
+    push_unique(&mut response.limits_applied, "max_total");
+    let mut estimated = update_serialized_size(&mut response)?;
+    trim_response_metadata(&mut response, &mut estimated, max_total)?;
+    if update_serialized_size(&mut response)? <= max_total {
+        return Ok(response);
+    }
+    if response.results.is_empty() {
+        return Err(response_too_large_error(&response, max_total, continuation_query));
+    }
+
     mark_budget_limit(&mut response);
     let original_has_more = response.has_more;
     let mut row_sizes = response
@@ -1226,12 +1296,22 @@ pub(crate) fn ensure_session_filters_unambiguous(
             }
         }
     }
-    for (filter, (matches, truncated)) in sessions.iter().zip(candidates) {
+    for (filter, (matches, truncated)) in sessions.iter().zip(&candidates) {
         if matches.is_empty() {
+            let with_count = |predicate: fn(usize) -> bool| {
+                sessions
+                    .iter()
+                    .zip(&candidates)
+                    .filter_map(|(session, (matches, _))| predicate(matches.len()).then_some(session))
+                    .collect::<Vec<_>>()
+            };
             return Err(ErrorResponse {
                 error: "session_not_found".to_string(),
                 message: format!("找不到 session 过滤条件: {filter}"),
-                available: None,
+                available: Some(json!({
+                    "missing_sessions": with_count(|count| count == 0),
+                    "matched_sessions": with_count(|count| count == 1),
+                })),
             });
         }
         if matches.len() > 1 {
@@ -1274,6 +1354,9 @@ pub(crate) fn build_next_query(params: &SearchParams, next_offset: usize) -> ser
     }
     if let Some(format) = &params.output_format {
         query.insert("output_format".to_string(), serde_json::json!(format));
+    }
+    if let Some(snapshot) = &params.export_snapshot {
+        query.insert("export_snapshot".to_string(), json!(snapshot));
     }
     if params.overwrite {
         query.insert("overwrite".to_string(), serde_json::json!(true));
@@ -1325,6 +1408,9 @@ pub(crate) fn build_next_query(params: &SearchParams, next_offset: usize) -> ser
             "lines".to_string(),
             serde_json::Value::String(format_line_ranges(&params.lines)),
         );
+    }
+    if params.bounded_lines {
+        query.insert("bounded_lines".to_string(), json!(true));
     }
     if params.use_regex {
         query.insert("regex".to_string(), serde_json::Value::Bool(true));
@@ -1461,16 +1547,12 @@ fn build_summary(results: &[SearchResult]) -> Result<SearchSummary, ErrorRespons
     })
 }
 
-fn resolve_search_output_paths(raw_output: &str) -> Result<ResolvedOutputFiles, ErrorResponse> {
-    let path = raw_output
-        .strip_prefix("tmp:")
-        .or_else(|| raw_output.strip_prefix("cwd:"))
-        .unwrap_or(raw_output);
-    let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
-    if extension.is_some_and(|ext| ext != "jsonl") {
+fn resolve_search_output_paths(raw_output: &str, overwrite: bool) -> Result<ResolvedOutputFiles, ErrorResponse> {
+    let resolved = resolve_output_files(raw_output, "search-results.jsonl", "search-manifest.json", overwrite)?;
+    if resolved.explicit_file && resolved.content.extension().is_none_or(|ext| ext != "jsonl") {
         return Err(invalid_arguments("search output 文件扩展名必须是 .jsonl"));
     }
-    resolve_output_files(raw_output, "search-results.jsonl", "search-manifest.json")
+    Ok(resolved)
 }
 
 #[derive(Default)]
@@ -1590,6 +1672,9 @@ struct SearchManifestContext<'a> {
     output_content: &'a str,
     selected_start: usize,
     selected_count: usize,
+    total_matches_exact: bool,
+    export_snapshot: Option<&'a str>,
+    blocked_record: Option<serde_json::Value>,
 }
 
 fn write_search_manifest(ctx: SearchManifestContext<'_>) -> Result<SearchOutputInfo, ErrorResponse> {
@@ -1620,12 +1705,16 @@ fn write_search_manifest(ctx: SearchManifestContext<'_>) -> Result<SearchOutputI
         "complete": ctx.complete,
         "content_truncated_count": ctx.content_truncated_count,
         "record_set_complete": ctx.complete,
+        "total_matches_exact": ctx.total_matches_exact,
         "content_complete": ctx.content_truncated_count == 0,
         "output_content": ctx.output_content,
         "unexported_range": {
             "start": ctx.selected_start + ctx.written_count,
             "end": ctx.selected_start + ctx.selected_count
         },
+        "unexported_range_exact": ctx.total_matches_exact,
+        "export_snapshot": ctx.export_snapshot,
+        "blocked_record": ctx.blocked_record,
         "redacted_count": ctx.redacted_count,
         "bytes": ctx.bytes,
         "lines": ctx.written_count,
@@ -1663,6 +1752,7 @@ fn write_search_manifest(ctx: SearchManifestContext<'_>) -> Result<SearchOutputI
         bytes: ctx.bytes,
         lines: ctx.written_count,
         cap_reasons: ctx.incomplete_reasons.to_vec(),
+        blocked_record: ctx.blocked_record,
         redaction,
         retention: None,
     })
@@ -1743,6 +1833,7 @@ fn search_aggregate_streaming(
     let mut seen_uuids = HashSet::new();
     let mut files_scanned = 0;
     let mut lines_scanned = 0;
+    let mut records_in_scope = 0;
     let mut total_matches = 0;
     let mut incomplete_reasons = Vec::new();
     let mut attribution_issues = Vec::new();
@@ -1790,7 +1881,8 @@ fn search_aggregate_streaming(
         read_errors += stats.read_errors;
         parse_errors += stats.parse_errors;
         metadata_parse_errors += stats.metadata_parse_errors;
-        invalid_timestamps += stats.invalid_timestamps;
+        invalid_timestamps += stats.scope.invalid_timestamps;
+        records_in_scope += stats.scope.records_in_scope;
         for issue in stats.metadata_issues {
             push_unique(&mut incomplete_reasons, issue);
         }
@@ -1828,6 +1920,7 @@ fn search_aggregate_streaming(
         stats: SearchStats {
             files_scanned,
             lines_scanned,
+            records_in_scope,
             skipped_invalid_timestamps: invalid_timestamps,
             total_matches,
             returned_count: 0,
@@ -1858,27 +1951,211 @@ fn search_aggregate_streaming(
     })
 }
 
+fn open_export_snapshot(path: &Path, expected: &std::fs::Metadata) -> Result<std::fs::File, ErrorResponse> {
+    let file = crate::session_files::open_session_file(path)
+        .map_err(|error| reader_error("source_changed", format!("{}: {error}", path.display())))?;
+    let actual = file
+        .metadata()
+        .map_err(|error| reader_error("source_changed", error.to_string()))?;
+    #[cfg(unix)]
+    let modified_in_place = {
+        use std::os::unix::fs::MetadataExt;
+        (actual.ctime(), actual.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let modified_in_place = false;
+    if modified_in_place || actual.len() != expected.len() || !crate::session_files::matches_snapshot(expected, &actual)
+    {
+        return Err(reader_error(
+            "source_changed",
+            format!("{} 在导出期间发生变化，未发布导出", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 fn validate_export_source(result: &SearchResult) -> Result<std::fs::File, ErrorResponse> {
     let (_, expected) = result
         .locator
         .as_ref()
-        .ok_or_else(|| reader_error("source_changed", "全文导出缺少来源定位"))?;
+        .ok_or_else(|| reader_error("source_changed", "导出缺少来源定位"))?;
     let path = result
         .source
         .as_deref()
-        .ok_or_else(|| reader_error("source_changed", "全文导出缺少来源"))?;
-    let file = crate::session_files::open_session_file(Path::new(path))
-        .map_err(|error| reader_error("source_changed", format!("{path}: {error}")))?;
-    let actual = file
-        .metadata()
-        .map_err(|error| reader_error("source_changed", error.to_string()))?;
-    if actual.len() != expected.len() || !crate::session_files::matches_snapshot(expected, &actual) {
-        return Err(reader_error(
-            "source_changed",
-            format!("{path} 在排序后发生变化，未发布全文导出"),
-        ));
+        .ok_or_else(|| reader_error("source_changed", "导出缺少来源"))?;
+    open_export_snapshot(Path::new(path), expected)
+}
+
+fn indexed_tool_view(
+    indexed: &crate::record_reader::IndexedRecord,
+    file: std::fs::File,
+    span: SourceSpan,
+    block: usize,
+) -> Result<(&'static str, &'static str), ErrorResponse> {
+    let record = indexed.association_record(file, span, false)?;
+    match record
+        .message
+        .as_ref()
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|content| content.get(block))
+        .and_then(|item| item.get("type"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("tool_use") => Ok(("tool_input", "tool_input_redacted")),
+        Some("tool_result") => Ok(("tool_result", "tool_result_redacted")),
+        _ => Err(reader_error("block_not_found", "选中的原始 content 下标不是工具块")),
     }
-    Ok(file)
+}
+
+fn render_export_row(result: &mut SearchResult, params: &SearchParams) -> Result<(), ErrorResponse> {
+    crate::record_reader::check_work()?;
+    let mut file = validate_export_source(result)?;
+    let span = result.locator.as_ref().expect("validated locator").0;
+    let length = span.end - span.start;
+    if length <= MAX_JSONL_LINE_BYTES as u64 {
+        let mut bytes = vec![0; length as usize];
+        file.seek(SeekFrom::Start(span.start))
+            .and_then(|_| file.read_exact(&mut bytes))
+            .map_err(|error| reader_error("io_error", error.to_string()))?;
+        crate::record_reader::account_work(bytes.len())?;
+        let raw = std::str::from_utf8(&bytes).map_err(|_| reader_error("invalid_utf8", "JSONL UTF-8 无效"))?;
+        let record = parse_message_record(raw, None)
+            .ok()
+            .flatten()
+            .filter(|record| record.uuid == result.uuid && record.timestamp == result.timestamp)
+            .ok_or_else(|| reader_error("source_changed", "来源记录与排序定位不一致"))?;
+        let blocks = if result.block.is_some() {
+            ToolAssociationTracker::default().observe_record(&record, false)
+        } else {
+            Vec::new()
+        };
+        let block = blocks.iter().find(|block| Some(block.block_index) == result.block);
+        if result.block.is_some() && block.is_none() {
+            return Err(reader_error("source_changed", "来源工具块与排序定位不一致"));
+        }
+        let (content, images) = extract_and_replace_images(&record);
+        render_small_search_result(result, &content, images, block, params)?;
+    } else {
+        let open = || {
+            file.try_clone()
+                .map_err(|error| reader_error("io_error", error.to_string()))
+        };
+        let indexed = index_record(open()?, span, true)?;
+        if indexed
+            .metadata
+            .as_ref()
+            .is_none_or(|record| record.uuid != result.uuid || record.timestamp != result.timestamp)
+        {
+            return Err(reader_error("source_changed", "来源记录与排序定位不一致"));
+        }
+        let projection = indexed.projection(open()?, span, "content", None)?;
+        render_indexed_search_result(result, projection, &indexed, open, span, params)?;
+    }
+    if params.output_content == "full" {
+        result.content.clear();
+        result.truncated = false;
+    } else {
+        let maximum = if result.subtype == "tool_result" {
+            params.max_content_tool_result
+        } else {
+            params.max_content
+        };
+        let (content, truncated) = truncate_around_match(&result.content, result.match_pos, maximum);
+        result.content = content;
+        result.truncated |= truncated;
+    }
+    Ok(())
+}
+
+fn export_fingerprint(
+    params: &SearchParams,
+    files: &[SearchFile],
+    collection: &SearchCollection,
+) -> Result<Option<u64>, ErrorResponse> {
+    if !collection.incomplete_reasons.is_empty() || collection.snapshots.len() != files.len() {
+        return Ok(None);
+    }
+    let mut hash = DefaultHasher::new();
+    // Bind the normalized remaining range separately from the source and match set.
+    let mut query = build_next_query(params, 0);
+    let query = query.as_object_mut().expect("search query object");
+    for field in [
+        "output",
+        "overwrite",
+        "offset",
+        "limit",
+        "slice",
+        "max_total",
+        "export_snapshot",
+    ] {
+        query.remove(field);
+    }
+    serde_json::to_string(query)
+        .map_err(|error| reader_error("serialize_error", error.to_string()))?
+        .hash(&mut hash);
+    for (identity, snapshot) in files.iter().zip(&collection.snapshots) {
+        crate::record_reader::check_work()?;
+        let Some(ExportSourceSnapshot { metadata, fingerprint }) = snapshot else {
+            return Ok(None);
+        };
+        let Ok(modified) = metadata.modified() else {
+            return Ok(None);
+        };
+        identity.hash(&mut hash);
+        metadata.len().hash(&mut hash);
+        modified.hash(&mut hash);
+        fingerprint.hash(&mut hash);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()).hash(&mut hash);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            metadata.creation_time().hash(&mut hash);
+        }
+    }
+    collection.results.len().hash(&mut hash);
+    for result in &collection.results {
+        crate::record_reader::check_work()?;
+        let span = result.locator.as_ref().map(|(span, _)| (span.start, span.end));
+        (&result.source, result.line, &result.uuid, result.block, span).hash(&mut hash);
+    }
+    Ok(Some(hash.finish()))
+}
+
+fn export_snapshot_id(fingerprint: u64, range: std::ops::Range<usize>) -> String {
+    let mut hash = DefaultHasher::new();
+    (fingerprint, range.start, range.end).hash(&mut hash);
+    format!("v1:{:016x}", hash.finish())
+}
+
+fn export_next_query(params: &SearchParams, fingerprint: u64, next: usize, end: usize) -> serde_json::Value {
+    let mut query = build_next_query(params, next);
+    query["export_snapshot"] = json!(export_snapshot_id(fingerprint, next..end));
+    let fields = query.as_object_mut().expect("search query object");
+    fields.remove("overwrite");
+    if params.slice.is_some() {
+        fields.insert("slice".to_string(), json!(format!("[{next}:{end}]")));
+    } else if params.limit.is_some() {
+        fields.insert("limit".to_string(), json!(end - next));
+    }
+    query
+}
+
+fn export_byte_cap(result: &SearchResult, params: &SearchParams, view: &str) -> ErrorResponse {
+    let mut query = structured_get_query(result, view);
+    if view == "content" {
+        query.as_object_mut().expect("get query object").remove("block");
+    }
+    query["redaction"] = json!(params.redaction.as_str());
+    ErrorResponse {
+        error: "export_byte_cap".to_string(),
+        message: "导出达到 16 MiB，保留此前完整 JSONL 条目".to_string(),
+        available: Some(json!({"get": query})),
+    }
 }
 
 fn write_full_result(
@@ -1917,6 +2194,7 @@ fn write_full_result(
         bytes: 0,
         exceeded: false,
     };
+    let mut blocked_view = "content";
     let exported = (|| {
         let file = validate_export_source(result)?;
         let span = result.locator.as_ref().expect("validated locator").0;
@@ -1968,20 +2246,8 @@ fn write_full_result(
             .write_all(b"\"")
             .map_err(|error| reader_error("io_error", error.to_string()))?;
         if let Some(block) = result.block {
-            let record = indexed.association_record(open()?, span, false)?;
-            let kind = record
-                .message
-                .as_ref()
-                .and_then(|message| message.get("content"))
-                .and_then(serde_json::Value::as_array)
-                .and_then(|content| content.get(block))
-                .and_then(|item| item.get("type"))
-                .and_then(serde_json::Value::as_str);
-            let (view, field) = match kind {
-                Some("tool_use") => ("tool_input", "tool_input_redacted"),
-                Some("tool_result") => ("tool_result", "tool_result_redacted"),
-                _ => return Err(reader_error("block_not_found", "选中的原始 content 下标不是工具块")),
-            };
+            let (view, field) = indexed_tool_view(&indexed, open()?, span, block)?;
+            blocked_view = view;
             writer
                 .write_all(format!(",\"{field}\":").as_bytes())
                 .map_err(|error| reader_error("io_error", error.to_string()))?;
@@ -2043,16 +2309,19 @@ fn write_full_result(
         validate_export_source(result)?;
         Ok((writer.bytes, redactions))
     })();
-    if writer.exceeded {
+    if writer.exceeded
+        || exported
+            .as_ref()
+            .is_err_and(|error| error.error == "redaction_index_limit")
+    {
         writer
             .file
             .set_len(start)
             .and_then(|_| writer.file.seek(SeekFrom::Start(start)))
             .map_err(|error| reader_error("io_error", format!("恢复完整 JSONL 边界失败: {error}")))?;
-        return Err(reader_error(
-            "export_byte_cap",
-            "全文导出达到 16 MiB，保留此前完整 JSONL 条目",
-        ));
+    }
+    if writer.exceeded {
+        return Err(export_byte_cap(result, params, blocked_view));
     }
     exported
 }
@@ -2067,25 +2336,28 @@ fn search_to_output_bounded(
     let collection = collect_search_results(params, files, regex, pattern)?;
     let total_matches = collection.results.len();
     let window = select_search_window(params, total_matches);
+    let total_matches_exact = collection.incomplete_reasons.is_empty();
+    let fingerprint = export_fingerprint(params, files, &collection)?;
+    if params.export_snapshot.as_ref().is_some_and(|expected| {
+        fingerprint.is_none_or(|fingerprint| export_snapshot_id(fingerprint, window.range.clone()) != *expected)
+    }) {
+        return Err(reader_error(
+            "source_changed",
+            "导出续读的来源、筛选条件或剩余范围发生变化，未发布新分段",
+        ));
+    }
     let mut incomplete_reasons = collection.incomplete_reasons;
     let attribution_issues = collection.attribution_issues;
     let coverage = build_coverage(&collection.results, files, collection.files_scanned)?;
     let summary = (params.summary || params.aggregate)
         .then(|| build_summary(&collection.results))
         .transpose()?;
-    let selected_results = collection
-        .results
-        .into_iter()
-        .skip(window.range.start)
-        .take(window.range.len())
-        .collect();
-    let selected_results = if params.output_content == "full" {
-        selected_results
-    } else {
-        truncate_selected_results(params, selected_results)
-    };
+    let selected_results = &collection.results[window.range.clone()];
 
-    let resolved = resolve_search_output_paths(params.output.as_deref().expect("output checked by caller"))?;
+    let resolved = resolve_search_output_paths(
+        params.output.as_deref().expect("output checked by caller"),
+        params.overwrite,
+    )?;
     let temp_output = resolved.temp_output;
     let transaction = OutputTransaction::begin(resolved, params.overwrite)?;
     let results_path = transaction.content();
@@ -2095,44 +2367,55 @@ fn search_to_output_bounded(
     let mut written_count = 0usize;
     let mut redacted_count = 0usize;
     let mut content_truncated_count = 0usize;
-    for result in &selected_results {
+    let mut blocked_record = None;
+    for result in selected_results {
         if written_count == MAX_EXPORT_RECORDS {
             push_unique(&mut incomplete_reasons, "export_record_cap");
             break;
         }
-        if params.output_content == "full" {
-            match write_full_result(&mut file, result, params, MAX_EXPORT_BYTES.saturating_sub(bytes)) {
-                Ok((written, redactions)) => {
-                    bytes += written;
-                    written_count += 1;
-                    redacted_count += redactions;
-                    continue;
-                }
-                Err(error) if error.error == "export_byte_cap" => {
-                    push_unique(&mut incomplete_reasons, "export_byte_cap");
-                    break;
-                }
-                Err(error) => return Err(error),
+        let mut result = result.clone();
+        let remaining = MAX_EXPORT_BYTES - bytes;
+        let written = render_export_row(&mut result, params).and_then(|()| {
+            if params.output_content == "full" {
+                return write_full_result(&mut file, &result, params, remaining);
             }
+            let mut line = Vec::new();
+            crate::record_reader::serialize_json(&mut line, &result, false)?;
+            let row_bytes = line.len() as u64 + 1;
+            if row_bytes > remaining {
+                let mut view = "content";
+                if written_count == 0 {
+                    let input = result.tool_input_redacted.take().is_some();
+                    let output = result.tool_result_redacted.take().is_some();
+                    if (input || output)
+                        && remaining > crate::record_reader::serialize_json(std::io::sink(), &result, false)? as u64
+                    {
+                        view = if input { "tool_input" } else { "tool_result" };
+                    }
+                }
+                return Err(export_byte_cap(&result, params, view));
+            }
+            file.write_all(&line)
+                .and_then(|_| file.write_all(b"\n"))
+                .map_err(|error| reader_error("io_error", format!("写入搜索结果失败: {error}")))?;
+            Ok((row_bytes, usize::from(result.redacted == Some(true))))
+        });
+        match written {
+            Ok((row_bytes, redactions)) => {
+                bytes += row_bytes;
+                written_count += 1;
+                content_truncated_count += usize::from(result.truncated);
+                redacted_count += redactions;
+            }
+            Err(error) if matches!(error.error.as_str(), "export_byte_cap" | "redaction_index_limit") => {
+                if written_count == 0 {
+                    blocked_record = error.available.and_then(|value| value.get("get").cloned());
+                }
+                push_unique(&mut incomplete_reasons, error.error);
+                break;
+            }
+            Err(error) => return Err(error),
         }
-        let mut line = Vec::new();
-        crate::record_reader::serialize_json(&mut line, &result, false)?;
-        let next_bytes = bytes.saturating_add(line.len() as u64 + 1);
-        if next_bytes > MAX_EXPORT_BYTES {
-            push_unique(&mut incomplete_reasons, "export_byte_cap");
-            break;
-        }
-        file.write_all(&line)
-            .and_then(|_| file.write_all(b"\n"))
-            .map_err(|e| ErrorResponse {
-                error: "io_error".to_string(),
-                message: format!("写入搜索结果失败: {e}"),
-                available: None,
-            })?;
-        bytes = next_bytes;
-        written_count += 1;
-        content_truncated_count += usize::from(result.truncated);
-        redacted_count += usize::from(result.redacted == Some(true));
     }
     file.sync_all().map_err(|e| ErrorResponse {
         error: "io_error".to_string(),
@@ -2140,10 +2423,19 @@ fn search_to_output_bounded(
         available: None,
     })?;
     drop(file);
-    push_time_filter_reason(&mut incomplete_reasons, collection.invalid_timestamps);
     incomplete_reasons.sort();
     incomplete_reasons.dedup();
     let complete = incomplete_reasons.is_empty();
+    let next_row = window.range.start + written_count;
+    let next_query = fingerprint
+        .filter(|_| {
+            written_count > 0
+                && next_row < window.range.end
+                && !incomplete_reasons
+                    .iter()
+                    .any(|reason| reason == "redaction_index_limit")
+        })
+        .map(|fingerprint| export_next_query(params, fingerprint, next_row, window.range.end));
     let mut output_info = write_search_manifest(SearchManifestContext {
         results_path: &results_path,
         manifest_path: &manifest_path,
@@ -2168,6 +2460,9 @@ fn search_to_output_bounded(
         output_content: &params.output_content,
         selected_start: window.range.start,
         selected_count: window.range.len(),
+        total_matches_exact,
+        export_snapshot: next_query.as_ref().and_then(|query| query["export_snapshot"].as_str()),
+        blocked_record,
     })?;
     output_info.retention = temp_output.then(|| TEMP_OUTPUT_RETENTION.to_string());
     let warning = build_response_warning(&incomplete_reasons, &attribution_issues, params);
@@ -2175,11 +2470,12 @@ fn search_to_output_bounded(
         stats: SearchStats {
             files_scanned: collection.files_scanned,
             lines_scanned: collection.lines_scanned,
+            records_in_scope: collection.records_in_scope,
             skipped_invalid_timestamps: collection.invalid_timestamps,
             total_matches,
             returned_count: 0,
             time_ms: start.elapsed().as_millis() as u64,
-            total_matches_exact: complete,
+            total_matches_exact,
             incomplete: !complete,
             incomplete_reasons,
             attribution_incomplete_reasons: attribution_issues,
@@ -2193,9 +2489,9 @@ fn search_to_output_bounded(
             truncated_global: collection.truncated_global.then_some(true),
         },
         results: Vec::new(),
-        has_more: false,
-        next_offset: 0,
-        next_query: None,
+        has_more: next_query.is_some(),
+        next_offset: next_query.as_ref().map_or(0, |_| next_row),
+        next_query,
         output: Some(output_info),
         warning,
         serialized_bytes: 0,
@@ -2205,9 +2501,10 @@ fn search_to_output_bounded(
     };
     let response = apply_response_budget(response, params.max_total, build_next_query(params, params.offset))?;
     crate::record_reader::check_work()?;
-    if params.output_content == "full" {
-        for result in &selected_results {
-            validate_export_source(result)?;
+    for ((_, _, path), snapshot) in files.iter().zip(&collection.snapshots) {
+        crate::record_reader::check_work()?;
+        if let Some(snapshot) = snapshot {
+            open_export_snapshot(path, &snapshot.metadata)?;
         }
     }
     transaction.publish()?;
@@ -2328,7 +2625,9 @@ pub(crate) fn build_search_result(
     {
         return Ok(None);
     }
-    let (raw_content, images) = extract_and_replace_images(record);
+    let render = ctx.params.output.is_none() && !ctx.params.aggregate;
+    let body = (render || !ctx.params.pattern.is_empty()).then(|| extract_and_replace_images(record));
+    let raw_content = body.as_ref().map_or("", |(content, _)| content.as_str());
     crate::record_reader::check_work()?;
     let (matches, match_pos) = if ctx.params.pattern.is_empty() {
         (true, None)
@@ -2339,11 +2638,11 @@ pub(crate) fn build_search_result(
                 "逻辑正文超过 8 MiB，regex 未完整检查该记录",
             ));
         }
-        regex.find(&raw_content).map_or((false, None), |m| {
+        regex.find(raw_content).map_or((false, None), |m| {
             (true, Some(raw_content[..m.start()].chars().count()))
         })
     } else if let Some(pattern) = ctx.pattern {
-        matches_pattern(&raw_content, pattern, ctx.params.case_sensitive)
+        matches_pattern(raw_content, pattern, ctx.params.case_sensitive)
     } else {
         (true, None)
     };
@@ -2370,15 +2669,74 @@ pub(crate) fn build_search_result(
         tool: None,
     });
     let metadata_incomplete_reason = selected_tool_block.and_then(|block| block.metadata_incomplete_reason.clone());
+    let matched_filters = matched_filters(
+        ctx.params,
+        ctx.project_id,
+        ctx.session_id,
+        effective_type,
+        subtype,
+        &tool_info,
+    );
+    let mut result = SearchResult {
+        r#ref: format!("{}:{}", ctx.prefix, line_num),
+        session: ctx.session_id.to_string(),
+        line: line_num,
+        uuid: record.uuid.clone(),
+        r#type: effective_type.to_string(),
+        subtype: subtype.to_string(),
+        timestamp: record.timestamp.clone(),
+        content: String::new(),
+        content_size: 0,
+        truncated: false,
+        image_count: 0,
+        images: Vec::new(),
+        project: ctx.project_id.to_string(),
+        source: Some(ctx.source.to_string_lossy().into_owned()),
+        block: selected_tool_block.map(|block| block.block_index),
+        server: tool_info.server,
+        tool: tool_info.tool,
+        metadata_incomplete_reason,
+        tool_input_redacted: None,
+        tool_result_redacted: None,
+        tool_result_is_error: selected_tool_block.and_then(|block| block.result_is_error),
+        tool_result_has_error_payload: selected_tool_block.and_then(|block| block.result_has_error_payload),
+        raw_available: None,
+        redacted: None,
+        matched_filters,
+        match_pos,
+        locator: None,
+    };
+    if render && let Some((content, images)) = body {
+        render_small_search_result(&mut result, &content, images, selected_tool_block, ctx.params)?;
+    }
+    Ok(Some(result))
+}
+
+fn render_small_search_result(
+    result: &mut SearchResult,
+    raw_content: &str,
+    images: Vec<ImageInfo>,
+    selected_tool_block: Option<&AssociatedToolBlock<'_>>,
+    params: &SearchParams,
+) -> Result<(), ErrorResponse> {
     let rendered_tool_block = selected_tool_block
-        .filter(|_| !ctx.params.aggregate || ctx.params.output.is_some())
         .map(|block| {
-            let mut rendered = render_tool_block(block, ctx.params.redaction);
+            if params.output_content == "full" {
+                let raw_available = block.input.is_some() || block.result.is_some();
+                return Ok(RenderedToolBlock {
+                    input: None,
+                    result: None,
+                    raw_available,
+                    redacted: params.redaction.enabled() && raw_available,
+                    redacted_count: 0,
+                });
+            }
+            let mut rendered = render_tool_block(block, params.redaction);
             crate::record_reader::check_work()?;
-            if ctx.params.structured.as_deref() == Some("preview") || ctx.params.output_content == "full" {
+            if params.structured.as_deref() == Some("preview") || params.output_content == "full" {
                 for (value, view, limit) in [
-                    (&mut rendered.input, "tool_input", ctx.params.max_content),
-                    (&mut rendered.result, "tool_result", ctx.params.max_content_tool_result),
+                    (&mut rendered.input, "tool_input", params.max_content),
+                    (&mut rendered.result, "tool_result", params.max_content_tool_result),
                 ] {
                     if let Some(full) = value.take() {
                         let mut serialized = Vec::new();
@@ -2390,14 +2748,12 @@ pub(crate) fn build_search_result(
                             "truncated": truncated,
                             "original_bytes": serialized.len(),
                             "get": {
-                                "ref": format!("{}:{}",
-                                ctx.session_id,
-                                line_num),
-                                "project": ctx.project_id,
-                                "source": ctx.source,
+                                "ref": format!("{}:{}", result.session, result.line),
+                                "project": result.project,
+                                "source": result.source,
                                 "view": view,
                                 "block": block.block_index,
-                                "redaction": ctx.params.redaction.as_str()
+                                "redaction": params.redaction.as_str()
                             }
                         }));
                     }
@@ -2406,53 +2762,28 @@ pub(crate) fn build_search_result(
             Ok::<_, ErrorResponse>(rendered)
         })
         .transpose()?;
-    let text_redaction = redact_text_with_mode(&raw_content, ctx.params.redaction);
+    let text_redaction = redact_text_with_mode(raw_content, params.redaction);
     crate::record_reader::check_work()?;
     let content_redacted = text_redaction.count > 0;
     let content = text_redaction.text;
     let content_size = raw_content.chars().count();
     let image_count = images.len();
-    let matched_filters = matched_filters(
-        ctx.params,
-        ctx.project_id,
-        ctx.session_id,
-        effective_type,
-        subtype,
-        &tool_info,
-    );
     let (tool_input_redacted, tool_result_redacted, raw_available, redacted) = rendered_tool_block
         .map_or((None, None, false, false), |block| {
             (block.input, block.result, block.raw_available, block.redacted)
         });
-    Ok(Some(SearchResult {
-        r#ref: format!("{}:{}", ctx.prefix, line_num),
-        session: ctx.session_id.to_string(),
-        line: line_num,
-        uuid: record.uuid.clone(),
-        r#type: effective_type.to_string(),
-        subtype: subtype.to_string(),
-        timestamp: record.timestamp.clone(),
-        content,
-        content_size,
-        truncated: false,
-        image_count,
-        images,
-        project: ctx.project_id.to_string(),
-        source: Some(ctx.source.to_string_lossy().into_owned()),
-        block: selected_tool_block.map(|block| block.block_index),
-        server: tool_info.server,
-        tool: tool_info.tool,
-        metadata_incomplete_reason,
-        tool_input_redacted,
-        tool_result_redacted,
-        tool_result_is_error: selected_tool_block.and_then(|block| block.result_is_error),
-        tool_result_has_error_payload: selected_tool_block.and_then(|block| block.result_has_error_payload),
-        raw_available: (raw_available || content_redacted).then_some(true),
-        redacted: (redacted || content_redacted).then_some(true),
-        matched_filters,
-        match_pos: (!content_redacted).then_some(match_pos).flatten(),
-        locator: None,
-    }))
+    result.content = content;
+    result.content_size = content_size;
+    result.images = images;
+    result.image_count = image_count;
+    result.tool_input_redacted = tool_input_redacted;
+    result.tool_result_redacted = tool_result_redacted;
+    result.raw_available = (raw_available || content_redacted).then_some(true);
+    result.redacted = (redacted || content_redacted).then_some(true);
+    if content_redacted {
+        result.match_pos = None;
+    }
+    Ok(())
 }
 
 pub(crate) fn build_indexed_search_result(
@@ -2462,7 +2793,7 @@ pub(crate) fn build_indexed_search_result(
     open: impl Fn() -> Result<std::fs::File, ErrorResponse>,
     tracker: &mut ToolAssociationTracker,
     attribution: &mut Vec<String>,
-    invalid_timestamps: &mut usize,
+    scope: &mut SearchScopeCounts,
 ) -> Result<Option<SearchResult>, ErrorResponse> {
     let params = ctx.params;
     let pattern = ctx.pattern;
@@ -2477,18 +2808,15 @@ pub(crate) fn build_indexed_search_result(
     let blocks = tracker.observe_record(&association_record, params.tool_payload_errors);
     let (effective_type, subtype) = indexed.classify(open()?, span)?;
     if !line_in_ranges(line, &params.lines)
+        || !scope.observe(time_in_range(
+            &metadata.timestamp,
+            params.since.as_ref(),
+            params.until.as_ref(),
+        ))
         || !params.types.iter().any(|kind| kind == effective_type)
         || !message_subtype_matches(subtype, &params.subtypes)
     {
         return Ok(None);
-    }
-    match time_in_range(&metadata.timestamp, params.since.as_ref(), params.until.as_ref()) {
-        TimeRangeMatch::Matches => {}
-        TimeRangeMatch::UnparseableTimestamp => {
-            *invalid_timestamps += 1;
-            return Ok(None);
-        }
-        _ => return Ok(None),
     }
     if has_tool_filter(params)
         && select_tool_block(&blocks, params).is_none()
@@ -2496,24 +2824,32 @@ pub(crate) fn build_indexed_search_result(
     {
         return Ok(None);
     }
-    let projection = indexed.projection(open()?, span, "content", None)?;
-    let images = projection.images.clone();
-    let original_characters = projection.characters;
-    let mut text = TextBytes::new(projection.cursor(open()?, span));
-    let (matches, match_position) = if let Some(regex) = ctx.regex {
-        if text.len() > MAX_JSONL_LINE_BYTES {
-            return Err(reader_error(
-                "regex_content_limit",
-                "逻辑正文超过 8 MiB，regex 未完整检查该记录",
-            ));
+    let render = params.output.is_none() && !params.aggregate;
+    let projection = if render || !params.pattern.is_empty() {
+        Some(indexed.projection(open()?, span, "content", None)?)
+    } else {
+        None
+    };
+    let (matches, match_position) = if !params.pattern.is_empty() {
+        let projection = projection.as_ref().expect("pattern requires logical content");
+        let mut text = TextBytes::new(projection.clone().cursor(open()?, span));
+        if let Some(regex) = ctx.regex {
+            if text.len() > MAX_JSONL_LINE_BYTES {
+                return Err(reader_error(
+                    "regex_content_limit",
+                    "逻辑正文超过 8 MiB，regex 未完整检查该记录",
+                ));
+            }
+            let raw = text.range(0, text.len(), MAX_JSONL_LINE_BYTES)?;
+            let raw = std::str::from_utf8(&raw).map_err(|_| reader_error("invalid_utf8", "正文 UTF-8 无效"))?;
+            regex.find(raw).map_or((false, None), |found| {
+                (true, Some(raw[..found.start()].chars().count()))
+            })
+        } else if let Some(pattern) = pattern {
+            stream_matches_pattern(&mut text, pattern, params.case_sensitive)?
+        } else {
+            (true, None)
         }
-        let raw = text.range(0, text.len(), MAX_JSONL_LINE_BYTES)?;
-        let raw = std::str::from_utf8(&raw).map_err(|_| reader_error("invalid_utf8", "正文 UTF-8 无效"))?;
-        regex.find(raw).map_or((false, None), |found| {
-            (true, Some(raw[..found.start()].chars().count()))
-        })
-    } else if let Some(pattern) = pattern {
-        stream_matches_pattern(&mut text, pattern, params.case_sensitive)?
     } else {
         (true, None)
     };
@@ -2532,12 +2868,68 @@ pub(crate) fn build_indexed_search_result(
     if has_tool_filter(params) && selected.is_none() {
         return Ok(None);
     }
-    let maximum = if subtype == "tool_result" {
+    let mut row = SearchResult {
+        r#ref: format!("{}:{line}", ctx.session_id),
+        session: ctx.session_id.to_string(),
+        line,
+        uuid: metadata.uuid.clone(),
+        r#type: effective_type.to_string(),
+        subtype: subtype.to_string(),
+        timestamp: metadata.timestamp.clone(),
+        content: String::new(),
+        content_size: 0,
+        truncated: false,
+        image_count: 0,
+        images: Vec::new(),
+        project: ctx.project_id.to_string(),
+        source: Some(ctx.source.to_string_lossy().to_string()),
+        block: selected.map(|block| block.block_index),
+        server: selected.and_then(|block| block.info.server.clone()),
+        tool: selected.and_then(|block| block.info.tool.clone()),
+        metadata_incomplete_reason: selected.and_then(|block| block.metadata_incomplete_reason.clone()),
+        tool_input_redacted: None,
+        tool_result_redacted: None,
+        tool_result_is_error: selected.and_then(|block| block.result_is_error),
+        tool_result_has_error_payload: selected.and_then(|block| block.result_has_error_payload),
+        raw_available: None,
+        redacted: None,
+        matched_filters: matched_filters(
+            params,
+            ctx.project_id,
+            ctx.session_id,
+            effective_type,
+            subtype,
+            &selected.map(|block| block.info.clone()).unwrap_or(ToolInfo {
+                server: None,
+                tool: None,
+            }),
+        ),
+        match_pos: match_position,
+        locator: None,
+    };
+    if render && let Some(projection) = projection {
+        render_indexed_search_result(&mut row, projection, &indexed, open, span, params)?;
+    }
+    Ok(Some(row))
+}
+
+fn render_indexed_search_result(
+    row: &mut SearchResult,
+    projection: crate::record_reader::TextProjection,
+    indexed: &crate::record_reader::IndexedRecord,
+    open: impl Fn() -> Result<std::fs::File, ErrorResponse>,
+    span: SourceSpan,
+    params: &SearchParams,
+) -> Result<(), ErrorResponse> {
+    let maximum = if row.subtype == "tool_result" {
         params.max_content_tool_result
     } else {
         params.max_content
     };
-    let (start, end, prefix, suffix) = preview_bounds(original_characters, match_position, maximum);
+    let (start, end, prefix, suffix) = preview_bounds(projection.characters, row.match_pos, maximum);
+    row.images = projection.images.clone();
+    row.image_count = row.images.len();
+    let mut text = TextBytes::new(projection.cursor(open()?, span));
     let mut head = String::new();
     let mut window = String::new();
     let mut collected = 0usize;
@@ -2566,16 +2958,13 @@ pub(crate) fn build_indexed_search_result(
     };
     let mut input = None;
     let mut result = None;
-    if let Some(block) = selected.filter(|_| !params.aggregate || params.output.is_some()) {
-        let view = if block.kind == ToolBlockKind::Use {
-            "tool_input"
-        } else {
-            "tool_result"
-        };
-        let projection =
-            indexed.structured_projection(open()?, span, view, Some(block.block_index), params.redaction)?;
-        let full = params.structured.as_deref().unwrap_or("full") == "full" && params.output_content != "full";
-        let maximum = if block.kind == ToolBlockKind::Use {
+    if let Some(block) = row.block
+        && params.output_content != "full"
+    {
+        let (view, _) = indexed_tool_view(indexed, open()?, span, block)?;
+        let projection = indexed.structured_projection(open()?, span, view, Some(block), params.redaction)?;
+        let full = params.structured.as_deref().unwrap_or("full") == "full";
+        let maximum = if view == "tool_input" {
             params.max_content
         } else {
             params.max_content_tool_result
@@ -2589,7 +2978,15 @@ pub(crate) fn build_indexed_search_result(
                 .checked_add(chunk.len())
                 .ok_or_else(|| reader_error("record_index_limit", "结构化文本长度溢出"))?;
             if full {
-                if chunk.len() > params.max_total.saturating_sub(preview.len()) {
+                let budget = if params.output.is_some() {
+                    MAX_EXPORT_BYTES as usize
+                } else {
+                    params.max_total
+                };
+                if chunk.len() > budget.saturating_sub(preview.len()) {
+                    if params.output.is_some() {
+                        return Err(export_byte_cap(row, params, view));
+                    }
                     return Err(ErrorResponse {
                         error: "structured_response_too_large".to_string(),
                         message: concat!(
@@ -2599,12 +2996,11 @@ pub(crate) fn build_indexed_search_result(
                         .to_string(),
                         available: Some(json!({
                             "get": {
-                                "ref": format!("{}:{line}",
-                                ctx.session_id),
-                                "project": ctx.project_id,
-                                "source": ctx.source.to_string_lossy(),
+                                "ref": format!("{}:{}", row.session, row.line),
+                                "project": row.project,
+                                "source": row.source,
                                 "view": view,
-                                "block": block.block_index,
+                                "block": block,
                                 "redaction": params.redaction.as_str()
                             }
                         })),
@@ -2635,61 +3031,61 @@ pub(crate) fn build_indexed_search_result(
                 "truncated": rendered_size > maximum,
                 "original_bytes": original_bytes,
                 "get": {
-                    "ref": format!("{}:{line}",
-                    ctx.session_id),
-                    "project": ctx.project_id,
-                    "source": ctx.source.to_string_lossy(),
+                    "ref": format!("{}:{}", row.session, row.line),
+                    "project": row.project,
+                    "source": row.source,
                     "view": view,
-                    "block": block.block_index,
+                    "block": block,
                     "redaction": params.redaction.as_str()
                 }
             })
         };
-        if block.kind == ToolBlockKind::Use {
+        if view == "tool_input" {
             input = Some(value);
         } else {
             result = Some(value);
         }
     }
-    Ok(Some(SearchResult {
-        r#ref: format!("{}:{line}", ctx.session_id),
-        session: ctx.session_id.to_string(),
-        line,
-        uuid: metadata.uuid.clone(),
-        r#type: effective_type.to_string(),
-        subtype: subtype.to_string(),
-        timestamp: metadata.timestamp.clone(),
-        content,
-        content_size,
-        truncated: redacted_size > maximum,
-        image_count: images.len(),
-        images,
-        project: ctx.project_id.to_string(),
-        source: Some(ctx.source.to_string_lossy().to_string()),
-        block: selected.map(|block| block.block_index),
-        server: selected.and_then(|block| block.info.server.clone()),
-        tool: selected.and_then(|block| block.info.tool.clone()),
-        metadata_incomplete_reason: selected.and_then(|block| block.metadata_incomplete_reason.clone()),
-        tool_input_redacted: input,
-        tool_result_redacted: result,
-        tool_result_is_error: selected.and_then(|block| block.result_is_error),
-        tool_result_has_error_payload: selected.and_then(|block| block.result_has_error_payload),
-        raw_available: (selected.is_some() || redacted_count > 0).then_some(true),
-        redacted: (params.redaction.enabled() && (selected.is_some() || redacted_count > 0)).then_some(true),
-        matched_filters: matched_filters(
-            params,
-            ctx.project_id,
-            ctx.session_id,
-            effective_type,
-            subtype,
-            &selected.map(|block| block.info.clone()).unwrap_or(ToolInfo {
-                server: None,
-                tool: None,
-            }),
-        ),
-        match_pos: None,
-        locator: None,
-    }))
+    row.content = content;
+    row.content_size = content_size;
+    row.truncated = redacted_size > maximum;
+    row.tool_input_redacted = input;
+    row.tool_result_redacted = result;
+    row.raw_available = (row.block.is_some() || redacted_count > 0).then_some(true);
+    row.redacted = (params.redaction.enabled() && (row.block.is_some() || redacted_count > 0)).then_some(true);
+    row.match_pos = None;
+    Ok(())
+}
+
+fn last_search_line(ranges: &[Range]) -> usize {
+    let mut boundaries = BTreeMap::<usize, [i64; 2]>::new();
+    for range in ranges {
+        let start = range.start.unwrap_or(1).max(1);
+        let end = range.end.unwrap_or(usize::MAX);
+        if start > end {
+            continue;
+        }
+        let index = usize::from(range.exclude);
+        boundaries.entry(start).or_default()[index] += 1;
+        if let Some(after_end) = end.checked_add(1) {
+            boundaries.entry(after_end).or_default()[index] -= 1;
+        }
+    }
+    let mut includes = i64::from(ranges.iter().all(|range| range.exclude));
+    let mut excludes = 0;
+    let mut last = 0;
+    for (line, [include_delta, exclude_delta]) in boundaries {
+        if includes > 0 && excludes == 0 {
+            last = line - 1;
+        }
+        includes += include_delta;
+        excludes += exclude_delta;
+    }
+    if includes > 0 && excludes == 0 {
+        usize::MAX
+    } else {
+        last
+    }
 }
 
 fn visit_search_file(
@@ -2704,7 +3100,8 @@ fn visit_search_file(
         read_errors: 0,
         parse_errors: 0,
         metadata_parse_errors: 0,
-        invalid_timestamps: 0,
+        scope: SearchScopeCounts::default(),
+        snapshot: None,
         metadata_issues: Vec::new(),
         attribution_issues: Vec::new(),
         result_bytes: 0,
@@ -2724,6 +3121,9 @@ fn visit_search_file(
             .map_err(|error| reader_error("io_error", error.to_string()))?,
     );
     let open = || {
+        if ctx.params.output.is_some() {
+            return open_export_snapshot(ctx.source, &metadata);
+        }
         let file = crate::session_files::open_session_file(ctx.source)
             .map_err(|error| reader_error("source_changed", error.to_string()))?;
         if !crate::session_files::matches_snapshot(
@@ -2741,9 +3141,22 @@ fn visit_search_file(
     };
     let mut lines = RecordLines::new(input, metadata.len());
     let mut tracker = ToolAssociationTracker::default();
-    loop {
+    let mut fingerprint = ctx.params.output.is_some().then_some(0xcbf29ce484222325u64);
+    let last_line = if ctx.params.bounded_lines {
+        last_search_line(&ctx.params.lines)
+    } else {
+        usize::MAX
+    };
+    while lines.line < last_line {
         let mut remaining = u64::MAX;
-        let mut located = match lines.step(&mut remaining, Instant::now() + std::time::Duration::from_secs(120)) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(120);
+        let mut located = match lines.step_with_bytes(&mut remaining, deadline, |chunk| {
+            if let Some(fingerprint) = &mut fingerprint {
+                for byte in chunk {
+                    *fingerprint = (*fingerprint ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                }
+            }
+        }) {
             Ok(LineStep::Record(located)) => located,
             Ok(LineStep::Yield) => continue,
             Ok(LineStep::End) => break,
@@ -2781,8 +3194,7 @@ fn visit_search_file(
                 let time_match = time_match.get().unwrap_or_else(|| {
                     time_in_range(&record.timestamp, ctx.params.since.as_ref(), ctx.params.until.as_ref())
                 });
-                if time_match == TimeRangeMatch::UnparseableTimestamp {
-                    stats.invalid_timestamps += 1;
+                if !stats.scope.observe(time_match) {
                     return Ok(None);
                 }
                 build_search_result(
@@ -2801,7 +3213,7 @@ fn visit_search_file(
                     open,
                     &mut tracker,
                     &mut stats.attribution_issues,
-                    &mut stats.invalid_timestamps,
+                    &mut stats.scope,
                 )
             }
         })();
@@ -2853,12 +3265,8 @@ fn visit_search_file(
         };
         if let Some(mut result) = result {
             result.r#ref = format!("{}:{}", ctx.prefix, located.line);
-            if ctx.params.output_content == "full" {
+            if ctx.params.output.is_some() {
                 result.locator = Some((located.span, metadata.clone()));
-                result.content.clear();
-                result.tool_input_redacted = None;
-                result.tool_result_redacted = None;
-                result.truncated = false;
             }
             if !consume(result)? {
                 break;
@@ -2866,6 +3274,7 @@ fn visit_search_file(
         }
     }
     open()?;
+    stats.snapshot = fingerprint.map(|fingerprint| ExportSourceSnapshot { metadata, fingerprint });
     Ok(stats)
 }
 
@@ -3133,7 +3542,7 @@ mod tests {
                         || File::open(&source).map_err(|error| reader_error("io_error", error.to_string())),
                         &mut ToolAssociationTracker::default(),
                         &mut Vec::new(),
-                        &mut 0,
+                        &mut SearchScopeCounts::default(),
                     )
                 })
                 .unwrap();
@@ -3151,6 +3560,82 @@ mod tests {
             }
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_lines_preserve_prefix_attribution_and_separate_time_scope() {
+        let root = env::temp_dir().join(format!("history-bounded-lines-{}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("scope.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{{\n",
+                json!({
+                    "uuid": "call", "type": "assistant", "timestamp": "2026-01-03T00:00:00Z",
+                    "message": {"content":[{"type":"tool_use","name":"mcp__fixture__lookup","id":"call"}]}
+                }),
+                json!({
+                    "uuid": "result", "type": "user", "timestamp": "2026-01-02T00:00:00Z",
+                    "message": {"content":[{"type":"tool_result","tool_use_id":"call","content":"needle"}]}
+                }),
+                json!({
+                    "uuid": "older", "type": "user", "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"content":"needle"}
+                })
+            ),
+        )
+        .unwrap();
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        let params = SearchParams {
+            projects: vec!["project".into()],
+            pattern: "needle".into(),
+            tools: vec!["lookup".into()],
+            lines: parse_line_ranges_param("2-4,!3,!4").unwrap(),
+            since: Some(parse_time("2026-01-02T00:00:00Z").unwrap()),
+            ..Default::default()
+        };
+        let default = search(&config, params.clone()).unwrap();
+        let bounded = search(
+            &config,
+            SearchParams {
+                bounded_lines: true,
+                ..params
+            },
+        )
+        .unwrap();
+        assert_eq!(default.stats.lines_scanned, 4);
+        assert!(
+            default
+                .stats
+                .incomplete_reasons
+                .contains(&"metadata_parse_error=1".into())
+        );
+        assert_eq!(bounded.stats.lines_scanned, 2);
+        assert_eq!(bounded.stats.records_in_scope, 1);
+        assert_eq!(bounded.stats.total_matches, 1);
+        assert_eq!(bounded.results[0].tool.as_deref(), Some("lookup"));
+        assert!(bounded.complete);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_lines_subtracts_overlapping_exclusions_and_gaps() {
+        for (selector, last) in [
+            ("1-50,!38-45,!44-50", 37),
+            ("3-5,10-20,!4-20", 3),
+            ("8-,!13-,!10-12", 9),
+            ("!7-,!-6", 0),
+            ("5-10,!5-10", 0),
+            ("3-,!5-10", usize::MAX),
+            ("!3-5", usize::MAX),
+            ("0", 0),
+        ] {
+            let ranges = parse_line_ranges_param(selector).unwrap();
+            assert_eq!(last_search_line(&ranges), last, "{selector}");
+        }
     }
 
     #[test]
@@ -3796,6 +4281,7 @@ mod tests {
             stats: SearchStats {
                 files_scanned: 1,
                 lines_scanned: 1,
+                records_in_scope: 1,
                 skipped_invalid_timestamps: 0,
                 total_matches: 1,
                 returned_count: 1,
@@ -3872,7 +4358,9 @@ mod tests {
         let collection = SearchCollection {
             files_scanned: 0,
             lines_scanned: 0,
+            records_in_scope: 0,
             invalid_timestamps: 0,
+            snapshots: Vec::new(),
             results: response_with_content("fixture".to_string()).results,
             incomplete_reasons: Vec::new(),
             attribution_issues: Vec::new(),
@@ -3934,8 +4422,8 @@ mod tests {
         }
         assert_eq!(budgeted.stats.total_matches, 200);
         assert!(budgeted.stats.total_matches_exact);
-        assert!(budgeted.stats.incomplete);
-        assert!(!budgeted.complete);
+        assert!(!budgeted.stats.incomplete);
+        assert!(budgeted.complete);
         assert_eq!(budgeted.serialized_bytes, serde_json::to_vec(&budgeted).unwrap().len());
         assert!(budgeted.serialized_bytes <= 8_192);
     }
@@ -5072,6 +5560,68 @@ mod tests {
     }
 
     #[test]
+    fn set_cookie_text_is_redacted_in_search_previews_and_exports() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("history-cookie-export-{}-{nonce}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let content =
+            "fixture-marker\nSet-Cookie: theme=light; attribute=fixture-value; Path=/fixture\nX-Diagnostic: visible";
+        fs::write(
+            project.join("session.jsonl"),
+            format!(
+                "{}\n",
+                json!({"uuid":"cookie-row", "type":"user", "timestamp":"2026-10-01T00:00:00Z",
+                    "message":{"content":content}})
+            ),
+        )
+        .unwrap();
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        for mode in [RedactionMode::Auto, RedactionMode::Strict, RedactionMode::Off] {
+            let params = || SearchParams {
+                projects: vec!["project".into()],
+                pattern: "fixture-marker".into(),
+                redaction: mode,
+                ..SearchParams::default()
+            };
+            let expected = if mode.enabled() {
+                "fixture-marker\nSet-Cookie: [redacted]\nX-Diagnostic: visible"
+            } else {
+                content
+            };
+            let preview = search(&config, params()).unwrap();
+            assert_eq!(preview.results[0].content, expected);
+            for output_content in ["preview", "full"] {
+                let exported = search(
+                    &config,
+                    SearchParams {
+                        output: Some(format!(
+                            "tmp:cookie-export-{}-{nonce}-{}-{output_content}",
+                            process::id(),
+                            mode.as_str()
+                        )),
+                        output_content: output_content.into(),
+                        ..params()
+                    },
+                )
+                .unwrap()
+                .output
+                .unwrap();
+                let text = fs::read_to_string(&exported.results).unwrap();
+                let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+                assert_eq!(row["content"], expected);
+                fs::remove_dir_all(exported.results.parent().unwrap()).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn continuation_query_preserves_line_ranges_and_result_order() {
         let tmp = env::temp_dir().join(format!("mcp-search-lines-continuation-test-{}", process::id()));
         fs::remove_dir_all(&tmp).ok();
@@ -5416,11 +5966,171 @@ mod tests {
     }
 
     #[test]
+    fn search_export_reuses_dotted_bundle_without_replacing_unowned_directories() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("history-dotted-export-{}-{nonce}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        write_jsonl(&project, "session.jsonl", 2);
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        let params = |output: String, overwrite| SearchParams {
+            projects: vec!["project".into()],
+            pattern: "hit".into(),
+            output: Some(output),
+            overwrite,
+            ..SearchParams::default()
+        };
+        let initial = search(
+            &config,
+            params(format!("tmp:dotted-{}-{nonce}/results.jsonl", process::id()), false),
+        )
+        .unwrap()
+        .output
+        .unwrap();
+        let bundle = initial.results.parent().unwrap();
+        assert!(bundle.file_name().unwrap().to_string_lossy().contains('.'));
+        let replaced = search(&config, params(bundle.to_string_lossy().into_owned(), true))
+            .unwrap()
+            .output
+            .unwrap();
+        assert_eq!(replaced.results.parent().unwrap(), bundle);
+        assert_eq!(fs::read_to_string(&replaced.results).unwrap().lines().count(), 2);
+
+        let foreign = bundle.parent().unwrap().join("foreign.directory");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("keep.txt"), "synthetic").unwrap();
+        let error = search(&config, params(foreign.to_string_lossy().into_owned(), true))
+            .err()
+            .unwrap();
+        assert_eq!(error.error, "output_exists");
+        assert_eq!(fs::read_to_string(foreign.join("keep.txt")).unwrap(), "synthetic");
+        let error = search(
+            &config,
+            params(
+                bundle
+                    .parent()
+                    .unwrap()
+                    .join("results.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+                false,
+            ),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.error, "invalid_arguments");
+        fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_export_validates_before_initializing_temp_session() {
+        const CHILD: &str = "MCP_HISTORY_TEST_EXPORT_PREFLIGHT";
+        if env::var_os(CHILD).is_none() {
+            let root = env::temp_dir().join(format!("history-export-preflight-{}", process::id()));
+            let temp = root.join("tmp");
+            fs::create_dir_all(&temp).unwrap();
+            let output = process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "search::tests::search_export_validates_before_initializing_temp_session",
+                ])
+                .current_dir(&root)
+                .env(CHILD, "1")
+                .env("TMPDIR", &temp)
+                .env("TMP", &temp)
+                .env("TEMP", &temp)
+                .output()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("running 1 test"), "{stdout}");
+            return;
+        }
+        let root = env::current_dir().unwrap();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        write_jsonl(&project, "session.jsonl", 1);
+        let config = Config { projects_dir: root };
+        let params = |output: &str| SearchParams {
+            projects: vec!["project".into()],
+            pattern: "hit".into(),
+            output: Some(output.into()),
+            ..Default::default()
+        };
+        for output in ["tmp:bad/report.txt", "cwd:bad/report.txt"] {
+            assert_eq!(search(&config, params(output)).unwrap_err().error, "invalid_arguments");
+            assert!(!env::temp_dir().join("claude-tools").exists());
+            assert!(!Path::new("bad").exists());
+        }
+        let output = search(&config, params("cwd:valid")).unwrap().output.unwrap();
+        assert!(output.results.is_file() && output.manifest.is_file());
+        assert!(!env::temp_dir().join("claude-tools").exists());
+    }
+
+    #[test]
+    fn export_fingerprint_binds_scanned_bytes_and_sorted_locations() {
+        let root = env::temp_dir().join(format!("history-export-fingerprint-{}", process::id()));
+        fs::create_dir_all(root.join("project")).unwrap();
+        let source = root.join("project/session.jsonl");
+        let write_fixture = |suffix: &str| {
+            fs::write(
+                &source,
+                format!(
+                    "{}\n{}\n",
+                    json!({"uuid":"late", "type":"user", "timestamp":"2026-01-02T00:00:00Z",
+                        "message":{"content":format!("{}{suffix}", "x".repeat(70_000))}}),
+                    json!({"uuid":"early", "type":"user", "timestamp":"2026-01-01T00:00:00Z",
+                        "message":{"content":"prefix"}})
+                ),
+            )
+            .unwrap();
+        };
+        write_fixture("A");
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        let params = SearchParams {
+            source: Some(source.canonicalize().unwrap().to_string_lossy().into_owned()),
+            output: Some("tmp:fingerprint".into()),
+            ..Default::default()
+        };
+        let inputs = prepare_search_inputs(&config, &params).unwrap();
+        let collect = || collect_search_results(&params, &inputs.files, None, None).unwrap();
+        let digest = |collection: &SearchCollection| export_fingerprint(&params, &inputs.files, collection).unwrap();
+        let original = collect();
+        let original_digest = digest(&original).unwrap();
+        assert_eq!(original.results[0].uuid, "early");
+        assert_eq!(digest(&collect()), Some(original_digest));
+
+        write_fixture("B");
+        let mut changed = collect();
+        let metadata = original.snapshots[0].as_ref().unwrap().metadata.clone();
+        let changed_snapshot = changed.snapshots[0].as_mut().unwrap();
+        assert_eq!(changed_snapshot.metadata.len(), metadata.len());
+        changed_snapshot.metadata = metadata;
+        assert_eq!(changed.results[1].uuid, original.results[1].uuid);
+        assert_ne!(digest(&changed), Some(original_digest));
+
+        changed.snapshots[0].as_mut().unwrap().fingerprint = original.snapshots[0].as_ref().unwrap().fingerprint;
+        assert_eq!(digest(&changed), Some(original_digest));
+        changed.results.swap(0, 1);
+        assert_ne!(digest(&changed), Some(original_digest));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn search_export_caps_records_with_manifest_reason() {
         let root = env::temp_dir().join(format!("mcp-search-export-cap-test-{}", process::id()));
         let project = root.join("project");
         fs::create_dir_all(&project).unwrap();
-        let mut file = File::create(project.join("session-many.jsonl")).unwrap();
+        let source = project.join("session-many.jsonl");
+        let mut file = File::create(&source).unwrap();
         for i in 0..=MAX_EXPORT_RECORDS {
             writeln!(
                 file,
@@ -5432,18 +6142,29 @@ mod tests {
             )
             .unwrap();
         }
-        let output = search(
-            &Config {
-                projects_dir: root.clone(),
-            },
-            SearchParams {
-                projects: vec!["project".to_string()],
-                types: vec!["user".to_string()],
-                output: Some(format!("tmp:capped-export-{}", process::id())),
-                ..SearchParams::default()
-            },
-        )
-        .unwrap();
+        let duplicate = json!({
+            "uuid":"row-0", "type":"user", "timestamp":"2026-01-02T00:00:00Z", "message":{"content":"duplicate"}
+        });
+        writeln!(file, "{duplicate}").unwrap();
+        drop(file);
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        let params = SearchParams {
+            projects: vec!["project".to_string()],
+            types: vec!["user".to_string()],
+            output: Some(format!("tmp:capped-export-{}", process::id())),
+            limit: Some(MAX_EXPORT_RECORDS + 1),
+            ..SearchParams::default()
+        };
+        let output = search(&config, params.clone()).unwrap();
+        assert!(output.stats.total_matches_exact);
+        assert_eq!(output.stats.total_matches, MAX_EXPORT_RECORDS + 1);
+        assert!(output.has_more);
+        let next = output.next_query.unwrap();
+        assert_eq!(next["offset"], MAX_EXPORT_RECORDS);
+        assert_eq!(next["limit"], 1);
+        let snapshot = next["export_snapshot"].as_str().unwrap();
         let info = output.output.unwrap();
         assert_eq!(info.written_count, MAX_EXPORT_RECORDS);
         assert!(!info.complete);
@@ -5455,6 +6176,37 @@ mod tests {
         assert_eq!(manifest["bytes"], file.len() as u64);
         assert_eq!(manifest["complete"], false);
         assert_eq!(manifest["cap_reasons"], serde_json::json!(["export_record_cap"]));
+        assert_eq!(manifest["export_snapshot"], next["export_snapshot"]);
+        assert!(manifest.get("next_query").is_none());
+        assert_eq!(
+            manifest["unexported_range"],
+            json!({"start": MAX_EXPORT_RECORDS, "end":MAX_EXPORT_RECORDS + 1})
+        );
+        assert!(file.lines().enumerate().all(|(index, line)| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["uuid"] == format!("row-{index}")
+        }));
+        let resumed = SearchParams {
+            offset: MAX_EXPORT_RECORDS,
+            limit: Some(1),
+            export_snapshot: Some(snapshot.to_string()),
+            ..params
+        };
+        let result = search(&config, resumed.clone()).unwrap();
+        assert!(!result.has_more);
+        let next_output = result.output.unwrap();
+        assert!(next_output.complete);
+        assert_eq!(next_output.written_count, 1);
+        let remaining: serde_json::Value = serde_json::from_slice(&fs::read(&next_output.results).unwrap()).unwrap();
+        assert_eq!(remaining["uuid"], format!("row-{MAX_EXPORT_RECORDS}"));
+        assert_ne!(next_output.results, info.results);
+        {
+            let mut source = fs::OpenOptions::new().append(true).open(&source).unwrap();
+            writeln!(source, "{duplicate}").unwrap();
+        };
+        let error = search(&config, resumed).unwrap_err();
+        assert_eq!(error.error, "source_changed");
+        assert!(info.results.is_file());
+        fs::remove_dir_all(next_output.results.parent().unwrap()).unwrap();
         fs::remove_dir_all(info.results.parent().unwrap()).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -5488,7 +6240,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(output.stats.total_matches_exact);
+        assert_eq!(output.stats.total_matches, 20);
+        let next = output.next_query.as_ref().unwrap();
         let info = output.output.unwrap();
+        assert_eq!(next["offset"], info.written_count);
         assert!(!info.complete);
         assert!(info.bytes <= MAX_EXPORT_BYTES);
         assert!(info.cap_reasons.contains(&"export_byte_cap".to_string()));
@@ -5496,7 +6252,144 @@ mod tests {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&info.manifest).unwrap()).unwrap();
         assert_eq!(manifest["bytes"], info.bytes);
         assert_eq!(manifest["max_export_bytes"], MAX_EXPORT_BYTES);
+        assert_eq!(manifest["export_snapshot"], next["export_snapshot"]);
+        assert_eq!(manifest["unexported_range_exact"], true);
+        assert_eq!(manifest["unexported_range"]["start"], info.written_count);
+        assert_eq!(manifest["unexported_range"]["end"], 20);
         fs::remove_dir_all(info.results.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_export_redaction_limit_keeps_only_complete_prefix_rows() {
+        let root = env::temp_dir().join(format!("history-export-redaction-limit-{}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let source = project.join("session.jsonl");
+        let mut file = File::create(source).unwrap();
+        for (index, content) in [
+            "prefix password: sample-first".to_string(),
+            "password: sample-blocked\n".repeat(65_537),
+            "unwritten suffix".to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                file,
+                "{}",
+                json!({"uuid":format!("row-{index}"), "type":"user", "timestamp":"2026-01-01T00:00:00Z",
+                    "message":{"content":content}})
+            )
+            .unwrap();
+        }
+        drop(file);
+        let response = search(
+            &Config {
+                projects_dir: root.clone(),
+            },
+            SearchParams {
+                projects: vec!["project".into()],
+                output: Some("tmp:redaction-index-limit".into()),
+                output_content: "full".into(),
+                redaction: RedactionMode::Strict,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!response.complete);
+        assert!(response.stats.total_matches_exact);
+        assert_eq!(response.stats.total_matches, 3);
+        assert!(response.next_query.is_none());
+        let output = response.output.unwrap();
+        assert_eq!(output.cap_reasons, ["redaction_index_limit"]);
+        assert_eq!(output.written_count, 1);
+        let jsonl = fs::read_to_string(&output.results).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
+        assert_eq!(row["uuid"], "row-0");
+        assert_eq!(row["content"], "prefix password: [redacted]");
+        assert_eq!(jsonl.lines().count(), 1);
+        let file_manifest: serde_json::Value = serde_json::from_slice(&fs::read(&output.manifest).unwrap()).unwrap();
+        assert_eq!(file_manifest["bytes"], jsonl.len());
+        assert_eq!(file_manifest["unexported_range"], json!({"start":1,"end":3}));
+        assert_eq!(file_manifest["unexported_range_exact"], true);
+        assert_eq!(file_manifest["record_set_complete"], false);
+        fs::remove_dir_all(output.results.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_export_byte_cap_locates_original_tool_block_or_content() {
+        let root = env::temp_dir().join(format!("history-export-blocked-view-{}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let source = project.join("session.jsonl");
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        for (output_content, expected_view, block, kind) in [
+            (
+                "full",
+                "tool_input",
+                json!({"type":"tool_use", "id":"call-1", "name":"fixture",
+                    "input":{"note":"x".repeat(9 * 1024 * 1024)}}),
+                "assistant",
+            ),
+            (
+                "preview",
+                "tool_result",
+                json!({"type":"tool_result", "tool_use_id":"call-1",
+                    "content":{"note":"x".repeat(MAX_EXPORT_BYTES as usize)}}),
+                "user",
+            ),
+            (
+                "full",
+                "content",
+                json!({"type":"tool_result", "tool_use_id":"call-1",
+                    "content":"x".repeat(MAX_EXPORT_BYTES as usize)}),
+                "user",
+            ),
+        ] {
+            let mut fixture = File::create(&source).unwrap();
+            serde_json::to_writer(
+                &mut fixture,
+                &json!({"type":kind,"uuid":"blocked","timestamp":"2026-01-01T00:00:00Z",
+                    "message":{"content":[{"type":"text","text":"fixture prefix"},block]}}),
+            )
+            .unwrap();
+            writeln!(fixture).unwrap();
+            drop(fixture);
+            let source = source.canonicalize().unwrap();
+            let response = search(
+                &config,
+                SearchParams {
+                    source: Some(source.to_string_lossy().into_owned()),
+                    output: Some(format!("tmp:blocked-{expected_view}")),
+                    output_content: output_content.into(),
+                    redaction: RedactionMode::Off,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(response.next_query.is_none());
+            let info = response.output.unwrap();
+            assert_eq!(info.cap_reasons, ["export_byte_cap"]);
+            assert_eq!(info.written_count, 0);
+            assert_eq!(fs::metadata(&info.results).unwrap().len(), 0);
+            let pointer = info.blocked_record.unwrap();
+            assert_eq!(pointer["ref"], "session:1");
+            assert_eq!(pointer["source"], source.to_str().unwrap());
+            assert_eq!(pointer["redaction"], "off");
+            assert_eq!(pointer["view"], expected_view);
+            if expected_view == "content" {
+                assert!(pointer.get("block").is_none());
+            } else {
+                assert_eq!(pointer["block"], 1);
+            }
+            let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&info.manifest).unwrap()).unwrap();
+            assert_eq!(manifest["blocked_record"], pointer);
+            fs::remove_dir_all(info.results.parent().unwrap()).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5674,37 +6567,38 @@ mod tests {
                     redaction: RedactionMode::Off,
                     max_content: 100,
                     summary: mode == "summary",
+                    aggregate: mode == "output",
                     output: (mode == "output").then(|| format!("tmp:memory-coverage-{}.jsonl", process::id())),
                     ..Default::default()
                 },
             )
             .unwrap();
-            assert_eq!(response.stats.files_scanned, 1);
-            assert_eq!(response.stats.total_matches, 4);
-            assert!(
-                response
-                    .stats
-                    .incomplete_reasons
-                    .contains(&"result_memory_cap".to_string())
-            );
-            assert!(!response.stats.total_matches_exact);
-            assert_eq!(response.stats.coverage.searched_files, [first.display().to_string()]);
-            assert_eq!(response.stats.coverage.skipped_files, [second.display().to_string()]);
             if let Some(output) = response.output {
+                assert_eq!(response.stats.files_scanned, 2);
+                assert_eq!(response.stats.total_matches, 6);
+                assert!(response.stats.total_matches_exact);
+                assert_eq!(response.stats.summary.as_ref().unwrap().by_type[0].count, 6);
+                assert_eq!(output.written_count, 6);
+                assert!(output.complete);
                 let manifest: serde_json::Value = serde_json::from_slice(&fs::read(output.manifest).unwrap()).unwrap();
                 assert_eq!(
                     manifest["coverage"],
                     serde_json::to_value(&response.stats.coverage).unwrap()
                 );
-                assert!(
-                    !manifest["coverage"]["searched_files"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|path| manifest["coverage"]["skipped_files"].as_array().unwrap().contains(path))
-                );
+                assert!(manifest["coverage"]["skipped_files"].is_null());
                 fs::remove_dir_all(output.results.parent().unwrap()).unwrap();
             } else {
+                assert_eq!(response.stats.files_scanned, 1);
+                assert_eq!(response.stats.total_matches, 4);
+                assert!(
+                    response
+                        .stats
+                        .incomplete_reasons
+                        .contains(&"result_memory_cap".to_string())
+                );
+                assert!(!response.stats.total_matches_exact);
+                assert_eq!(response.stats.coverage.searched_files, [first.display().to_string()]);
+                assert_eq!(response.stats.coverage.skipped_files, [second.display().to_string()]);
                 let budgeted = match apply_response_budget(response.clone(), 1400, serde_json::json!({})) {
                     Ok(budgeted) => {
                         assert!(budgeted.serialized_bytes <= 1400);

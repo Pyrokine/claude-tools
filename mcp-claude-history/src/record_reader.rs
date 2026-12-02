@@ -14,7 +14,7 @@ const MAX_KEY_BYTES: usize = 4096;
 
 #[derive(Clone)]
 pub struct WorkControl {
-    checkpoint: Arc<dyn Fn(usize) -> Result<(), ErrorResponse> + Send + Sync>,
+    reserve: Arc<dyn Fn(usize) -> Result<usize, ErrorResponse> + Send + Sync>,
     output_published: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -48,17 +48,23 @@ impl WorkControl {
     }
 
     pub fn from_checkpoint(checkpoint: impl Fn(usize) -> Result<(), ErrorResponse> + Send + Sync + 'static) -> Self {
+        Self::from_read_budget(move |bytes| checkpoint(bytes).map(|()| bytes))
+    }
+
+    pub(crate) fn from_read_budget(
+        reserve: impl Fn(usize) -> Result<usize, ErrorResponse> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            checkpoint: Arc::new(checkpoint),
+            reserve: Arc::new(reserve),
             output_published: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    pub fn account(&self, bytes: usize) -> Result<(), ErrorResponse> {
+    fn reserve(&self, maximum: usize) -> Result<usize, ErrorResponse> {
         if self.output_published.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(());
+            return Ok(maximum);
         }
-        (self.checkpoint)(bytes)
+        (self.reserve)(maximum)
     }
 
     pub fn run<T>(&self, action: impl FnOnce() -> T) -> T {
@@ -85,10 +91,19 @@ pub fn check_work() -> Result<(), ErrorResponse> {
     account_work(0)
 }
 
-pub fn account_work(bytes: usize) -> Result<(), ErrorResponse> {
+pub fn account_work(mut bytes: usize) -> Result<(), ErrorResponse> {
+    loop {
+        bytes -= reserve_work(bytes)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+    }
+}
+
+fn reserve_work(maximum: usize) -> Result<usize, ErrorResponse> {
     CURRENT_WORK.with(|work| match work.borrow().as_ref() {
-        Some(work) => work.account(bytes),
-        None => Ok(()),
+        Some(work) => work.reserve(maximum),
+        None => Ok(maximum),
     })
 }
 
@@ -200,7 +215,30 @@ impl RecordLines {
         }
     }
 
+    pub(crate) fn from_boundary(
+        mut file: File,
+        snapshot_end: u64,
+        completed_lines: usize,
+        offset: u64,
+    ) -> Result<Self, ErrorResponse> {
+        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        let mut lines = Self::new(file, snapshot_end);
+        lines.offset = offset;
+        lines.start = offset;
+        lines.line = completed_lines;
+        Ok(lines)
+    }
+
     pub fn step(&mut self, remaining: &mut u64, deadline: Instant) -> Result<LineStep, ErrorResponse> {
+        self.step_with_bytes(remaining, deadline, |_| {})
+    }
+
+    pub fn step_with_bytes(
+        &mut self,
+        remaining: &mut u64,
+        deadline: Instant,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Result<LineStep, ErrorResponse> {
         loop {
             check_work()?;
             if self.offset == self.snapshot_end {
@@ -223,6 +261,7 @@ impl RecordLines {
             let length = (&available[..allowed]).skip_until(b'\n').map_err(io_error)?;
             let end = available[length - 1] == b'\n';
             account_work(length)?;
+            consume(&available[..length]);
             if !self.oversized && self.small.len().saturating_add(length) > MAX_JSONL_LINE_BYTES {
                 self.oversized = true;
                 self.small = Vec::new();
@@ -306,9 +345,8 @@ impl SourceReader {
             return Ok(None);
         }
         if position < self.base || position >= self.base + self.buffer.len() as u64 {
-            check_work()?;
-            self.buffer.resize(BUFFER_BYTES.min((self.end - position) as usize), 0);
-            account_work(self.buffer.len())?;
+            let maximum = (self.end - position).min(BUFFER_BYTES as u64) as usize;
+            self.buffer.resize(reserve_work(maximum)?, 0);
             match &mut self.backing {
                 SourceBacking::File(file) => {
                     file.seek(SeekFrom::Start(position)).map_err(io_error)?;
@@ -756,6 +794,7 @@ impl JsonIndex {
                 nodes: self.nodes,
                 root,
                 metadata: None,
+                queued_text: None,
             });
         }
         if !matches!(self.nodes[root].kind, NodeKind::Object(_)) {
@@ -764,26 +803,51 @@ impl JsonIndex {
         let uuid = string_field(&mut self.reader, &self.nodes, root, "uuid")?;
         let msg_type = string_field(&mut self.reader, &self.nodes, root, "type")?;
         let timestamp = string_field(&mut self.reader, &self.nodes, root, "timestamp")?;
-        if crate::utils::is_internal_record(
-            msg_type.as_deref(),
-            child(&self.nodes, root, "uuid").is_some(),
-            child(&self.nodes, root, "message").is_some(),
-        ) {
+        let queued_text = match msg_type.as_deref() {
+            Some("queue-operation")
+                if string_field(&mut self.reader, &self.nodes, root, "operation")?.as_deref() == Some("enqueue") =>
+            {
+                child(&self.nodes, root, "content")
+            }
+            Some("attachment") => {
+                if let Some(attachment) = child(&self.nodes, root, "attachment")
+                    && string_field(&mut self.reader, &self.nodes, attachment, "type")?.as_deref()
+                        == Some("queued_command")
+                {
+                    child(&self.nodes, attachment, "prompt")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+        .filter(|node| matches!(self.nodes[*node].kind, NodeKind::String { .. }));
+        let has_uuid = child(&self.nodes, root, "uuid").is_some();
+        if queued_text.is_none()
+            && crate::utils::is_internal_record(
+                msg_type.as_deref(),
+                has_uuid,
+                child(&self.nodes, root, "message").is_some(),
+            )
+        {
             return Ok(IndexedRecord {
                 nodes: self.nodes,
                 root,
                 metadata: None,
+                queued_text: None,
             });
         }
         if matches!(msg_type.as_deref(), Some("user" | "assistant")) && child(&self.nodes, root, "message").is_none() {
             return Err(reader_error("parse_error", "消息缺少 message"));
         }
         let metadata = MessageRecord {
-            uuid: uuid.ok_or_else(|| reader_error("parse_error", "消息缺少 uuid"))?,
+            uuid: uuid
+                .or_else(|| (queued_text.is_some() && !has_uuid).then(String::new))
+                .ok_or_else(|| reader_error("parse_error", "消息缺少 uuid"))?,
             msg_type: msg_type.ok_or_else(|| reader_error("parse_error", "消息缺少 type"))?,
             timestamp: timestamp.ok_or_else(|| reader_error("parse_error", "消息缺少 timestamp"))?,
             message: None,
-            is_compact_summary: boolean_field(&self.nodes, root, "isCompactSummary"),
+            is_compact_summary: queued_text.is_none() && boolean_field(&self.nodes, root, "isCompactSummary"),
             is_meta: boolean_field(&self.nodes, root, "isMeta"),
             parent_uuid: string_field(&mut self.reader, &self.nodes, root, "parentUuid")?,
             source_tool_assistant_uuid: string_field(&mut self.reader, &self.nodes, root, "sourceToolAssistantUUID")?
@@ -798,6 +862,7 @@ impl JsonIndex {
             nodes: self.nodes,
             root,
             metadata: Some(metadata),
+            queued_text,
         })
     }
 }
@@ -812,6 +877,22 @@ fn string_field(
         .filter(|index| matches!(nodes[*index].kind, NodeKind::String { .. }))
         .map(|index| reader.text(nodes[index].span, MAX_KEY_BYTES))
         .transpose()
+}
+
+fn string_field_equals(
+    reader: &mut SourceReader,
+    nodes: &[JsonNode],
+    node: usize,
+    key: &str,
+    expected: &str,
+) -> Result<bool, ErrorResponse> {
+    if let Some(index) = child(nodes, node, key)
+        && matches!(nodes[index].kind, NodeKind::String { bytes, .. } if bytes == expected.len())
+    {
+        Ok(reader.text(nodes[index].span, expected.len())? == expected)
+    } else {
+        Ok(false)
+    }
 }
 
 fn boolean_field(nodes: &[JsonNode], node: usize, key: &str) -> bool {
@@ -892,6 +973,7 @@ pub struct IndexedRecord {
     pub nodes: Vec<JsonNode>,
     pub root: usize,
     pub metadata: Option<MessageRecord>,
+    queued_text: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -981,6 +1063,23 @@ impl TextProjection {
     }
 }
 
+fn standard_usage_count(record: &IndexedRecord, usage: Option<usize>, parent: usize, key: &str, value: usize) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    let known_count = if usage == parent {
+        matches!(
+            key,
+            "input_tokens" | "output_tokens" | "cache_read_input_tokens" | "cache_creation_input_tokens"
+        )
+    } else if child(&record.nodes, usage, "cache_creation") == Some(parent) {
+        matches!(key, "ephemeral_5m_input_tokens" | "ephemeral_1h_input_tokens")
+    } else {
+        false
+    };
+    known_count && matches!(&record.nodes[value].kind, NodeKind::Scalar(number) if number.parse::<u64>().is_ok())
+}
+
 fn project_structured_node(
     record: &IndexedRecord,
     file: &File,
@@ -988,7 +1087,7 @@ fn project_structured_node(
     index: usize,
     mode: crate::utils::RedactionMode,
     projection: &mut TextProjection,
-    edits: &mut Vec<RedactionSpan>,
+    usage: Option<usize>,
 ) -> Result<(), ErrorResponse> {
     check_work()?;
     match &record.nodes[index].kind {
@@ -999,7 +1098,7 @@ fn project_structured_node(
                 if position > 0 {
                     projection.literal(",");
                 }
-                project_structured_node(record, file, span, *child, mode, projection, edits)?;
+                project_structured_node(record, file, span, *child, mode, projection, usage)?;
             }
             projection.literal("]");
         }
@@ -1011,12 +1110,20 @@ fn project_structured_node(
                 }
                 projection.literal(serde_json::to_string(key).expect("string serializable"));
                 projection.literal(":");
-                if mode.enabled() && crate::utils::is_sensitive_key(&key.to_ascii_lowercase(), mode) {
+                if mode.enabled()
+                    && crate::utils::is_sensitive_key(&key.to_ascii_lowercase(), mode)
+                    && !standard_usage_count(record, usage, index, key, *child)
+                {
                     let start = projection.length;
                     projection.canonical(record, *child)?;
-                    add_redaction(edits, start, projection.length, "\"[redacted]\"")?;
+                    add_redaction(
+                        projection.redactions.get_or_insert_with(Vec::new),
+                        start,
+                        projection.length,
+                        "\"[redacted]\"",
+                    )?;
                 } else {
-                    project_structured_node(record, file, span, *child, mode, projection, edits)?;
+                    project_structured_node(record, file, span, *child, mode, projection, usage)?;
                 }
             }
             projection.literal("}");
@@ -1053,7 +1160,12 @@ fn project_structured_node(
                     } else {
                         edit.replacement
                     };
-                    add_redaction(edits, edit_start, canonical, replacement)?;
+                    add_redaction(
+                        projection.redactions.get_or_insert_with(Vec::new),
+                        edit_start,
+                        canonical,
+                        replacement,
+                    )?;
                 }
             }
         }
@@ -1063,6 +1175,9 @@ fn project_structured_node(
 
 impl IndexedRecord {
     fn tool_node(&self, reader: &mut SourceReader, view: &str, block: Option<usize>) -> Result<usize, ErrorResponse> {
+        if self.queued_text.is_some() {
+            return Err(reader_error("block_not_found", "队列记录没有工具块"));
+        }
         let kind = match view {
             "tool_input" => "tool_use",
             "tool_result" => "tool_result",
@@ -1115,10 +1230,20 @@ impl IndexedRecord {
         } else {
             self.tool_node(&mut reader, view, block)?
         };
-        let mut projection = TextProjection::default();
-        let mut edits = Vec::new();
-        project_structured_node(self, &file, span, node, mode, &mut projection, &mut edits)?;
-        projection.redactions = Some(edits);
+        let usage = if view == "record"
+            && string_field_equals(&mut reader, &self.nodes, self.root, "type", "assistant")?
+            && let Some(message) = child(&self.nodes, self.root, "message")
+            && string_field_equals(&mut reader, &self.nodes, message, "role", "assistant")?
+        {
+            child(&self.nodes, message, "usage")
+        } else {
+            None
+        };
+        let mut projection = TextProjection {
+            redactions: Some(Vec::new()),
+            ..Default::default()
+        };
+        project_structured_node(self, &file, span, node, mode, &mut projection, usage)?;
         Ok(projection)
     }
 
@@ -1137,9 +1262,8 @@ impl IndexedRecord {
         if matches!(self.nodes[node].kind, NodeKind::String { .. }) {
             projection.string(&self.nodes[node], false);
         } else {
-            let mut edits = Vec::new();
-            project_structured_node(self, &file, span, node, mode, &mut projection, &mut edits)?;
-            projection.redactions = Some(edits);
+            projection.redactions = Some(Vec::new());
+            project_structured_node(self, &file, span, node, mode, &mut projection, None)?;
         }
         let mut text = TextBytes::new(projection.cursor(file, span));
         let mut preview = String::new();
@@ -1162,6 +1286,9 @@ impl IndexedRecord {
         let Some(metadata) = self.metadata.as_ref() else {
             return Ok(("other", "other"));
         };
+        if self.queued_text.is_some() {
+            return Ok(("other", "other"));
+        }
         if metadata.is_compact_summary {
             return Ok(("summary", "summary"));
         }
@@ -1243,6 +1370,9 @@ impl IndexedRecord {
             .metadata
             .clone()
             .ok_or_else(|| reader_error("parse_error", "目标行不是消息记录"))?;
+        if self.queued_text.is_some() {
+            return Ok(metadata);
+        }
         let content =
             child(&self.nodes, self.root, "message").and_then(|message| child(&self.nodes, message, "content"));
         let Some(content) = content else {
@@ -1306,6 +1436,9 @@ impl IndexedRecord {
         file: File,
         span: SourceSpan,
     ) -> Result<Vec<(usize, TextProjection, String)>, ErrorResponse> {
+        if self.queued_text.is_some() {
+            return Ok(Vec::new());
+        }
         let mut reader = SourceReader::new(file, span);
         let content =
             child(&self.nodes, self.root, "message").and_then(|message| child(&self.nodes, message, "content"));
@@ -1350,6 +1483,16 @@ impl IndexedRecord {
         block: Option<usize>,
     ) -> Result<TextProjection, ErrorResponse> {
         let mut reader = SourceReader::new(file, span);
+        if let Some(queued_text) = self.queued_text
+            && view == "content"
+        {
+            if block.is_some() {
+                return Err(invalid_arguments("block 需要 view=tool_input 或 tool_result"));
+            }
+            let mut projection = TextProjection::default();
+            projection.string(&self.nodes[queued_text], false);
+            return Ok(projection);
+        }
         let Some(message) = child(&self.nodes, self.root, "message") else {
             return Ok(TextProjection::default());
         };
@@ -2029,6 +2172,72 @@ fn punctuation_split_suffix(bytes: &mut impl ByteSource, mut cursor: usize) -> R
     Ok(true)
 }
 
+pub(crate) fn is_nonsecret_code_assignment(
+    bytes: &mut impl ByteSource,
+    key_start: usize,
+    key_end: usize,
+    value_start: usize,
+    mode: crate::utils::RedactionMode,
+) -> Result<bool, ErrorResponse> {
+    if mode != crate::utils::RedactionMode::Auto {
+        return Ok(false);
+    }
+    let token = key_end - key_start == 5 && bytes.starts(key_start, b"token")?;
+    let by_key = key_end - key_start == 6 && bytes.starts(key_start, b"by_key")?;
+    if !token && !by_key {
+        return Ok(false);
+    }
+    let mut end = value_start;
+    while end - value_start < 512 && bytes.get(end)?.is_some_and(|byte| !matches!(byte, b'\r' | b'\n')) {
+        end += 1;
+    }
+    if end - value_start == 512 {
+        return Ok(false);
+    }
+    let rhs = bytes.range(value_start, end, 512)?;
+    if token {
+        let mut start = key_start;
+        while start > 0 && !matches!(bytes.at(start - 1)?, b'\n' | b'\r') {
+            if key_start - start == 64 {
+                return Ok(false);
+            }
+            start -= 1;
+        }
+        let prefix = bytes.range(start, key_start, 64)?;
+        if !prefix
+            .split(|byte| matches!(byte, b' ' | b'\t'))
+            .filter(|word| !word.is_empty())
+            .eq([b"const".as_slice(), b"unsigned".as_slice()])
+        {
+            return Ok(false);
+        }
+        let Some(separator) = rhs.iter().position(|byte| *byte == b';') else {
+            return Ok(false);
+        };
+        let digits = rhs[..separator].trim_ascii_end();
+        let suffix = rhs[separator + 1..].trim_ascii_start();
+        return Ok((1..=2).contains(&digits.len())
+            && digits.iter().all(u8::is_ascii_digit)
+            && (digits.len() == 1 || digits[0] != b'0')
+            && (suffix.is_empty() || suffix.starts_with(b"//")));
+    }
+    static LOOKUP_MAP: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+    let lookup = LOOKUP_MAP.get_or_init(|| {
+        regex::bytes::Regex::new(concat!(
+            r#"\A\{[ \t]*\([ \t]*(?<a>[A-Za-z_][A-Za-z0-9_]*)\[(?:"[A-Za-z_][A-Za-z0-9_]*"|'[A-Za-z_][A-Za-z0-9_]*')\],[ \t]*"#,
+            r#"(?<b>[A-Za-z_][A-Za-z0-9_]*)\[(?:"[A-Za-z_][A-Za-z0-9_]*"|'[A-Za-z_][A-Za-z0-9_]*')\][ \t]*\)[ \t]*:[ \t]*"#,
+            r#"(?<c>[A-Za-z_][A-Za-z0-9_]*)\[(?:"[A-Za-z_][A-Za-z0-9_]*"|'[A-Za-z_][A-Za-z0-9_]*')\][ \t]+for[ \t]+"#,
+            r#"(?<item>[A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\}[ \t]*(?:#.*)?\z"#
+        )).expect("valid lookup map expression")
+    });
+    Ok(lookup.captures(&rhs).is_some_and(|matched| {
+        let item = matched.name("item").expect("comprehension variable").as_bytes();
+        ["a", "b", "c"]
+            .into_iter()
+            .all(|name| matched.name(name).is_some_and(|var| var.as_bytes() == item))
+    }))
+}
+
 fn expression_span(bytes: &mut impl ByteSource, start: usize) -> Result<(usize, bool), ErrorResponse> {
     let mut frames: Vec<(u8, bool, usize)> = Vec::new();
     let mut cursor = start;
@@ -2413,13 +2622,15 @@ pub fn sensitive_field_spans(
             value_end(bytes, value_start, Some(scope))?
         } else if !quoted && bytes.at(separator)? == b'=' {
             let scope_end = quoted_scopes.last().map_or(bytes.len(), |scope| scope.0);
-            let (end, preserve) = expression_span(
-                &mut LimitedBytes {
-                    source: bytes,
-                    end: scope_end,
-                },
-                value_start,
-            )?;
+            let mut assignment = LimitedBytes {
+                source: bytes,
+                end: scope_end,
+            };
+            if is_nonsecret_code_assignment(&mut assignment, key_start, key_end, value_start, mode)? {
+                cursor = value_start;
+                continue;
+            }
+            let (end, preserve) = expression_span(&mut assignment, value_start)?;
             if preserve {
                 cursor = value_start;
                 continue;
@@ -2510,7 +2721,7 @@ pub(crate) fn sensitive_header_span(
     scope: (usize, u32),
 ) -> Result<Option<(usize, usize)>, ErrorResponse> {
     let first = bytes.at(start)?;
-    if !matches!(first, b'a' | b'A' | b'p' | b'P' | b'c' | b'C' | b'\\')
+    if !matches!(first, b'a' | b'A' | b'p' | b'P' | b'c' | b'C' | b's' | b'S' | b'\\')
         || (first == b'\\' && start > 0 && bytes.at(start - 1)? == b'\\')
     {
         return Ok(None);
@@ -2523,6 +2734,7 @@ pub(crate) fn sensitive_header_span(
             'a' | 'A' => "authorization",
             'p' | 'P' => "proxy-authorization",
             'c' | 'C' => "cookie",
+            's' | 'S' => "set-cookie",
             _ => return Ok(None),
         };
         let mut position = start;
@@ -2536,10 +2748,10 @@ pub(crate) fn sensitive_header_span(
             position += width;
         }
         while let Some((character, width)) = header_character_at(bytes, position, scope)? {
-            if character.is_whitespace() && (name != "cookie" || !matches!(character, '\n' | '\r')) {
+            if character.is_whitespace() && (!name.ends_with("cookie") || !matches!(character, '\n' | '\r')) {
                 position += width;
             } else if matches!(character, ':' | '=') {
-                return if name == "cookie" {
+                return if name.ends_with("cookie") {
                     cookie_value_span(bytes, position + width, scope)
                 } else {
                     authorization_value_span(bytes, position + width, scope)
@@ -2884,14 +3096,8 @@ pub fn render_text_range(
     mut write: impl FnMut(&[u8]) -> Result<(), ErrorResponse>,
 ) -> Result<(usize, usize, usize), ErrorResponse> {
     let character_count = bytes.cursor.projection.characters;
+    let range = crate::utils::validate_content_range(range, character_count)?;
     let (start_char, end_char) = range.unwrap_or((0, character_count));
-    if start_char > end_char || (range.is_some() && start_char >= character_count) {
-        return Err(crate::utils::invalid_range_response(
-            start_char,
-            end_char,
-            character_count,
-        ));
-    }
     if start_char == end_char {
         return Ok((character_count, 0, 0));
     }
@@ -3960,6 +4166,8 @@ mod tests {
                         ]
                     },
                     "url": "https://example.com/中文",
+                    "Set-Cookie": {"attributes": "fixture-value"},
+                    "response": "Set-Cookie: fixture=value; Path=/fixture\nX-Diagnostic: visible",
                     "command": concat!("前缀😀\nAuthorization: Bearer\t", "fixture-value\n", "word token='quoted-value'"),
                     "values": [
                         1.0,
@@ -4599,7 +4807,14 @@ mod tests {
     #[test]
     fn cookie_headers_keep_complete_values_and_outer_boundaries() {
         use crate::utils::{RedactionMode, redact_text_range_with_mode};
-        for header in ["Cookie:", "cOoKiE:", "COOKIE="] {
+        for header in [
+            "Cookie:",
+            "cOoKiE:",
+            "COOKIE=",
+            "Set-Cookie:",
+            "sEt-CoOkIe:",
+            "SET-COOKIE=",
+        ] {
             for value in [
                 "theme=light; sid=fixture-session-credential",
                 "theme=\"light\"; sid=fixture-session-credential; option='quoted'",
@@ -4681,6 +4896,10 @@ mod tests {
             concat!(
                 r#"{"note":"Cookie: theme=light; sid=fixture-session-credential"#,
                 r#"\u000d\u000aX-Diagnostic: visible","keep":"visible"}"#
+            ),
+            concat!(
+                r#"{"note":"Set-Cookie: theme=light; sid=fixture-session-credential; Path=/fixture"#,
+                r#"\r\nX-Diagnostic: visible","keep":"visible"}"#
             ),
         ] {
             for prefix in [0, BUFFER_BYTES - 25, BUFFER_BYTES - 8, BUFFER_BYTES + 1] {

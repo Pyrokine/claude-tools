@@ -110,7 +110,7 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
-        /// Session IDs
+        /// Session ID or canonical prefix; repeat --sessions for multiple values
         #[arg(long)]
         sessions: Option<Vec<String>>,
 
@@ -176,6 +176,10 @@ enum Commands {
         #[arg(long)]
         output_format: Option<String>,
 
+        /// Export continuation snapshot from next_query
+        #[arg(long)]
+        export_snapshot: Option<String>,
+
         /// Redaction mode: auto, strict, off
         #[arg(long)]
         redaction: Option<String>,
@@ -183,6 +187,10 @@ enum Commands {
         /// Line ranges (e.g., "1-100,200-300,!150-160")
         #[arg(long)]
         lines: Option<String>,
+
+        /// Stop normal search at the last line allowed by a finite --lines range
+        #[arg(long)]
+        bounded_lines: bool,
 
         /// Use regex pattern
         #[arg(long)]
@@ -243,7 +251,7 @@ enum Commands {
         #[arg(long)]
         range: Option<String>,
 
-        /// Output directory (relative path defaults to controlled temp dir, use cwd: prefix to persist in repo)
+        /// Output file or directory; relative paths default to temporary storage, cwd: uses the process working directory
         #[arg(long)]
         output: Option<String>,
 
@@ -790,8 +798,10 @@ async fn main() -> anyhow::Result<()> {
             output,
             overwrite,
             output_format,
+            export_snapshot,
             redaction,
             lines,
+            bounded_lines,
             regex,
             case_sensitive,
             subagents,
@@ -819,6 +829,7 @@ async fn main() -> anyhow::Result<()> {
                     servers: split_csv_param(servers.as_deref()),
                     tools: split_csv_param(tools.as_deref()),
                     lines: parse_optional_line_ranges_param(lines.as_deref())?,
+                    bounded_lines,
                     use_regex: regex,
                     case_sensitive,
                     offset,
@@ -838,6 +849,7 @@ async fn main() -> anyhow::Result<()> {
                     output,
                     overwrite,
                     output_format,
+                    export_snapshot,
                     subagents,
                     structured,
                 })
@@ -1104,6 +1116,29 @@ mod tests {
             };
             assert_eq!(source.as_deref(), Some("/fixture/project/agent-same.jsonl"));
         }
+    }
+
+    #[test]
+    fn cli_help_identifies_repeatable_session_filters() {
+        let help = Cli::try_parse_from(["claude-history", "search", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        assert!(help.to_string().contains("repeat --sessions for multiple values"));
+
+        let cli = Cli::try_parse_from([
+            "claude-history",
+            "search",
+            "--sessions",
+            "session-one",
+            "--sessions",
+            "session-two",
+        ])
+        .unwrap();
+        let Some(Commands::Search { sessions, .. }) = cli.command else {
+            panic!("expected search command");
+        };
+        assert_eq!(sessions.unwrap(), ["session-one", "session-two"]);
     }
 
     #[test]

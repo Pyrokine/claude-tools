@@ -207,11 +207,73 @@ fn normalize_input_path(raw: &str) -> String {
 }
 
 fn paths_equal(left: &str, right: &str, windows_path: bool) -> bool {
-    if windows_path {
-        normalize_input_path(left).eq_ignore_ascii_case(&normalize_input_path(right))
-    } else {
-        normalize_input_path(left) == normalize_input_path(right)
+    let left = normalize_input_path(left);
+    let right = normalize_input_path(right);
+    if !windows_path {
+        return left == right;
     }
+    if left.eq_ignore_ascii_case(&right) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        same_local_windows_directory(&left, &right)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn same_local_windows_directory(left: &str, right: &str) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetDriveTypeW,
+        GetFileInformationByHandleEx,
+    };
+
+    const DRIVE_FIXED: u32 = 3;
+    let (drive, unc) = if left.starts_with(r"\\") {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let [letter, b':', b'\\', ..] = drive.as_bytes() else {
+        return false;
+    };
+    if !letter.is_ascii_alphabetic()
+        || !matches!(Path::new(unc).components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(host, _) if host.eq_ignore_ascii_case("localhost")))
+    {
+        return false;
+    }
+    let root = [u16::from(*letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // 文件身份只在同一台电脑内比较，避免把其他 SMB 主机或映射网络盘当作本机卷
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return false;
+    }
+
+    let identity = |path: &str| {
+        let directory = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let mut info = FILE_ID_INFO::default();
+        // 句柄在查询期间保持打开，输出结构与 FileIdInfo 对应
+        let success = unsafe {
+            GetFileInformationByHandleEx(
+                directory.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        } != 0;
+        (success && info.FileId.Identifier != [0; 16]).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+    };
+    identity(drive).is_some_and(|id| identity(unc) == Some(id))
 }
 
 fn resolve_existing_project_path(project_id: &str) -> Option<PathBuf> {

@@ -1,6 +1,8 @@
 use crate::config::Config;
+use crate::record_reader::{LineStep, LocatedRecord, RecordLines, SourceSpan, reader_error};
 use crate::types::*;
 use crate::utils::*;
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -9,10 +11,184 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 const TMP_PATH_PREFIX: &str = "tmp:";
 const CWD_PATH_PREFIX: &str = "cwd:";
+const GET_OUTPUT_SUGGESTION: &str =
+    "使用 output=tmp:export 保存到受控临时目录，或使用 output=cwd:export 保存到 History 进程的工作目录";
+const GET_CACHED_FILES: usize = 8;
+const GET_BOUNDARIES_PER_FILE: usize = 32;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct GetFileVersion {
+    length: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    modified: (i64, i64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    identity: (u64, [u8; 16]),
+    #[cfg(windows)]
+    modified: i64,
+    #[cfg(windows)]
+    changed: i64,
+}
+
+impl GetFileVersion {
+    fn read(_file: &File, metadata: &fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            Some(Self {
+                length: metadata.len(),
+                identity: (metadata.dev(), metadata.ino()),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::mem::size_of;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+            };
+
+            let handle = _file.as_raw_handle();
+            let mut id = FILE_ID_INFO::default();
+            let mut times = FILE_BASIC_INFO::default();
+            // 两种查询都使用仍打开的同一文件句柄和对应的固定大小结构
+            let identified = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    std::ptr::from_mut(&mut id).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                ) != 0
+                    && GetFileInformationByHandleEx(
+                        handle,
+                        FileBasicInfo,
+                        std::ptr::from_mut(&mut times).cast(),
+                        size_of::<FILE_BASIC_INFO>() as u32,
+                    ) != 0
+            };
+            if !identified || times.ChangeTime == 0 {
+                return None;
+            }
+            Some(Self {
+                length: metadata.len(),
+                identity: (id.VolumeSerialNumber, id.FileId.Identifier),
+                modified: times.LastWriteTime,
+                changed: times.ChangeTime,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = metadata;
+            None
+        }
+    }
+}
+
+struct GetFileBoundaries {
+    path: PathBuf,
+    version: GetFileVersion,
+    boundaries: VecDeque<(usize, u64)>,
+}
+
+type GetBoundaryCache = Mutex<VecDeque<GetFileBoundaries>>;
+
+// 只保留少量已读取记录的行边界；文件身份和版本改变时重新扫描
+static GET_FILE_BOUNDARIES: GetBoundaryCache = Mutex::new(VecDeque::new());
+
+fn get_line_boundary(
+    cache: &GetBoundaryCache,
+    path: &Path,
+    version: GetFileVersion,
+    line: usize,
+) -> Option<(usize, u64)> {
+    let files = cache.lock().ok()?;
+    files
+        .iter()
+        .find(|file| file.path == path && file.version == version)?
+        .boundaries
+        .iter()
+        .copied()
+        .filter(|&(completed_lines, _)| completed_lines < line)
+        .max_by_key(|&(completed_lines, _)| completed_lines)
+}
+
+fn remember_get_line(cache: &GetBoundaryCache, path: PathBuf, version: GetFileVersion, line: usize, span: SourceSpan) {
+    let Ok(mut files) = cache.lock() else {
+        return;
+    };
+    let previous = files.iter().position(|file| file.path == path);
+    let mut file = previous
+        .and_then(|position| files.remove(position))
+        .filter(|file| file.version == version)
+        .unwrap_or(GetFileBoundaries {
+            path,
+            version,
+            boundaries: VecDeque::new(),
+        });
+    for (completed_lines, offset) in [(line - 1, span.start), (line, span.end)] {
+        file.boundaries.retain(|&(existing, _)| existing != completed_lines);
+        file.boundaries.push_back((completed_lines, offset));
+        if file.boundaries.len() > GET_BOUNDARIES_PER_FILE {
+            file.boundaries.pop_front();
+        }
+    }
+    files.push_back(file);
+    if files.len() > GET_CACHED_FILES {
+        files.pop_front();
+    }
+}
+
+fn locate_get_record(
+    cache: &GetBoundaryCache,
+    file: &File,
+    path: PathBuf,
+    line: usize,
+    reference: &str,
+) -> Result<LocatedRecord, ErrorResponse> {
+    let snapshot = file.metadata().map_err(session_io_error)?;
+    let version = GetFileVersion::read(file, &snapshot);
+    let mut boundary = version.and_then(|version| get_line_boundary(cache, &path, version, line));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut remaining = u64::MAX;
+    loop {
+        let (completed_lines, offset) = boundary.unwrap_or_default();
+        let reader = file.try_clone().map_err(session_io_error)?;
+        let mut lines = RecordLines::from_boundary(reader, snapshot.len(), completed_lines, offset)?;
+        let located = loop {
+            match lines.step(&mut remaining, deadline) {
+                Ok(LineStep::Record(record)) if record.line == line => break Ok(record),
+                Ok(LineStep::Record(mut record)) => lines.recycle(&mut record),
+                Ok(LineStep::Yield) => break Err(reader_error("deadline_exceeded", "定位消息超过执行时间")),
+                Ok(LineStep::End) => break Err(reader_error("ref_not_found", format!("ref 不存在: {reference}"))),
+                Err(error) => break Err(error),
+            }
+        };
+        if let Some(version) = version {
+            let observed = file
+                .metadata()
+                .ok()
+                .and_then(|metadata| GetFileVersion::read(file, &metadata));
+            if observed == Some(version) {
+                if let Ok(record) = &located {
+                    remember_get_line(cache, path, version, record.line, record.span);
+                }
+            } else if boundary.take().is_some() {
+                // 来源在定位期间变化时，在原读取边界和时间预算内从文件开头定位
+                continue;
+            }
+        }
+        return located;
+    }
+}
 
 /// Get 参数
 pub struct GetParams {
@@ -63,28 +239,7 @@ pub fn get(config: &Config, params: GetParams) -> Result<GetResponse, ErrorRespo
         available: None,
     })?;
 
-    let snapshot_end = file.metadata().map_err(session_io_error)?.len();
-    let mut lines = crate::record_reader::RecordLines::new(file.try_clone().map_err(session_io_error)?, snapshot_end);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut remaining = u64::MAX;
-    let located = loop {
-        match lines.step(&mut remaining, deadline)? {
-            crate::record_reader::LineStep::Record(record) if record.line == parsed_ref.line => break record,
-            crate::record_reader::LineStep::Record(mut record) => lines.recycle(&mut record),
-            crate::record_reader::LineStep::Yield => {
-                return Err(crate::record_reader::reader_error(
-                    "deadline_exceeded",
-                    "定位消息超过执行时间",
-                ));
-            }
-            crate::record_reader::LineStep::End => {
-                return Err(crate::record_reader::reader_error(
-                    "ref_not_found",
-                    format!("ref 不存在: {}", params.r#ref),
-                ));
-            }
-        }
-    };
+    let located = locate_get_record(&GET_FILE_BOUNDARIES, &file, path, parsed_ref.line, &params.r#ref)?;
     if located.small.is_none() || params.view.as_deref().is_some_and(|view| view != "content") {
         let span = located.span;
         drop(located);
@@ -117,14 +272,7 @@ pub fn get(config: &Config, params: GetParams) -> Result<GetResponse, ErrorRespo
     let image_count = images.len();
     let original_content_size = raw_content.chars().count();
 
-    let selected_range = if let Some((start, end)) = params.range {
-        if start > end || start >= original_content_size {
-            return Err(invalid_range_response(start, end, original_content_size));
-        }
-        Some((start, end.min(original_content_size)))
-    } else {
-        None
-    };
+    let selected_range = validate_content_range(params.range, original_content_size)?;
     let redaction = redact_text_range_with_mode(&raw_content, params.redaction, selected_range);
     let content = redaction.text;
     let selected_content_size = content.chars().count();
@@ -141,6 +289,7 @@ pub fn get(config: &Config, params: GetParams) -> Result<GetResponse, ErrorRespo
             &output_raw,
             &format!("{}.txt", params.r#ref.replace(':', "_")),
             "manifest.json",
+            params.overwrite,
         )?;
         return write_output(OutputWriteRequest {
             output: resolved_output,
@@ -169,8 +318,7 @@ pub fn get(config: &Config, params: GetParams) -> Result<GetResponse, ErrorRespo
             truncation_reason: format!(
                 "content_size {selected_content_size} exceeds max direct response {MAX_DIRECT_SIZE}"
             ),
-            output_suggestion: "使用 output=tmp:export 导出到受控临时目录，或 output=cwd:export 持久化到当前工作目录"
-                .to_string(),
+            output_suggestion: GET_OUTPUT_SUGGESTION.to_string(),
             range_suggestion: format!("0-{}", MAX_DIRECT_SIZE.min(original_content_size)),
             parsed_range: params.range.map(|(start, end)| RangeInfo { start, end }),
             head: content.chars().take(2000).collect(),
@@ -210,6 +358,7 @@ fn get_indexed(
             params.redaction,
         )?
     };
+    let range = validate_content_range(params.range, projection.characters)?;
     let images = if view == "content" {
         indexed.image_sources(file.try_clone().map_err(session_io_error)?, span)?
     } else {
@@ -225,6 +374,7 @@ fn get_indexed(
             output_raw,
             &format!("{}.txt", params.r#ref.replace(':', "_")),
             "manifest.json",
+            params.overwrite,
         )?;
         let retention = resolved.temp_output.then(|| TEMP_OUTPUT_RETENTION.to_string());
         let transaction = OutputTransaction::begin(resolved, params.overwrite)?;
@@ -232,7 +382,7 @@ fn get_indexed(
         let mut lines = 0;
         let mut last = None;
         let (original_content_size, content_size, redacted_count) =
-            render_text_range(&mut text, params.redaction, params.range, |chunk| {
+            render_text_range(&mut text, params.redaction, range, |chunk| {
                 check_work()?;
                 output.write_all(chunk).map_err(session_io_error)?;
                 lines += chunk.iter().filter(|byte| **byte == b'\n').count();
@@ -317,7 +467,7 @@ fn get_indexed(
     let mut head = String::new();
     let mut tail = std::collections::VecDeque::with_capacity(2000);
     let mut collected = 0;
-    let (original_size, content_size, _) = render_text_range(&mut text, params.redaction, params.range, |chunk| {
+    let (original_size, content_size, _) = render_text_range(&mut text, params.redaction, range, |chunk| {
         let chunk = std::str::from_utf8(chunk).map_err(|_| reader_error("parse_error", "逻辑正文 UTF-8 无效"))?;
         for character in chunk.chars() {
             if collected < MAX_DIRECT_SIZE {
@@ -344,7 +494,7 @@ fn get_indexed(
             valid_range: valid_range_label(original_size),
             suggestion: "使用 output 导出或 range 分块读取".to_string(),
             truncation_reason: format!("content_size {content_size} exceeds max direct response {MAX_DIRECT_SIZE}"),
-            output_suggestion: "output=tmp:export 或 output=cwd:export".to_string(),
+            output_suggestion: GET_OUTPUT_SUGGESTION.to_string(),
             range_suggestion: format!("0-{}", MAX_DIRECT_SIZE.min(original_size)),
             parsed_range: params.range.map(|(start, end)| RangeInfo { start, end }),
             head,
@@ -376,7 +526,7 @@ pub fn find_session_file(
     source: Option<&str>,
 ) -> Result<(String, String, PathBuf), ErrorResponse> {
     if let Some(source) = source {
-        let file = crate::session_files::resolve_exact_source(config, source)?;
+        let file = crate::session_files::resolve_exact_source(config, source, false)?;
         if !session_matches_ref(&file.1, session_prefix)
             || project_id
                 .map(|project| config.normalize_project_id(project))
@@ -488,13 +638,14 @@ fn is_temp_output(raw_output: &str, directory: &Path) -> Result<bool, ErrorRespo
     if raw_output.starts_with(TMP_PATH_PREFIX) || !Path::new(raw_output).is_absolute() {
         return Ok(true);
     }
-    Ok(directory.starts_with(controlled_temp_root()?))
+    Ok(directory.starts_with(planned_temp_root()?))
 }
 
 pub fn resolve_output_files(
     raw_output: &str,
     default_file_name: &str,
     default_manifest_name: &str,
+    overwrite: bool,
 ) -> Result<ResolvedOutputFiles, ErrorResponse> {
     validate_output_path(raw_output)?;
     let trimmed = raw_output.trim();
@@ -504,16 +655,13 @@ pub fn resolve_output_files(
         .unwrap_or(trimmed);
     let requested_path = Path::new(path_part);
     let directory = resolve_output_dir(trimmed)?;
-    let is_directory = match fs::metadata(&directory) {
-        Ok(metadata) => metadata.is_dir(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(ErrorResponse {
-                error: "invalid_output_dir".to_string(),
-                message: format!("无法检查输出路径: {error}"),
-                available: None,
-            });
-        }
+    let check_pending = overwrite && requested_path.extension().is_some();
+    let _guard = check_pending
+        .then(|| PUBLISH_LOCK.lock().map_err(|_| invalid_arguments("导出发布状态不可用")))
+        .transpose()?;
+    let is_directory = match output_path_is_dir(&directory)? {
+        Some(is_directory) => is_directory,
+        None => check_pending && is_pending_or_existing_output_directory(&directory)?,
     };
     if requested_path.extension().is_none() || is_directory {
         return Ok(ResolvedOutputFiles {
@@ -709,11 +857,21 @@ fn create_publish_journal(final_dir: &Path, backup: &Path, token: &str) -> Resul
     Ok(journal_path)
 }
 
-fn recover_interrupted_export(final_dir: &Path) -> Result<(), ErrorResponse> {
-    let journal_path = publish_journal_path(final_dir)?;
-    let metadata = match fs::symlink_metadata(&journal_path) {
+fn publish_journal_conflict(path: &Path, reason: &str) -> ErrorResponse {
+    ErrorResponse {
+        error: "output_restore_failed".to_string(),
+        message: format!("导出恢复记录 {} 无效: {reason}", path.display()),
+        available: None,
+    }
+}
+
+fn read_publish_journal(
+    final_dir: &Path,
+    journal_path: &Path,
+) -> Result<Option<(PublishJournal, fs::Metadata, u32)>, ErrorResponse> {
+    let metadata = match fs::symlink_metadata(journal_path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(ErrorResponse {
                 error: "output_restore_failed".to_string(),
@@ -722,16 +880,12 @@ fn recover_interrupted_export(final_dir: &Path) -> Result<(), ErrorResponse> {
             });
         }
     };
-    let conflict = |reason: &str| ErrorResponse {
-        error: "output_restore_failed".to_string(),
-        message: format!("导出恢复记录 {} 无效: {reason}", journal_path.display()),
-        available: None,
-    };
+    let conflict = |reason| publish_journal_conflict(journal_path, reason);
     if !metadata.file_type().is_file() || metadata.len() > PUBLISH_JOURNAL_MAX_BYTES {
         return Err(conflict("类型或大小不符合预期"));
     }
     let mut bytes = Vec::new();
-    File::open(&journal_path)
+    File::open(journal_path)
         .map_err(|_| conflict("无法读取"))?
         .take(PUBLISH_JOURNAL_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -751,6 +905,55 @@ fn recover_interrupted_export(final_dir: &Path) -> Result<(), ErrorResponse> {
         return Err(conflict("目标、备份或版本不匹配"));
     }
     let journal_pid = owner_pid(&journal.owner).ok_or_else(|| conflict("原进程标记无效"))?;
+    Ok(Some((journal, metadata, journal_pid)))
+}
+
+fn owned_backup_exists(backup: &Path, journal_path: &Path) -> Result<bool, ErrorResponse> {
+    match fs::symlink_metadata(backup) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() && bundle_marker_matches(backup) => {
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(publish_journal_conflict(journal_path, "原目录备份不完整或已被修改")),
+    }
+}
+
+fn output_path_is_dir(path: &Path) -> Result<Option<bool>, ErrorResponse> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.is_dir())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ErrorResponse {
+            error: "invalid_output_dir".to_string(),
+            message: format!("无法检查输出路径: {error}"),
+            available: None,
+        }),
+    }
+}
+
+fn is_pending_or_existing_output_directory(final_dir: &Path) -> Result<bool, ErrorResponse> {
+    let journal_path = publish_journal_path(final_dir)?;
+    let pending = read_publish_journal(final_dir, &journal_path).and_then(|entry| {
+        let Some((journal, _, _)) = entry else { return Ok(false) };
+        let backup = final_dir.with_file_name(journal.backup);
+        if !owned_backup_exists(&backup, &journal_path)? {
+            return Err(publish_journal_conflict(&journal_path, "目标与原目录备份均不存在"));
+        }
+        Ok(true)
+    });
+    // 其他进程发布目录后，恢复记录或备份可能已被清理
+    if matches!(pending, Ok(true)) || output_path_is_dir(final_dir)? == Some(true) {
+        Ok(true)
+    } else {
+        pending
+    }
+}
+
+fn recover_interrupted_export(final_dir: &Path) -> Result<(), ErrorResponse> {
+    let journal_path = publish_journal_path(final_dir)?;
+    let Some((journal, metadata, journal_pid)) = read_publish_journal(final_dir, &journal_path)? else {
+        return Ok(());
+    };
+    let conflict = |reason| publish_journal_conflict(&journal_path, reason);
     let age = metadata
         .modified()
         .map_err(|_| conflict("无法确认创建时间"))?
@@ -766,14 +969,8 @@ fn recover_interrupted_export(final_dir: &Path) -> Result<(), ErrorResponse> {
             available: None,
         });
     }
-    let backup = final_dir.parent().unwrap().join(&journal.backup);
-    let backup_exists = match fs::symlink_metadata(&backup) {
-        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() && bundle_marker_matches(&backup) => {
-            true
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        _ => return Err(conflict("原目录备份不完整或已被修改")),
-    };
+    let backup = final_dir.with_file_name(&journal.backup);
+    let backup_exists = owned_backup_exists(&backup, &journal_path)?;
     let final_exists = match fs::symlink_metadata(final_dir) {
         Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() && bundle_marker_matches(final_dir) => {
             true
@@ -824,12 +1021,9 @@ pub struct OutputTransaction {
     created_parents: Vec<PathBuf>,
 }
 
-fn planned_temp_parents(parent: &Path, is_temp: bool) -> Result<Vec<PathBuf>, ErrorResponse> {
-    if !is_temp {
-        return Ok(Vec::new());
-    }
-    let root = controlled_temp_root()?;
-    if !parent.starts_with(&root) {
+fn planned_temp_parents(parent: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>, ErrorResponse> {
+    let Some(root) = root else { return Ok(Vec::new()) };
+    if !parent.starts_with(root) {
         return Err(invalid_arguments("临时输出父目录不属于当前会话"));
     }
     let mut missing = Vec::new();
@@ -848,13 +1042,14 @@ fn planned_temp_parents(parent: &Path, is_temp: bool) -> Result<Vec<PathBuf>, Er
             return Err(invalid_arguments("临时输出父目录超过会话文件数上限"));
         }
     }
-    enforce_session_quota_with_extra(&root, missing.len() + 4, missing.len() as u64 * 4096)?;
+    enforce_session_quota_with_extra(root, missing.len() + 4, missing.len() as u64 * 4096)?;
     missing.reverse();
     Ok(missing)
 }
 
 impl OutputTransaction {
     pub fn begin(output: ResolvedOutputFiles, overwrite: bool) -> Result<Self, ErrorResponse> {
+        let temp_root = output.temp_output.then(controlled_temp_root).transpose()?;
         if overwrite {
             let _guard = PUBLISH_LOCK
                 .lock()
@@ -876,10 +1071,10 @@ impl OutputTransaction {
         } else {
             let resolved = fs::canonicalize(&output.directory).ok();
             let cwd = env::current_dir().ok().and_then(|path| fs::canonicalize(path).ok());
-            let temp = controlled_temp_root().ok();
+            let temp = TEMP_SESSION_PATH.get().and_then(|path| path.as_ref().ok());
             if resolved
                 .as_ref()
-                .is_some_and(|dir| cwd.as_ref() == Some(dir) || temp.as_ref() == Some(dir))
+                .is_some_and(|dir| cwd.as_ref() == Some(dir) || temp == Some(dir))
             {
                 output.directory.join(format!("export-{nonce}"))
             } else {
@@ -901,7 +1096,7 @@ impl OutputTransaction {
             .parent()
             .ok_or_else(|| invalid_arguments("output 必须有父目录"))?
             .to_path_buf();
-        let planned = planned_temp_parents(&parent, output.temp_output)?;
+        let planned = planned_temp_parents(&parent, temp_root.as_deref())?;
         let staging = parent.join(format!(".mcp-history-stage-{nonce}"));
         let mut transaction = Self {
             staging,
@@ -1167,8 +1362,10 @@ fn enforce_session_quota_with_extra(
     additional_entries: usize,
     additional_bytes: u64,
 ) -> Result<(), ErrorResponse> {
-    let temp_root = controlled_temp_root()?;
-    if !staging.starts_with(&temp_root) {
+    let Some(Ok(temp_root)) = TEMP_SESSION_PATH.get() else {
+        return Ok(());
+    };
+    if !staging.starts_with(temp_root) {
         return Ok(());
     }
     let mut retries = 0;
@@ -1408,7 +1605,7 @@ pub fn resolve_output_dir(raw_output: &str) -> Result<PathBuf, ErrorResponse> {
 
     let cwd_root = fs::canonicalize(env::current_dir().map_err(|e| ErrorResponse {
         error: "io_error".to_string(),
-        message: format!("无法获取当前工作目录: {e}"),
+        message: format!("无法获取 History 进程的工作目录：{e}"),
         available: None,
     })?)
     .map_err(|e| ErrorResponse {
@@ -1417,21 +1614,20 @@ pub fn resolve_output_dir(raw_output: &str) -> Result<PathBuf, ErrorResponse> {
         available: None,
     })?;
 
-    let temp_root = controlled_temp_root()?;
-
     if let Some(relative) = trimmed.strip_prefix(CWD_PATH_PREFIX) {
-        return resolve_relative_output_dir(relative, &cwd_root, "cwd:");
+        return resolve_relative_output_dir(relative, &cwd_root, CWD_PATH_PREFIX);
     }
+    let temp_root = planned_temp_root()?;
     if let Some(relative) = trimmed.strip_prefix(TMP_PATH_PREFIX) {
-        return resolve_relative_output_dir(relative, &temp_root, "tmp:");
+        return resolve_relative_output_dir(relative, temp_root, TMP_PATH_PREFIX);
     }
 
-    let raw_path = PathBuf::from(trimmed);
+    let raw_path = Path::new(trimmed);
     if raw_path.is_absolute() {
-        return resolve_absolute_output_dir(&raw_path, &cwd_root, &temp_root);
+        return resolve_absolute_output_dir(raw_path, &cwd_root, temp_root);
     }
 
-    resolve_relative_output_dir(trimmed, &temp_root, TMP_PATH_PREFIX)
+    resolve_relative_output_dir(trimmed, temp_root, TMP_PATH_PREFIX)
 }
 
 fn validate_output_path(raw: &str) -> Result<(), ErrorResponse> {
@@ -1517,48 +1713,74 @@ pub(crate) fn checked_temp_directory(path: &Path) -> Result<fs::Metadata, String
     Ok(metadata)
 }
 
+static TEMP_SESSION_PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+
+fn planned_temp_root() -> Result<&'static Path, ErrorResponse> {
+    TEMP_SESSION_PATH
+        .get_or_init(|| {
+            let mut root = canonicalize_or_ancestor(&env::temp_dir()).map_err(|e| e.to_string())?;
+            for component in ["claude-tools", "mcp-claude-history"] {
+                root.push(component);
+                match fs::symlink_metadata(&root) {
+                    Ok(_) => {
+                        checked_temp_directory(&root)?;
+                        root = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(root.join(format!("session-{}", export_nonce())))
+        })
+        .as_deref()
+        .map_err(|message| temp_root_error(message))
+}
+
 fn controlled_temp_root() -> Result<PathBuf, ErrorResponse> {
-    static SESSION_ROOT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    let path = SESSION_ROOT.get_or_init(|| {
-        let parent = env::temp_dir().join("claude-tools");
-        fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-        checked_temp_directory(&parent)?;
-        let root = parent.join("mcp-claude-history");
-        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        checked_temp_directory(&root)?;
-        set_private_permissions(&root, 0o700).map_err(|e| e.message)?;
-        schedule_temp_cleanup(&root);
-        let session_name = format!("session-{}", export_nonce());
-        let session = root.join(&session_name);
-        fs::create_dir(&session).map_err(|e| e.to_string())?;
+    static INITIALIZED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let session = planned_temp_root()?;
+    let result = INITIALIZED.get_or_init(|| {
+        let root = session.parent().unwrap();
+        let parent = root.parent().unwrap();
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        checked_temp_directory(parent)?;
+        fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        checked_temp_directory(root)?;
+        set_private_permissions(root, 0o700).map_err(|e| e.message)?;
+        schedule_temp_cleanup(root);
+        fs::create_dir(session).map_err(|e| e.to_string())?;
         let result = (|| {
-            set_private_permissions(&session, 0o700).map_err(|e| e.message)?;
+            set_private_permissions(session, 0o700).map_err(|e| e.message)?;
             let mut file = open_private_output_file(&session.join(".mcp-history-session")).map_err(|e| e.message)?;
             let marker = TempSessionMarker {
                 version: 2,
-                session: session_name,
+                session: session.file_name().unwrap().to_string_lossy().into_owned(),
                 owner: process_instance().to_string(),
             };
             file.write_all(&serde_json::to_vec(&marker).map_err(|e| e.to_string())?)
                 .and_then(|()| file.sync_all())
                 .map_err(|e| e.to_string())?;
-            fs::canonicalize(&session).map_err(|e| e.to_string())
+            if fs::canonicalize(session).map_err(|e| e.to_string())? != session {
+                return Err("临时会话目录的实际路径已变化".to_string());
+            }
+            Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_dir_all(&session);
+            let _ = fs::remove_dir_all(session);
         }
         result
     });
-    path.clone().map_err(|message| ErrorResponse {
-        error: if cfg!(windows) {
-            "privacy_not_enforced_on_windows"
-        } else {
-            "io_error"
-        }
-        .to_string(),
-        message,
-        available: None,
-    })
+    result.as_ref().map_err(|message| temp_root_error(message))?;
+    Ok(session.to_path_buf())
+}
+
+fn temp_root_error(message: &str) -> ErrorResponse {
+    let code = if cfg!(windows) {
+        "privacy_not_enforced_on_windows"
+    } else {
+        "io_error"
+    };
+    crate::record_reader::reader_error(code, message)
 }
 
 pub(crate) fn cleanup_expired_temp_sessions() {
@@ -1702,7 +1924,7 @@ fn resolve_absolute_output_dir(absolute: &Path, cwd_root: &Path, temp_root: &Pat
     Err(ErrorResponse {
         error: "invalid_output_dir".to_string(),
         message: format!(
-            "输出目录超出允许范围: {}，仅允许当前工作目录或受控临时目录；临时导出请使用 tmp:relative/path，仓库内持久化请使用 cwd:relative/path",
+            "输出目录超出允许范围：{}，仅允许 History 进程的工作目录或受控临时目录；使用 cwd:relative/path 或 tmp:relative/path 指定各自目录下的路径",
             canonical_target.display()
         ),
         available: Some(serde_json::json!({
@@ -1790,6 +2012,80 @@ mod tests {
             Config { projects_dir: root },
             format!("{}:1", ref_prefix(session_id)),
         )
+    }
+
+    #[test]
+    fn get_ref_reuses_verified_line_boundaries_and_discards_stale_offsets() {
+        use crate::record_reader::WorkControl;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = env::temp_dir().join(format!("mcp-history-get-offset-test-{}", export_nonce()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.jsonl");
+        let prefix = "a".repeat(256) + "\n";
+        let contents = prefix.repeat(2048) + "first\nsecond";
+        fs::write(&source, &contents).unwrap();
+        let cache = GetBoundaryCache::default();
+        let read = |line: usize| {
+            let file = crate::session_files::open_session_file(&source).unwrap();
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let observed = bytes.clone();
+            let control = WorkControl::from_checkpoint(move |size| {
+                observed.fetch_add(size, Ordering::Relaxed);
+                Ok(())
+            });
+            let record = control
+                .run(|| locate_get_record(&cache, &file, source.clone(), line, "fixture:1"))
+                .unwrap();
+            assert_eq!(record.line, line);
+            (record.small.unwrap(), bytes.load(Ordering::Relaxed))
+        };
+        let (first, cold) = read(2049);
+        assert_eq!(first, b"first\n");
+        assert!(cold > 500_000);
+        let (second, warm) = read(2050);
+        assert_eq!(second, b"second");
+        assert_eq!(warm, second.len());
+        assert_eq!(read(2049), (first, 6));
+
+        let mut replacement = prefix.clone().into_bytes();
+        replacement[10] = b'\n';
+        replacement.extend_from_slice(&contents.as_bytes()[prefix.len()..]);
+        assert_eq!(replacement.len(), contents.len());
+        let new_source = root.join("replacement.jsonl");
+        fs::write(&new_source, replacement).unwrap();
+        fs::rename(new_source, &source).unwrap();
+        assert_eq!(read(2050).0, b"first\n");
+        assert_eq!(read(2051), (second, 6));
+
+        let mut file = OpenOptions::new().append(true).open(&source).unwrap();
+        writeln!(file, "-extended").unwrap();
+        drop(file);
+        let (extended, after_append) = read(2051);
+        assert_eq!(extended, b"second-extended\n");
+        assert!(after_append > 500_000);
+
+        let file = crate::session_files::open_session_file(&source).unwrap();
+        let live_source = source.clone();
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let observed = bytes.clone();
+        let control = WorkControl::from_checkpoint(move |size| {
+            if size > 0 && observed.fetch_add(size, Ordering::Relaxed) == 0 {
+                let mut writer = OpenOptions::new().append(true).open(&live_source).unwrap();
+                writeln!(writer, "next").unwrap();
+            }
+            Ok(())
+        });
+        let record = control
+            .run(|| locate_get_record(&cache, &file, source, 2051, "fixture:2051"))
+            .unwrap();
+        assert_eq!(record.small.unwrap(), extended);
+        assert!(bytes.load(Ordering::Relaxed) > 500_000);
+        drop(file);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2564,14 +2860,6 @@ mod tests {
                     block: None,
                 };
                 let output_root = resolve_output_dir(&format!("tmp:range-diagnostics-{}", export_nonce())).unwrap();
-                fs::create_dir_all(&output_root).unwrap();
-                let entries = || {
-                    fs::read_dir(&output_root)
-                        .unwrap()
-                        .map(|entry| entry.unwrap().file_name())
-                        .collect::<std::collections::BTreeSet<_>>()
-                };
-                let original_entries = entries();
                 for (index, range) in ranges.into_iter().enumerate() {
                     let error = get(
                         &config,
@@ -2609,7 +2897,7 @@ mod tests {
                         serde_json::to_value(export_error).unwrap(),
                         serde_json::to_value(error).unwrap()
                     );
-                    assert_eq!(entries(), original_entries);
+                    assert!(!output_root.try_exists().unwrap());
                 }
                 for mode in [RedactionMode::Auto, RedactionMode::Strict, RedactionMode::Off] {
                     let result = get(
@@ -2658,6 +2946,13 @@ mod tests {
                 };
                 let content = fs::read(&output.content).unwrap();
                 let manifest = fs::read(&output.manifest).unwrap();
+                assert!(output_root.parent().unwrap().join(".mcp-history-session").is_file());
+                let entries = || {
+                    fs::read_dir(&output_root)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
                 let published_entries = entries();
                 let error = get(
                     &config,
@@ -2944,6 +3239,20 @@ mod tests {
             view: None,
             block: None,
         };
+        let invalid_indexed = |output, overwrite| GetParams {
+            view: Some("record".to_string()),
+            ..params(output, overwrite, Some((1000, 1001)))
+        };
+        let parent = format!("range-parent-{}", export_nonce());
+        let error = get(&config, invalid_indexed(format!("cwd:{parent}/nested/body.txt"), false)).unwrap_err();
+        assert_eq!(error.error, "invalid_range");
+        assert!(!Path::new(&parent).exists());
+        let interrupt = |directory: &Path| {
+            let backup = directory.with_file_name(format!(".mcp-history-backup-{}", export_nonce()));
+            let journal = create_publish_journal(directory, &backup, &export_nonce()).unwrap();
+            fs::rename(directory, &backup).unwrap();
+            (backup, journal)
+        };
         for prefix in [TMP_PATH_PREFIX, CWD_PATH_PREFIX] {
             let name = format!("{prefix}returned-directory-{}.txt", export_nonce());
             let GetResponse::Output { output, .. } = get(&config, params(name, false, None)).unwrap() else {
@@ -2961,9 +3270,14 @@ mod tests {
                 format!("{prefix}{}", directory.strip_prefix(&output_root).unwrap().display()),
                 format!("{}/", directory.display()),
             ] {
-                let resolved = resolve_output_files(&requested, "message.txt", "manifest.json").unwrap();
+                let (backup, journal) = interrupt(&directory);
+                let explicit_file = directory.join("message.txt").to_string_lossy().into_owned();
+                let error = get(&config, invalid_indexed(explicit_file, true)).unwrap_err();
+                assert_eq!(error.error, "invalid_range");
+                let resolved = resolve_output_files(&requested, "message.txt", "manifest.json", true).unwrap();
                 assert!(!resolved.explicit_file);
                 assert_eq!(resolved.directory, directory);
+                assert!(!directory.exists() && backup.is_dir() && journal.is_file());
                 let GetResponse::Output { output, .. } = get(&config, params(requested, true, Some((0, 8)))).unwrap()
                 else {
                     panic!("expected output response")
@@ -2972,9 +3286,52 @@ mod tests {
                 assert_eq!(output.manifest.parent(), Some(directory.as_path()));
                 assert_eq!(fs::read_to_string(&output.content).unwrap(), "original");
                 assert!(output.manifest.is_file());
+                assert!(!backup.exists() && !journal.exists());
             }
+            let (backup, journal) = interrupt(&directory);
+            let result = crate::search::search(
+                &config,
+                crate::search::SearchParams {
+                    projects: vec!["project".into()],
+                    pattern: "original".into(),
+                    output: Some(directory.to_string_lossy().into_owned()),
+                    overwrite: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .output
+            .unwrap();
+            assert_eq!(result.results, directory.join("search-results.jsonl"));
+            assert_eq!(fs::read_to_string(&result.results).unwrap().lines().count(), 1);
+            assert!(!backup.exists() && !journal.exists());
             fs::remove_dir_all(directory).unwrap();
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_dotted_overwrite_is_recognized_after_initial_lookup_misses() {
+        let root = env::temp_dir().join(format!("mcp-history-classify-publish-{}", export_nonce()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("report.export");
+        let replacement = bundle_paths(&root).directory;
+        published_bundle(&root);
+        fs::rename(&replacement, &target).unwrap();
+        published_bundle(&root);
+        let backup = root.join(format!(".mcp-history-backup-{}", export_nonce()));
+        let token = export_nonce();
+        fs::write(replacement.join(".mcp-history-publish-token"), &token).unwrap();
+        let journal = create_publish_journal(&target, &backup, &token).unwrap();
+        fs::rename(&target, &backup).unwrap();
+        assert_eq!(output_path_is_dir(&target).unwrap(), None);
+
+        fs::rename(&replacement, &target).unwrap();
+        fs::remove_dir_all(backup).unwrap();
+        assert!(is_pending_or_existing_output_directory(&target).unwrap());
+        remove_publish_journal(&journal).unwrap();
+        assert!(is_pending_or_existing_output_directory(&target).unwrap());
+        assert!(!is_pending_or_existing_output_directory(&root.join("new.txt")).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2998,7 +3355,7 @@ mod tests {
             "tmp:foo\"bar",
         ] {
             assert_eq!(
-                resolve_output_files(name, "result.txt", "manifest.json")
+                resolve_output_files(name, "result.txt", "manifest.json", false)
                     .unwrap_err()
                     .error,
                 "invalid_output_dir",

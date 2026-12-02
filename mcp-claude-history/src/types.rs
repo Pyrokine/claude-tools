@@ -141,6 +141,7 @@ fn is_zero(value: &usize) -> bool {
 pub struct SearchStats {
     pub files_scanned: usize,
     pub lines_scanned: usize,
+    pub records_in_scope: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub skipped_invalid_timestamps: usize,
     pub total_matches: usize,
@@ -233,6 +234,8 @@ pub struct SearchOutputInfo {
     pub lines: usize,
     pub redacted_count: usize,
     pub cap_reasons: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_record: Option<serde_json::Value>,
     pub redaction: RedactionInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention: Option<String>,
@@ -390,6 +393,7 @@ pub struct BuildIdentity {
     pub target: String,
     pub profile: String,
     pub build_timestamp_utc: String,
+    pub source_fingerprint: String,
     pub dirty: bool,
     pub reproducible: bool,
 }
@@ -403,6 +407,7 @@ impl BuildIdentity {
             package_version: env!("CARGO_PKG_VERSION").to_string(),
             target: env!("MCP_HISTORY_BUILD_TARGET").to_string(),
             profile: env!("MCP_HISTORY_BUILD_PROFILE").to_string(),
+            source_fingerprint: env!("MCP_HISTORY_SOURCE_FINGERPRINT").to_string(),
             reproducible: commit != "unknown" && build_timestamp_utc != "unknown" && !dirty,
             commit,
             build_timestamp_utc,
@@ -518,28 +523,19 @@ impl Range {
 
 /// 检查行号是否在范围内
 pub fn line_in_ranges(line: usize, ranges: &[Range]) -> bool {
-    if ranges.is_empty() {
-        return true;
-    }
-
-    // 分离包含范围和排除范围
-    let include_ranges: Vec<_> = ranges.iter().filter(|r| !r.exclude).collect();
-    let exclude_ranges: Vec<_> = ranges.iter().filter(|r| r.exclude).collect();
-
-    // 先检查是否被排除
-    for range in &exclude_ranges {
-        if range.in_range(line) {
-            return false;
+    let mut has_inclusion = false;
+    let mut included = false;
+    for range in ranges {
+        if range.exclude {
+            if range.in_range(line) {
+                return false;
+            }
+        } else {
+            has_inclusion = true;
+            included |= range.in_range(line);
         }
     }
-
-    // 如果没有包含范围，默认包含所有
-    if include_ranges.is_empty() {
-        return true;
-    }
-
-    // 检查是否在任一包含范围内
-    include_ranges.iter().any(|r| r.in_range(line))
+    !has_inclusion || included
 }
 
 #[cfg(test)]

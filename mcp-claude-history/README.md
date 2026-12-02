@@ -4,7 +4,7 @@ English | [中文](README_zh.md)
 
 A conversation history search tool for Claude Code
 
-Module version: 2.2.2
+Module version: 2.3.0
 
 Session lists show custom titles alongside UUIDs. Large-history searches preserve exact match counts, filtering and
 pagination.
@@ -123,7 +123,8 @@ Each project includes its authoritative `id`, display `path`, `path_approximate`
 Existing local paths are reconstructed against the filesystem so hyphens, underscores, dots, and spaces remain intact.
 If no unique existing path can be resolved, `path` is a readable fallback and `path_approximate=true`; use `id` for tool
 calls. An existing Windows drive or UNC path may also select the matching project; aliases are canonicalized and
-case-insensitive. If several projects resolve to that path, the call returns `project_ambiguous`.
+case-insensitive. A fixed drive path and an ordinary or extended `\\localhost\...` path match when Windows reports the
+same directory identity. If several projects resolve to that directory, the call returns `project_ambiguous`.
 
 ### history_sessions
 
@@ -141,46 +142,48 @@ Titles and topics are redacted before their 100-character preview is created. Th
 
 ### history_search
 
-| Parameter                 | Type     | Default                | Description                                       |
-| ------------------------- | -------- | ---------------------- | ------------------------------------------------- |
-| `mode`                    | string   | normal                 | `normal`, incremental `scan`, or paged `sources`  |
-| `cursor`                  | string   | -                      | Use the returned scan `next_query`                |
-| `scan_bytes`              | number   | 16777216               | Batch bytes, 16384 to 268435456                   |
-| `scan_ms`                 | number   | 1000                   | Per-batch active-time budget, 10 to 10000 ms      |
-| `structured`              | string   | mode-dependent         | normal: `full`; scan: `preview`; explicit kept    |
-| `pattern`                 | string   | ""                     | Search pattern; empty returns all                 |
-| `project`                 | string   | current                | Project IDs, comma-separated                      |
-| `all`                     | boolean  | false                  | Search all projects                               |
-| `sessions`                | string   | -                      | Session IDs, comma-separated                      |
-| `sources`                 | string[] | -                      | Up to 128 exact paths; excludes `source`          |
-| `output_content`          | string   | preview                | `preview` or `full`; independent of `structured`  |
-| `release`                 | boolean  | false                  | Release a sources catalog using its cursor        |
-| `source`                  | string   | -                      | Exact path from search or scan metadata           |
-| `since`                   | string   | -                      | RFC3339 instant, UTC date, or `today` (inclusive) |
-| `until`                   | string   | -                      | RFC3339 (inclusive), UTC date, or `today`         |
-| `types`                   | string   | assistant,user,summary | Message types, comma-separated                    |
-| `subtypes`                | string   | -                      | Message subtypes, comma-separated                 |
-| `servers`                 | string   | -                      | MCP server filter, comma-separated                |
-| `tools`                   | string   | -                      | MCP tool filter, comma-separated                  |
-| `lines`                   | string   | -                      | Line ranges, e.g. 100-200, !300-400               |
-| `regex`                   | boolean  | false                  | Use regex                                         |
-| `case_sensitive`          | boolean  | false                  | Use case-sensitive matching                       |
-| `subagents`               | boolean  | false                  | Include sidechain and remote-agent transcripts    |
-| `summary`                 | boolean  | false                  | Include grouped counts in `stats.summary`         |
-| `aggregate`               | boolean  | false                  | Return grouped counts without result rows         |
-| `dry_run`                 | boolean  | false                  | Preview selected files without reading content    |
-| `failed_tool_results`     | boolean  | false                  | Require harness-level `is_error=true`             |
-| `tool_payload_errors`     | boolean  | false                  | Require an error in the tool JSON payload         |
-| `output`                  | string   | -                      | Export bundle; relative paths use temp storage    |
-| `overwrite`               | boolean  | false                  | Replace an existing owned export bundle           |
-| `output_format`           | string   | jsonl                  | `jsonl`                                           |
-| `redaction`               | string   | auto                   | `auto`, `strict`, or `off`                        |
-| `offset`                  | number   | 0                      | Skip N results; incompatible with `slice`         |
-| `limit`                   | number   | -                      | Max results; incompatible with `slice`            |
-| `slice`                   | string   | -                      | Slice messages after filtering and sorting        |
-| `max_content`             | number   | 4000                   | Regular preview limit (1 to 1,000,000)            |
-| `max_content_tool_result` | number   | 500                    | Tool-result preview limit (1 to 1,000,000)        |
-| `max_total`               | number   | 40000                  | Compact response bytes, 512 to 10,000,000         |
+| Parameter                 | Type     | Default                | Description                                          |
+| ------------------------- | -------- | ---------------------- | ---------------------------------------------------- |
+| `mode`                    | string   | normal                 | `normal`, incremental `scan`, or paged `sources`     |
+| `cursor`                  | string   | -                      | Use the returned scan `next_query`                   |
+| `scan_bytes`              | number   | 16777216               | Batch bytes, 16384 to 268435456                      |
+| `scan_ms`                 | number   | 1000                   | Per-batch active-time budget, 10 to 10000 ms         |
+| `structured`              | string   | mode-dependent         | normal: `full`; scan: `preview`; explicit kept       |
+| `pattern`                 | string   | ""                     | Search pattern; empty returns all                    |
+| `project`                 | string   | current                | Project IDs, comma-separated                         |
+| `all`                     | boolean  | false                  | Search all projects                                  |
+| `sessions`                | string   | -                      | Session IDs, comma-separated                         |
+| `sources`                 | string[] | -                      | Up to 128 exact paths; excludes `source`             |
+| `output_content`          | string   | preview                | `preview` or `full`; independent of `structured`     |
+| `export_snapshot`         | string   |                        | Copy from an export's `next_query` to resume         |
+| `bounded_lines`           | boolean  | false                  | Stop normal search at the last allowed physical line |
+| `release`                 | boolean  | false                  | Release a sources catalog using its cursor           |
+| `source`                  | string   | -                      | Exact path from search or scan metadata              |
+| `since`                   | string   | -                      | RFC3339 instant, UTC date, or `today` (inclusive)    |
+| `until`                   | string   | -                      | RFC3339 (inclusive), UTC date, or `today`            |
+| `types`                   | string   | assistant,user,summary | Message types, comma-separated                       |
+| `subtypes`                | string   | -                      | Message subtypes, comma-separated                    |
+| `servers`                 | string   | -                      | MCP server filter, comma-separated                   |
+| `tools`                   | string   | -                      | MCP tool filter, comma-separated                     |
+| `lines`                   | string   | -                      | Line ranges, e.g. 100-200, !300-400                  |
+| `regex`                   | boolean  | false                  | Use regex                                            |
+| `case_sensitive`          | boolean  | false                  | Use case-sensitive matching                          |
+| `subagents`               | boolean  | false                  | Include sidechain and remote-agent transcripts       |
+| `summary`                 | boolean  | false                  | Include grouped counts in `stats.summary`            |
+| `aggregate`               | boolean  | false                  | Return grouped counts without inline result rows     |
+| `dry_run`                 | boolean  | false                  | Preview selected files without reading content       |
+| `failed_tool_results`     | boolean  | false                  | Require harness-level `is_error=true`                |
+| `tool_payload_errors`     | boolean  | false                  | Require an error in the tool JSON payload            |
+| `output`                  | string   | -                      | Export bundle; relative paths use temp storage       |
+| `overwrite`               | boolean  | false                  | Replace an existing owned export bundle              |
+| `output_format`           | string   | jsonl                  | `jsonl`                                              |
+| `redaction`               | string   | auto                   | `auto`, `strict`, or `off`                           |
+| `offset`                  | number   | 0                      | Skip N results; incompatible with `slice`            |
+| `limit`                   | number   | -                      | Max results; incompatible with `slice`               |
+| `slice`                   | string   | -                      | Slice messages after filtering and sorting           |
+| `max_content`             | number   | 4000                   | Regular preview limit (1 to 1,000,000)               |
+| `max_content_tool_result` | number   | 500                    | Tool-result preview limit (1 to 1,000,000)           |
+| `max_total`               | number   | 40000                  | Compact response bytes, 512 to 10,000,000            |
 
 Without `project` or `all`, search uses the current project. `sessions` filters that selected project scope; use
 `all=true` to find sessions across projects, or set `project` explicitly. `all=true` and `project` are mutually
@@ -226,6 +229,11 @@ When one record contains several tool blocks, the server, tool, harness error, a
 the same block. The returned tool name, input, result, and error fields come from that block and its associated
 `tool_use_id`.
 
+The `by_tool` and `by_server` summary buckets count matching messages. Each message contributes at most one count per
+bucket dimension. Without tool filters it uses the first tool block; with filters it uses the first block that matches
+all of them. A tool-specific query can therefore count a multi-tool message attributed to a different tool in the
+unfiltered summary.
+
 Names in `tools` are matched using OR. A full `mcp__server__tool` name binds the server and tool on the same block; a
 short name matches the tool across servers. Local names such as `Bash` can be mixed with full MCP names. Explicit
 `servers` filters are combined with `tools` using AND; full tool names do not add global server filters.
@@ -266,11 +274,10 @@ tool strings retain trailing diagnostic text, the next header and later JSON fie
 same boundaries; ranges
 overlapping a credential return one redaction marker.
 
-`auto` and `strict` redact the complete value after `Cookie:` or `Cookie=`, including every cookie pair and its quotes.
-Semicolons and quotes inside a pair do not end the header. Scanning stops at actual or JSON-decoded CR/LF or the
-enclosing
-string boundary. Empty headers leave the next line untouched. Inline content, structured previews, ranges, and exports
-use these same boundaries.
+`auto` and `strict` redact complete `Cookie` and `Set-Cookie` values in text, including cookie pairs, attributes and
+quotes. Both `:` and `=` separators are accepted. Redaction stops at an actual or JSON-decoded CR/LF or at the enclosing
+string boundary, leaving the next header intact. Inline content, structured previews, ranges and exports use the same
+boundaries.
 
 Complete JSON message bodies remain valid JSON after redaction, including JSON embedded in tool-result text. Sensitive
 numbers, booleans, nulls and strings become JSON string markers; nonsensitive values keep their original types. Ranges
@@ -307,12 +314,18 @@ whole-value redaction. This is a limited syntax heuristic: plain text such as `t
 the value is code or a credential. `off` preserves the raw text, and all message tools and exports share these rules,
 with range selection applied to original Unicode positions afterward.
 
+`auto` also preserves small decimal `const unsigned token` declarations and `by_key` dictionary comprehensions whose
+keys and values are field lookups on the loop variable. `history_get(view="record")` keeps unsigned token counts at the
+standard `message.usage` fields of assistant records. String values and fields of the same name inside a tool payload
+still use ordinary redaction.
+
 Names sensitive only in strict mode keep unquoted double-colon namespace and log separators, including `host::method()`
 and `ghost_appearance :: description`. Credential fields such as `password::value`, quoted fields, triple-colon values
 such as `host:::1`, and independent private IP/URL checks retain their existing protection.
 
 `output` accepts a file path or a directory. Use `tmp:relative/path` for controlled temporary storage and
-`cwd:relative/path` to persist under the current working directory. Unprefixed relative paths also use temporary
+`cwd:relative/path` to persist under the History process's working directory. A caller in another Git worktree still
+uses that process directory. Unprefixed relative paths also use temporary
 storage. Each export publishes one directory containing the content, manifest, and any images. By default, directory
 outputs receive a unique suffix; explicit file names such as `results.jsonl` become
 `results.export-<unique>/results.jsonl` by default. With `overwrite=true`, the stable destination is
@@ -320,9 +333,12 @@ outputs receive a unique suffix; explicit file names such as `results.jsonl` bec
 `overwrite=true`. `output.results` for search, `output.content` for the other tools, `output.manifest`, and
 `output_path` where provided give the actual paths. To replace an existing owned export directory, pass that directory
 as `output` and set `overwrite=true` (CLI: `--overwrite`), including when its name contains dots; unrelated directories
-cannot be replaced. Files are staged beside the destination before
-publication. An interrupted replacement is recovered on the next `overwrite=true` request. Recovery from another process
-requires a record older than 30 seconds and confirmation that the publishing process has exited; otherwise it returns
+cannot be replaced. Search checks the output file extension and get checks the requested character range before either tool
+creates or recovers an export. Only temporary exports initialize a temporary session. Files are staged beside the
+destination before publication. If a directory reappears while an overwrite checks for a recovery record, the request
+still treats the destination as a directory. An `overwrite=true` request can recover an interrupted replacement of an
+owned directory, including one with dots in its name. Recovery from another process requires a record older than 30
+seconds and confirmation that the publishing process has exited; otherwise it returns
 `output_busy`. If publication did not finish, the previous bundle is restored. A verified new bundle is kept and its
 backup is removed. An unrecognized state returns `output_restore_failed` without deleting either bundle. Windows output
 paths reject ADS, reserved device names, invalid characters, and trailing spaces or dots. Windows private ACL creation
@@ -330,7 +346,7 @@ or verification failures return `privacy_not_enforced_on_windows`. On MCP startu
 sessions older than 24 hours are removed only when their ownership marker matches and their process has exited. Legacy
 directories, unmarked directories, and `cwd:` output are preserved. Successful `tmp:` exports include the cleanup
 condition in `output.retention`; `cwd:` exports omit that field. Each temporary session is limited to 256 entries and
-128 MiB. Absolute output paths must resolve inside the current working directory or the controlled temporary session.
+128 MiB. Absolute output paths must resolve inside the History process's working directory or its controlled temporary session.
 Existing symlink targets are resolved before `..`, including paths with missing final directories. Relative paths
 continue to reject `..` components.
 
@@ -378,14 +394,19 @@ ignored cache payloads and
 unknown envelope fields unmaterialized. Filename patterns still match message content, with unchanged date, type,
 association, and redaction rules; they do not select source paths. Use `source` for an exact physical file.
 Repeated top-level keys keep the last value. `user` and `assistant` records require `message`; an explicit `null` is valid.
-Time and line filters still validate excluded normal-search records and preserve their tool associations; full-text
-matching uses records inside the selected ranges.
+`lines_scanned` counts physical JSONL lines consumed. `records_in_scope` counts valid searchable records inside the line
+and time ranges before type and text matching; `total_matches` counts matches. By default, normal search validates the
+whole source. Set `bounded_lines=true` (CLI: `--bounded-lines`) to stop at the last physical line allowed by `lines` after
+exclusions. For example, `lines="1-100,!91-100"` stops at line 90. Earlier lines still supply tool associations, including
+lines excluded from matching. A date bound alone cannot skip source bytes because timestamps can be out of order. Use
+exact `source` paths to limit physical sources, or `mode="sources"` with grouped scan to process large source sets in
+batches.
 
 Metadata reduced by `max_total` is listed in `stats.metadata_dimensions`, keyed by fields such as
 `coverage.searched_files` and `summary.by_tool`. Each affected dimension reports `total`, `returned`, and `omitted`; a
-reduced empty array is not a zero distribution. A `response_too_large` error reports the required bytes and a
-`next_query` or exact `history_get` pointer when recovery is available. Follow the returned query without changing its
-filters.
+reduced empty array is not a zero distribution. Reducing only metadata leaves result completeness unchanged. A
+`response_too_large` error reports the required bytes and a `next_query` or exact `history_get` pointer when recovery is
+available. Follow the returned query without changing its filters.
 
 `structured=preview` bounds structured tool fields. `original_bytes` is the UTF-8 byte count of the full redacted JSON
 before preview truncation. The `get` pointer preserves the full ref, project, source, view, original block index, and
@@ -397,11 +418,20 @@ preview. If it cannot fit, use the error's get pointer or budget guidance.
 `output_content=preview` preserves the existing per-record preview limits. Set `output_content=full` with `output` to
 export complete redacted bodies; `max_content` and `max_content_tool_result` continue to control inline and structured
 previews. `structured` independently selects full tool JSON or a bounded preview with an exact get pointer. Sorting
-retains bounded source/record locations rather than full bodies. Export revalidates those locations and streams
-redaction and JSON escaping. The 20,000-row / 16 MiB ceiling applies to complete JSONL entries; the byte cap stops
-before the first entry that does not fit. Source changes, cancellation, and write failures abort publication of the
-bundle. The manifest separates `record_set_complete` from `content_complete`, records `output_content`, and provides
-`unexported_range` as an absolute half-open range in the ordered match set.
+retains source locations and generates bodies one row at a time. With `aggregate=true`, the response and manifest
+include counts over all collected matches; the file still contains the selected rows.
+
+Each bundle is capped at 20,000 rows and 16 MiB and ends on a complete JSONL row. When these limits stop an exact export
+after writing at least one row, `next_query` resumes the remaining range. Reuse the returned filters, range, and
+`export_snapshot` (CLI: `--export-snapshot`) and write to a new bundle. Continuation checks the scanned source bytes,
+ordered match set, and remaining range. Changed content, filters, or range, or a missing exact source, return
+`source_changed` before publishing another bundle.
+
+If the first row exceeds the byte limit, `output.blocked_record` gives an exact `history_get` query for the body or for
+the original `tool_input` or `tool_result` block that exceeded the limit. A `redaction_index_limit` keeps earlier complete
+rows and reports the unwritten range without `next_query`. Cancellation and write failures abort publication. The manifest
+reports `record_set_complete`, `content_complete`, and the absolute half-open `unexported_range`. Scan gaps set
+`unexported_range_exact=false`; use narrower source groups or incremental scan to query those records.
 
 #### Source catalogs and grouped scans
 
@@ -440,8 +470,10 @@ file/physical-line order, preserves duplicate UUID sources, and freezes filters,
 boundaries. Appended suffixes are excluded. Replacement, truncation, and detected source changes fail explicitly. An
 empty result page can still make progress; continue until `scan_complete=true` and `has_more=false`.
 
-`scan_bytes` counts processing reads, including indexing and projection, so it can exceed the unique source-file bytes.
-`scan_ms` limits active batch processing. Scan rejects regex, slice, nonzero offset, output, and dry-run. Its response
+`scan_bytes` limits the combined bytes processed by line scanning, indexing, and projection in one batch. A long line
+can span batches. Cumulative `stats.bytes_processed` counts repeated reads and can exceed the source file size.
+`scan_ms` limits active batch processing. Scan rejects regex, slice,
+nonzero offset, output, and dry-run. Its response
 reports `scan_id`, cumulative `stats`, `scan_complete`, `counts_exact`, and `attribution_complete` separately. Read full
 coverage, effective filters, summary buckets, warnings, and attribution records through `history_scan_metadata`. Invalid
 UTF-8 and malformed JSON records, including oversized records, are counted in `invalid_records` and listed with their
@@ -452,8 +484,11 @@ invalid string escapes use the raw field text. JSON object keys in the oversized
 decoded UTF-8 per key.
 
 Normal search and indexed scans skip internal metadata, including `api-request-blob` cache records without a message
-UUID. These records remain readable with `history_get(view="record")`. Malformed JSON, invalid UTF-8, and incomplete
-conversation messages still produce diagnostics.
+UUID. These records remain readable with `history_get(view="record")`. A `queued_command` attachment with a string
+`prompt`, or an `enqueue` record with string `content`, also has searchable text under `types="other"`. It retains its
+physical source and line and can be a `history_context` anchor without a UUID. The record is classified as `other`,
+regardless of its recorded origin. Malformed JSON, invalid UTF-8, and incomplete conversation messages still produce
+diagnostics.
 
 Frozen source names are stored in a private catalog, capped at 128 MiB per scan, instead of duplicating long paths in
 metadata memory. Coverage pages restore every project, session, and source unchanged. The 32 MiB diagnostic metadata
@@ -465,8 +500,11 @@ Normal search reports omitted coverage entries in `stats.metadata_dimensions`. M
 follow-up limited to that physical file; `max_total` continues to cover the complete response, including metadata.
 
 Normal and scan validate `sessions` within the selected projects and subagent scope. Missing sessions return
-`session_not_found`; ambiguous sessions return `session_ambiguous` with up to two exact source candidates and
-`sources_truncated=true` when more exist. Use `source` to choose one file or `sources` to select several explicitly.
+`session_not_found` with `available.missing_sessions` and `available.matched_sessions`. Retry with the matched
+selectors to query that subset. Ambiguous sessions return `session_ambiguous` with up to two exact source candidates
+and `sources_truncated=true` when more exist. Use `source` to choose one file or `sources` to select several explicitly.
+For multiple session selectors, pass `sessions="abcdef01,23456789"` to MCP, or repeat `--sessions` on the CLI:
+`--sessions abcdef01 --sessions 23456789`.
 
 Cursors belong to the running MCP instance. Repeating the most recently successful request with the same budgets replays
 its response. Changed replay budgets, frozen filters, stale cursors, and another instance return explicit errors. A
@@ -510,6 +548,12 @@ exports.
 | `overwrite` | bool   | Replace an existing owned export bundle                                |
 | `project`   | string | Project ID                                                             |
 | `redaction` | string | `auto`, `strict`, or `off`; default is `auto`                          |
+
+`output="cwd:relative/path"` uses the History process's working directory. For a different worktree, use an allowed
+absolute path or `tmp:` and read the actual path from `output.content`.
+
+Repeated reads in the same History process can start from a recent line position while the source file is unchanged.
+When History detects a change, it locates the requested line from the start of the file.
 
 Large direct responses return `content_too_large` with `content_size`, `valid_range`, `parsed_range`, `head`, `tail`,
 `range_suggestion`, and `output_suggestion`. Range offsets use the original message's Unicode character positions. Auto
@@ -619,9 +663,10 @@ direction, type, subtype, and mutually exclusive range-mode rules as `history_co
 ### history_build_info
 
 Returns the running binary's package version, commit, target, profile, UTC build timestamp, dirty state, and whether the
-identity is reproducible. A dirty local build is never marked reproducible. The CLI equivalent is
-`mcp-claude-history build-info`. The CLI also supports `mcp-claude-history --version`. MCP redaction schemas advertise
-`auto`, `strict` and `off`; the legacy `none` and `raw` values still parse as `off`.
+identity is reproducible. `source_fingerprint` covers the bytes of the crate's Rust sources, build script, manifest, and
+lockfile, so it distinguishes local edits at the same commit. The CLI equivalent is `mcp-claude-history build-info`.
+The CLI also supports `mcp-claude-history --version`. MCP redaction schemas advertise `auto`, `strict` and `off`; the
+legacy `none` and `raw` values still parse as `off`.
 
 ## Usage Examples
 

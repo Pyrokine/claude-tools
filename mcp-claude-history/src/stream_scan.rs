@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 const MAX_SCANS: usize = 4;
 const SCAN_TTL: Duration = Duration::from_secs(20 * 60);
 const MAX_METADATA_BYTES: usize = 32 * 1024 * 1024;
+const MIN_SCAN_BYTES: u64 = 16 * 1024;
 const DEFAULT_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_SCAN_MS: u64 = 1000;
 const DEFAULT_PAGE_LIMIT: usize = 100;
@@ -79,6 +80,7 @@ struct Counters {
     files_total: usize,
     files_scanned: usize,
     lines_scanned: usize,
+    records_in_scope: usize,
     total_matches: usize,
     returned_count: usize,
     bytes_processed: u64,
@@ -271,7 +273,7 @@ impl Gate {
             Ok(Command::Next) => Err(reader_error("scan_protocol_error", "扫描尚未收到批次预算")),
         }
     }
-    fn checkpoint(&self, bytes: usize) -> Result<(), ErrorResponse> {
+    fn checkpoint(&self, maximum: usize) -> Result<usize, ErrorResponse> {
         let mut state = self
             .state
             .lock()
@@ -294,15 +296,25 @@ impl Gate {
             }
             self.permission(&mut state)?;
         }
-        if let Some(active) = &mut state.active {
-            active.bytes = active.bytes.saturating_sub(bytes as u64);
-        }
+        let active = state.active.as_mut().expect("checkpoint acquired a scan batch");
+        let granted = active.bytes.min(maximum as u64);
+        active.bytes -= granted;
         self.metadata
             .lock()
             .map_err(|_| reader_error("scan_state_error", "扫描统计锁不可用"))?
             .counters
-            .bytes_processed += bytes as u64;
-        Ok(())
+            .bytes_processed += granted;
+        Ok(granted as usize)
+    }
+    fn line_budget(&self) -> Result<(u64, Instant), ErrorResponse> {
+        self.checkpoint(0)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| reader_error("scan_state_error", "扫描状态锁不可用"))?;
+        let active = state.active.as_ref().expect("checkpoint acquired a scan batch");
+        // A deadline can renew the batch before accounting, so one read fits the smallest new grant.
+        Ok((active.bytes.min(MIN_SCAN_BYTES), active.deadline))
     }
     fn row(&self, result: SearchResult) -> Result<(), ErrorResponse> {
         self.checkpoint(0)?;
@@ -372,6 +384,9 @@ impl Default for ScanStore {
 }
 
 fn prepare_scan_params(config: &Config, params: SearchParams) -> Result<SearchParams, ErrorResponse> {
+    if params.bounded_lines {
+        return Err(invalid_arguments("bounded_lines 仅用于 normal"));
+    }
     let mut params = search::prepare_search_params(params)?;
     if !params.ignored_keys.is_empty() {
         return Err(invalid_arguments(format!(
@@ -559,7 +574,7 @@ impl ScanStore {
         self.prune()?;
         let bytes = request.scan_bytes.unwrap_or(DEFAULT_SCAN_BYTES);
         let milliseconds = request.scan_ms.unwrap_or(DEFAULT_SCAN_MS);
-        if !(16 * 1024..=256 * 1024 * 1024).contains(&bytes) || !(10..=10_000).contains(&milliseconds) {
+        if !(MIN_SCAN_BYTES..=256 * 1024 * 1024).contains(&bytes) || !(10..=10_000).contains(&milliseconds) {
             return Err(invalid_arguments(
                 "scan_bytes 必须为 16384..268435456，scan_ms 必须为 10..10000",
             ));
@@ -643,7 +658,7 @@ impl ScanStore {
                 .name("history-scan".to_string())
                 .spawn(move || {
                     let control_gate = gate.clone();
-                    let control = WorkControl::from_checkpoint(move |bytes| control_gate.checkpoint(bytes));
+                    let control = WorkControl::from_read_budget(move |maximum| control_gate.checkpoint(maximum));
                     let result = control.run(|| scan_files(&config, params, &gate, &worker_metadata));
                     if let Ok(mut metadata) = worker_metadata.lock()
                         && let Err(error) = &result
@@ -1251,6 +1266,7 @@ fn scan_files(
             status: "pending".to_string(),
             lines: 0,
         });
+        scan.counters.files_total = scan.files.len();
         snapshots.push(metadata);
         Ok(())
     };
@@ -1279,7 +1295,6 @@ fn scan_files(
         let mut metadata = shared
             .lock()
             .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
-        metadata.counters.files_total = snapshots.len();
         metadata.phase = "records".to_string();
         for warning in &params.warnings {
             metadata.reserve(warning.len() + 32)?;
@@ -1315,8 +1330,8 @@ fn scan_files(
             metadata.active_source = Some(snapshot.clone());
         }
         loop {
-            let mut remaining = u64::MAX;
-            let mut located = match lines.step(&mut remaining, Instant::now() + Duration::from_secs(120))? {
+            let (mut remaining, deadline) = gate.line_budget()?;
+            let mut located = match lines.step(&mut remaining, deadline)? {
                 LineStep::Record(record) => record,
                 LineStep::Yield => continue,
                 LineStep::End => break,
@@ -1347,7 +1362,13 @@ fn scan_files(
                             } else {
                                 let time_match =
                                     time_in_range(&record.timestamp, params.since.as_ref(), params.until.as_ref());
-                                if time_match == TimeRangeMatch::UnparseableTimestamp {
+                                if time_match == TimeRangeMatch::Matches {
+                                    shared
+                                        .lock()
+                                        .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?
+                                        .counters
+                                        .records_in_scope += 1;
+                                } else if time_match == TimeRangeMatch::UnparseableTimestamp {
                                     let mut metadata = shared
                                         .lock()
                                         .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
@@ -1531,7 +1552,7 @@ fn indexed_result(
     shared: &Arc<Mutex<ScanMetadata>>,
 ) -> Result<Option<SearchResult>, ErrorResponse> {
     let mut attribution = Vec::new();
-    let mut invalid_timestamps = 0;
+    let mut scope = search::SearchScopeCounts::default();
     let result = search::build_indexed_search_result(
         &RecordBuildContext {
             project_id: &snapshot.project,
@@ -1547,13 +1568,14 @@ fn indexed_result(
         || snapshot_file(snapshot),
         tracker,
         &mut attribution,
-        &mut invalid_timestamps,
+        &mut scope,
     )?;
     let mut metadata = shared
         .lock()
         .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
-    metadata.counters.invalid_timestamps += invalid_timestamps;
-    if invalid_timestamps > 0 {
+    metadata.counters.records_in_scope += scope.records_in_scope;
+    metadata.counters.invalid_timestamps += scope.invalid_timestamps;
+    if scope.invalid_timestamps > 0 {
         metadata.issue(
             &snapshot.project,
             &snapshot.session,
@@ -2135,9 +2157,29 @@ mod tests {
                     scan.available.as_ref().unwrap()["sources"]
                 );
             }
-            store
-                .release(scan.available.as_ref().unwrap()["scan_id"].as_str().unwrap())
-                .unwrap();
+            let scan_id = scan.available.as_ref().unwrap()["scan_id"].as_str().unwrap();
+            let metadata: Value = serde_json::from_str(
+                &store
+                    .metadata(MetadataRequest {
+                        scan_id: scan_id.to_string(),
+                        cursor: None,
+                        limit: 100,
+                        max_total: 40_000,
+                        release: false,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            let files: Vec<_> = metadata["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["kind"] == "files")
+                .collect();
+            assert_eq!(metadata["stats"]["files_total"], files.len());
+            assert_eq!(metadata["stats"]["files_scanned"], 0);
+            assert!(files.iter().all(|item| item["value"]["status"] == "pending"));
+            store.release(scan_id).unwrap();
         }
         let store = ScanStore::default();
         let mut request = fixture.request();
@@ -3725,6 +3767,64 @@ mod tests {
         assert_eq!(last["stats"]["returned_count"], 50_005);
         assert_eq!(last["stats"]["lines_scanned"], 50_005);
         store.release(last["scan_id"].as_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn scan_line_index_and_projection_reads_respect_each_remaining_batch_budget() {
+        let fixture = Fixture::new([
+            human("first needle"),
+            human(format!("long-{}-needle", "x".repeat(90_000))),
+            human(format!("前缀{} needle😀", "x".repeat(MAX_JSONL_LINE_BYTES + 123))),
+            human("last needle"),
+        ]);
+        let store = ScanStore::default();
+        let mut request = fixture.request();
+        request.params.pattern = "needle".to_string();
+        request.params.max_content = 32;
+        request.params.redaction = RedactionMode::Off;
+        request.scan_ms = Some(10_000);
+        let mut budget = MIN_SCAN_BYTES;
+        request.scan_bytes = Some(budget);
+        let mut current = page(&store, &fixture, request);
+        let mut processed = 0;
+        let mut lines = Vec::new();
+        let mut batches = 0;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            assert!(Instant::now() < deadline, "scan did not finish");
+            let total = current["stats"]["bytes_processed"].as_u64().unwrap();
+            assert!(
+                total >= processed && total - processed <= budget,
+                "{processed}..{total} exceeds {budget}"
+            );
+            processed = total;
+            for row in current["results"].as_array().unwrap() {
+                assert!(row["content"].as_str().unwrap().contains("needle"));
+                lines.push(row["line"].as_u64().unwrap());
+            }
+            batches += 1;
+            if current["has_more"] == false {
+                break;
+            }
+            let mut next = next_request(&current);
+            budget = if batches % 2 == 0 {
+                MIN_SCAN_BYTES * 8 + 3
+            } else {
+                MIN_SCAN_BYTES * 16 + 7
+            };
+            next.scan_bytes = Some(budget);
+            current = page(&store, &fixture, next);
+        }
+        assert!(batches > 2);
+        assert!(processed > fixture.source.metadata().unwrap().len() * 2);
+        assert_eq!(lines, [1, 2, 3, 4]);
+        assert_eq!(current["stats"]["lines_scanned"], 4);
+        assert_eq!(current["stats"]["oversized_records"], 1);
+        assert_eq!(current["stats"]["total_matches"], 4);
+        assert_eq!(current["stats"]["files_scanned"], 1);
+        assert_eq!(current["scan_complete"], true);
+        assert_eq!(current["counts_exact"], true);
+        store.release(current["scan_id"].as_str().unwrap()).unwrap();
     }
 
     #[test]

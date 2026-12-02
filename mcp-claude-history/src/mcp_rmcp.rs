@@ -157,7 +157,7 @@ pub struct SearchToolParams {
     pub tool_payload_errors: Option<bool>,
     #[serde(default, alias = "dryRun", alias = "explain")]
     pub dry_run: Option<bool>,
-    /// normal 导出 JSONL bundle；相对路径默认 tmp:，cwd: 只接受当前工作目录下的相对路径；使用返回的实际 output 路径
+    /// normal 导出 JSONL bundle；相对路径默认 tmp:；cwd: 以 MCP 服务进程的工作目录为基准，使用返回的实际 output 路径
     #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
@@ -165,11 +165,17 @@ pub struct SearchToolParams {
     /// search 导出只支持 jsonl，不能使用 json；scan 不支持 output
     #[serde(default)]
     pub output_format: Option<String>,
+    /// 按 next_query 续读时，保留导出标识、筛选条件与剩余范围
+    #[serde(default)]
+    pub export_snapshot: Option<String>,
     #[serde(default)]
     #[schemars(with = "Option<RedactionSchema>")]
     pub redaction: Option<String>,
     #[serde(default)]
     pub lines: Option<String>,
+    /// normal 设置为 true 时读取到 lines 包含范围减去排除范围后的末行
+    #[serde(default)]
+    pub bounded_lines: Option<bool>,
     /// normal 将 pattern 作为 Rust regex，拒绝 look-around 和 backreference；scan 不支持 regex
     #[serde(default)]
     pub regex: Option<bool>,
@@ -246,7 +252,7 @@ pub struct GetToolParams {
     /// 原始视图的 Unicode 字符半开范围，使用 start-end，例如 0-100000，end 为排他端点
     #[serde(default)]
     pub range: Option<String>,
-    /// 导出事务 bundle，支持 tmp:（受控临时会话根）和 cwd:（当前工作目录）；相对路径默认 tmp:；绝对路径仅允许当前工作目录或受控临时会话根内，使用返回的实际 output 路径
+    /// 导出事务 bundle；cwd: 以 MCP 服务进程的工作目录为基准；相对路径默认 tmp:；绝对路径仅允许服务进程工作目录或受控临时会话根内，使用返回的实际 output 路径
     #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
@@ -301,7 +307,7 @@ pub struct ContextToolParams {
         range(min = 512, max = 10000000)
     )]
     pub max_total: Option<usize>,
-    /// 导出到文件，支持 tmp: / cwd: 前缀
+    /// 导出到文件；tmp: 写入受控临时目录，cwd: 以 MCP 服务进程的工作目录为基准
     #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
@@ -357,6 +363,7 @@ pub struct TraceToolParams {
     /// `forward` or `backward`; applies only to until_type.
     #[serde(default)]
     pub direction: Option<String>,
+    /// 导出到文件；tmp: 写入受控临时目录，cwd: 以 MCP 服务进程的工作目录为基准
     #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
@@ -523,6 +530,7 @@ impl McpHistoryService {
             servers,
             tools,
             lines,
+            bounded_lines: p.bounded_lines.unwrap_or(false),
             use_regex: p.regex.unwrap_or(false),
             case_sensitive: p.case_sensitive.unwrap_or(false),
             offset: p.offset.unwrap_or(0),
@@ -542,6 +550,7 @@ impl McpHistoryService {
             output: p.output,
             overwrite: p.overwrite.unwrap_or(false),
             output_format: p.output_format,
+            export_snapshot: p.export_snapshot,
             subagents: p.subagents.unwrap_or(false),
             structured: p.structured,
         };
@@ -819,6 +828,99 @@ mod tests {
         let context = rmcp::service::RequestContext::new(RequestId::Number(0), running.peer().clone());
         running.cancel().await.unwrap();
         context
+    }
+
+    #[tokio::test]
+    async fn history_search_export_continuation_rejects_changed_range_content_and_missing_exact_source() {
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("history-export-mcp-{}", std::process::id()));
+        fs::create_dir_all(root.join("project")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let source = root.join("project/session.jsonl");
+        let fill = |suffix: char| {
+            let mut file = fs::File::create(&source).unwrap();
+            let payload = "x".repeat(6 * 1024 * 1024);
+            for (uuid, day) in [("middle", 2), ("early", 1), ("late", 3)] {
+                let row = serde_json::json!({"uuid":uuid,"type":"user","timestamp":format!("2026-01-0{day}T00:00:00Z"),
+                    "message":{"content":format!("{payload}{suffix}")}});
+                serde_json::to_writer(&mut file, &row).unwrap();
+                writeln!(file).unwrap();
+            }
+            file
+        };
+        drop(fill('A'));
+        let service = McpHistoryService {
+            config: Config {
+                projects_dir: root.clone(),
+            },
+            scans: crate::stream_scan::ScanStore::default(),
+            tool_router: McpHistoryService::tool_router(),
+        };
+        let call = async |query: serde_json::Value| {
+            let wrapped = service
+                .history_search(Parameters(serde_json::from_value(query).unwrap()), test_context().await)
+                .await
+                .unwrap();
+            let wrapped = serde_json::to_value(wrapped).unwrap();
+            let reply: serde_json::Value =
+                serde_json::from_str(wrapped["content"][0]["text"].as_str().unwrap()).unwrap();
+            (wrapped["isError"] == true, reply)
+        };
+        let first = serde_json::json!({"source":source,"slice":"[0:3]","output":"tmp:review-mcp-first",
+            "output_content":"full","redaction":"off"});
+        let (error, response) = call(first.clone()).await;
+        assert!(!error, "{response}");
+        let mut next = response["next_query"].clone();
+        assert_eq!(next["slice"], "[2:3]");
+        assert_eq!(next["source"], source.to_str().unwrap());
+        let first_path = std::path::Path::new(response["output"]["results"].as_str().unwrap());
+        let first_contents = fs::read_to_string(first_path).unwrap();
+        let uuids: Vec<_> = first_contents
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["uuid"].clone())
+            .collect();
+        assert_eq!(uuids, ["early", "middle"]);
+
+        next["output"] = serde_json::json!("tmp:review-mcp-resume");
+        let (error, resumed) = call(next.clone()).await;
+        assert!(!error, "{resumed}");
+        let remaining_path = std::path::Path::new(resumed["output"]["results"].as_str().unwrap());
+        let remaining: serde_json::Value = serde_json::from_slice(&fs::read(remaining_path).unwrap()).unwrap();
+        assert_eq!(remaining["uuid"], "late");
+        assert_eq!(resumed["has_more"], false);
+
+        for slice in ["[1:3]", "[2:2]"] {
+            let mut shifted = next.clone();
+            shifted["slice"] = serde_json::json!(slice);
+            let (error, response) = call(shifted).await;
+            assert!(error);
+            assert_eq!(response["error"], "source_changed");
+        }
+        let original_metadata = fs::metadata(&source).unwrap();
+        fill('B')
+            .set_times(fs::FileTimes::new().set_modified(original_metadata.modified().unwrap()))
+            .unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().len(), original_metadata.len());
+        let (error, response) = call(next.clone()).await;
+        assert!(error);
+        assert_eq!(response["error"], "source_changed");
+
+        let mut outside = next.clone();
+        outside["source"] = serde_json::json!(root.with_extension("jsonl"));
+        let (error, response) = call(outside).await;
+        assert!(error);
+        assert_eq!(response["error"], "invalid_arguments");
+        fs::remove_file(&source).unwrap();
+        for (query, expected) in [(next, "source_changed"), (first, "source_unavailable")] {
+            let (error, response) = call(query).await;
+            assert!(error);
+            assert_eq!(response["error"], expected);
+        }
+        assert_eq!(fs::read_to_string(first_path).unwrap(), first_contents);
+        fs::remove_dir_all(remaining_path.parent().unwrap()).unwrap();
+        fs::remove_dir_all(first_path.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2843,6 +2945,105 @@ mod tests {
                     serde_json::from_str(wrapper["content"][0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(error["error"], expected, "{tool}/{until_ref}");
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_records_and_usage_counts_use_existing_tool_views() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("history-queue-usage-{}", std::process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let path = project.join("fixture-session.jsonl");
+        let timestamp = "2026-01-01T00:00:00Z";
+        let records = [
+            serde_json::json!({"uuid":"a", "type":"assistant", "timestamp":timestamp, "message":{
+                "role":"assistant", "content":"done", "usage":{
+                    "input_tokens": 13, "output_tokens": 5, "cache_read_input_tokens": 4,
+                    "cache_creation_input_tokens": "q7", "cache_creation":{"ephemeral_5m_input_tokens": 2},
+                    "unrelated":{"input_tokens":9}
+                }
+            }}),
+            serde_json::json!({"type":"attachment", "timestamp":timestamp, "attachment":{
+                "type":"queued_command", "prompt":"queued attachment", "humanTurn":true, "origin":{"kind":"human"}
+            }}),
+            serde_json::json!({"type":"queue-operation", "operation":"enqueue", "timestamp":timestamp,
+                "content":"queued entry", "ignored":"x".repeat(crate::utils::MAX_JSONL_LINE_BYTES)
+            }),
+            serde_json::json!({"type":"queue-operation", "operation":"remove", "timestamp":timestamp,
+                "content":"queued ignored"
+            }),
+        ];
+        fs::write(
+            &path,
+            records.iter().map(|record| format!("{record}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let source = path.canonicalize().unwrap();
+        let service = McpHistoryService {
+            config: Config {
+                projects_dir: root.clone(),
+            },
+            scans: crate::stream_scan::ScanStore::default(),
+            tool_router: McpHistoryService::tool_router(),
+        };
+        let value = |result: CallToolResult| {
+            let wrapper = serde_json::to_value(result).unwrap();
+            assert_ne!(wrapper["isError"], true, "{wrapper}");
+            serde_json::from_str::<serde_json::Value>(wrapper["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let result = value(
+            service
+                .history_search(
+                    Parameters(
+                        serde_json::from_value(serde_json::json!({
+                            "source":source, "pattern":"queued", "types":"other", "structured":"preview"
+                        }))
+                        .unwrap(),
+                    ),
+                    test_context().await,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(result["stats"]["total_matches"], 2);
+        assert_eq!(result["results"][0]["type"], "other");
+        assert_eq!(result["results"][0]["line"], 2);
+        assert_eq!(result["results"][1]["line"], 3);
+        assert_eq!(result["results"][0]["source"], source.to_string_lossy().as_ref());
+        for (line, text) in [(2, "queued attachment"), (3, "queued entry")] {
+            let result = value(service.history_context(Parameters(serde_json::from_value(serde_json::json!({
+                "source":source, "ref":format!("fixture-session:{line}"), "types":"user", "pattern":"unrelated",
+                "before":0, "after":0
+            })).unwrap()), test_context().await).await.unwrap());
+            assert_eq!(result["messages"][0]["is_anchor"], true);
+            assert_eq!(result["messages"][0]["type"], "other");
+            assert_eq!(result["messages"][0]["content"], text);
+        }
+        for redaction in ["auto", "strict"] {
+            let result = value(
+                service
+                    .history_get(
+                        Parameters(
+                            serde_json::from_value(serde_json::json!({
+                                "source":source, "ref":"fixture-session:1", "view":"record", "redaction":redaction
+                            }))
+                            .unwrap(),
+                        ),
+                        test_context().await,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let record: serde_json::Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            let usage = &record["message"]["usage"];
+            assert_eq!(usage["input_tokens"], 13);
+            assert_eq!(usage["output_tokens"], 5);
+            assert_eq!(usage["cache_read_input_tokens"], 4);
+            assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 2);
+            assert_eq!(usage["cache_creation_input_tokens"], "[redacted]");
+            assert_eq!(usage["unrelated"]["input_tokens"], "[redacted]");
         }
         fs::remove_dir_all(root).unwrap();
     }

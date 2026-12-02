@@ -629,6 +629,12 @@ pub fn parse_message_record(
         #[serde(borrow, deserialize_with = "present_raw_value")]
         message: Option<&'a serde_json::value::RawValue>,
         #[serde(borrow, deserialize_with = "present_raw_value")]
+        operation: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, deserialize_with = "present_raw_value")]
+        content: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, deserialize_with = "present_raw_value")]
+        attachment: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, deserialize_with = "present_raw_value")]
         is_compact_summary: Option<&'a serde_json::value::RawValue>,
         #[serde(borrow, deserialize_with = "present_raw_value")]
         is_meta: Option<&'a serde_json::value::RawValue>,
@@ -652,6 +658,9 @@ pub fn parse_message_record(
             ("parentUuid", fields.parent_uuid),
             ("sourceToolAssistantUUID", fields.source_tool_assistant_upper),
             ("sourceToolAssistantUuid", fields.source_tool_assistant_lower),
+            ("operation", fields.operation),
+            ("content", fields.content),
+            ("attachment", fields.attachment),
         ],
         Err(_) => {
             // 重复字段沿用原映射的最后值优先语义
@@ -670,6 +679,9 @@ pub fn parse_message_record(
                 "parentUuid",
                 "sourceToolAssistantUUID",
                 "sourceToolAssistantUuid",
+                "operation",
+                "content",
+                "attachment",
             ]
             .map(|name| (name, fallback.get(name).copied()))
         }
@@ -680,7 +692,47 @@ pub fn parse_message_record(
             .find(|(key, _)| *key == name)
             .and_then(|(_, value)| *value)
     };
-    let record_type = get("type").and_then(|value| serde_json::from_str::<String>(value.get()).ok());
+    let decoded = |name| get(name).and_then(|value| serde_json::from_str::<String>(value.get()).ok());
+    let record_type = decoded("type");
+    let queued_text = match record_type.as_deref() {
+        Some("queue-operation") if decoded("operation").as_deref() == Some("enqueue") => get("content"),
+        Some("attachment") => get("attachment")
+            .and_then(|value| {
+                serde_json::from_str::<std::collections::BTreeMap<String, &serde_json::value::RawValue>>(value.get())
+                    .ok()
+            })
+            .filter(|attachment| {
+                attachment
+                    .get("type")
+                    .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+                    .as_deref()
+                    == Some("queued_command")
+            })
+            .and_then(|attachment| attachment.get("prompt").copied()),
+        _ => None,
+    };
+    if let Some(text) = queued_text.filter(|value| value.get().starts_with('"')) {
+        let timestamp =
+            decoded("timestamp").ok_or_else(|| <serde_json::Error as serde::de::Error>::missing_field("timestamp"))?;
+        let uuid = get("uuid")
+            .map(|value| serde_json::from_str(value.get()))
+            .transpose()?
+            .unwrap_or_default();
+        let prompt = serde_json::from_str::<String>(text.get())?;
+        let message = retain_message
+            .is_none_or(|retain| retain(&timestamp))
+            .then(|| serde_json::json!({"content": prompt}));
+        return Ok(Some(MessageRecord {
+            uuid,
+            msg_type: record_type.expect("recognized queue record"),
+            timestamp,
+            message,
+            is_compact_summary: false,
+            is_meta: false,
+            parent_uuid: None,
+            source_tool_assistant_uuid: None,
+        }));
+    }
     if is_internal_record(record_type.as_deref(), get("uuid").is_some(), get("message").is_some()) {
         return Ok(None);
     }
@@ -692,16 +744,19 @@ pub fn parse_message_record(
             .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
             .is_some_and(|timestamp| !retain(&timestamp))
     });
-    let fields = fields.into_iter().filter_map(|(name, value)| {
-        value.map(|value| {
-            let value = if association_only && name == "message" {
-                MessageField::Association(value)
-            } else {
-                MessageField::Raw(value)
-            };
-            (name, value)
-        })
-    });
+    let fields = fields
+        .into_iter()
+        .filter(|(name, _)| !matches!(*name, "operation" | "content" | "attachment"))
+        .filter_map(|(name, value)| {
+            value.map(|value| {
+                let value = if association_only && name == "message" {
+                    MessageField::Association(value)
+                } else {
+                    MessageField::Raw(value)
+                };
+                (name, value)
+            })
+        });
     <MessageRecord as serde::Deserialize>::deserialize(serde::de::value::MapDeserializer::new(fields)).map(Some)
 }
 
@@ -1704,7 +1759,18 @@ pub(crate) fn valid_range_label(original_content_size: usize) -> String {
     valid_range_example(original_content_size).unwrap_or_else(|| "empty content has no valid range".to_string())
 }
 
-pub(crate) fn invalid_range_response(start: usize, end: usize, original_content_size: usize) -> ErrorResponse {
+pub(crate) fn validate_content_range(
+    range: Option<(usize, usize)>,
+    original_content_size: usize,
+) -> Result<Option<(usize, usize)>, ErrorResponse> {
+    let Some((start, end)) = range else { return Ok(None) };
+    if start > end || start >= original_content_size {
+        return Err(invalid_range_response(start, end, original_content_size));
+    }
+    Ok(Some((start, end.min(original_content_size))))
+}
+
+fn invalid_range_response(start: usize, end: usize, original_content_size: usize) -> ErrorResponse {
     ErrorResponse {
         error: "invalid_range".to_string(),
         message: format!(
@@ -2583,6 +2649,18 @@ fn collect_sensitive_field_edits(text: &str, mode: RedactionMode) -> Vec<Redacti
             json_like_value_end(bytes, value_start, Some(scope))
         } else if quoted_content_start.is_none() && bytes[separator] == b'=' {
             let scope_end = quoted_scopes.last().map_or(bytes.len(), |scope| scope.0);
+            if crate::record_reader::is_nonsecret_code_assignment(
+                &mut crate::record_reader::SliceBytes(&bytes[..scope_end]),
+                key_start,
+                key_end,
+                value_start,
+                mode,
+            )
+            .expect("in-memory UTF-8 text")
+            {
+                cursor = value_start;
+                continue;
+            }
             let (end, preserve) = code_rhs_span(&bytes[..scope_end], value_start);
             if preserve {
                 // Inspect nested assignments even when the enclosing expression is preserved.
@@ -4282,6 +4360,34 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mcp-history-acl-concurrent-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap();
         set_private_permissions(&root, 0o700).unwrap();
+        let existing = root.join("existing-child");
+        fs::create_dir(&existing).unwrap();
+        set_private_permissions(&existing, 0o700).unwrap();
+        let existing_file = existing.join("private.txt");
+        fs::write(&existing_file, b"synthetic").unwrap();
+        set_private_permissions(&existing_file, 0o600).unwrap();
+        let read_acl = |path: &Path| -> Result<String, String> {
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:MCP_HISTORY_PRIVATE_PATH).Sddl",
+                ])
+                .env_remove("PSModulePath")
+                .env("MCP_HISTORY_PRIVATE_PATH", path)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            let sddl = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+            if sddl.trim().is_empty() {
+                return Err("Get-Acl returned an empty security descriptor".into());
+            }
+            Ok(sddl)
+        };
+        let baseline = [read_acl(&existing).unwrap(), read_acl(&existing_file).unwrap()];
         let barrier = std::sync::Barrier::new(8);
         let mut failures = std::thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -4321,6 +4427,13 @@ mod tests {
                 .flat_map(|worker| worker.join().unwrap())
                 .collect::<Vec<_>>()
         });
+        for (path, expected) in [(&existing, &baseline[0]), (&existing_file, &baseline[1])] {
+            match read_acl(path) {
+                Ok(actual) if &actual == expected => {}
+                Ok(_) => failures.push(format!("existing child DACL changed: {}", path.display())),
+                Err(error) => failures.push(format!("could not read existing child DACL: {error}")),
+            }
+        }
         if let Err(error) = fs::remove_dir_all(&root) {
             failures.push(format!("root cleanup failed: {error}"));
         }
@@ -4992,6 +5105,47 @@ if (-not $acl.AreAccessRulesProtected -or $entries.Count -ne 1 -or "#,
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordinary_code_preservation_keeps_secret_redaction_in_both_readers() {
+        use crate::record_reader::{SliceBytes, redaction_spans};
+        for text in [
+            "const unsigned token = 17;",
+            r#"by_key = {(row["scope"], row["metric"]): row["elapsed"] for row in values}"#,
+        ] {
+            assert_eq!(redact_text_with_mode(text, RedactionMode::Auto).text, text);
+            assert!(
+                redaction_spans(&mut SliceBytes(text.as_bytes()), RedactionMode::Auto)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        for (text, secret) in [
+            (r#"{"token":"q7"}"#, "q7"),
+            ("token = 17;", "17"),
+            ("const unsigned api_token = 17;", "17"),
+            (
+                r#"by_key = {(row["scope"], row["metric"]): "fixture-secret" for row in values}"#,
+                "fixture-secret",
+            ),
+        ] {
+            for mode in [RedactionMode::Auto, RedactionMode::Strict] {
+                assert!(!redact_text_with_mode(text, mode).text.contains(secret), "{text}");
+                let secret_start = text.find(secret).unwrap();
+                assert!(
+                    redaction_spans(&mut SliceBytes(text.as_bytes()), mode)
+                        .unwrap()
+                        .iter()
+                        .any(|span| span.start <= secret_start && span.end >= secret_start + secret.len()),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(
+            redact_text_with_mode("const unsigned token = 17;", RedactionMode::Strict).text,
+            "const unsigned token = [redacted];"
+        );
     }
 
     #[test]

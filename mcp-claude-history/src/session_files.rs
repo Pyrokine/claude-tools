@@ -126,7 +126,11 @@ pub fn collect_session_files(
 }
 
 /// 精确来源按相同布局验证，避免为每条 sources 再次枚举整个项目
-pub fn resolve_exact_source(config: &crate::config::Config, source: &str) -> Result<SessionFile, ErrorResponse> {
+pub fn resolve_exact_source(
+    config: &crate::config::Config,
+    source: &str,
+    export_continuation: bool,
+) -> Result<SessionFile, ErrorResponse> {
     let path = Path::new(source);
     if !path.is_absolute()
         || path
@@ -135,7 +139,14 @@ pub fn resolve_exact_source(config: &crate::config::Config, source: &str) -> Res
     {
         return Err(crate::utils::invalid_arguments("source 必须使用返回的绝对来源路径"));
     }
-    let root = config.projects_dir.canonicalize().map_err(source_error)?;
+    let open_error = |error: io::Error| {
+        if export_continuation && error.kind() == io::ErrorKind::NotFound {
+            crate::record_reader::reader_error("source_changed", format!("导出续读的来源已不存在: {source}"))
+        } else {
+            source_error(error)
+        }
+    };
+    let root = config.projects_dir.canonicalize().map_err(open_error)?;
     let relative = path
         .strip_prefix(&config.projects_dir)
         .or_else(|_| path.strip_prefix(&root))
@@ -170,7 +181,7 @@ pub fn resolve_exact_source(config: &crate::config::Config, source: &str) -> Res
     }
     .ok_or_else(|| crate::record_reader::reader_error("source_not_found", "source 不是受支持会话文件"))?;
     let absolute = root.join(relative);
-    open_session_file(&absolute).map_err(source_error)?;
+    open_session_file(&absolute).map_err(open_error)?;
     Ok((project, session, absolute))
 }
 
@@ -310,7 +321,7 @@ mod tests {
         assert!(open_session_file(&linked_source).is_err());
         let files = collect_session_files(&config.list_project_dirs().unwrap(), &[], false).unwrap();
         assert_eq!(files, [("project".to_string(), "session".to_string(), source.clone())]);
-        let resolved = resolve_exact_source(&config, linked_source.to_str().unwrap()).unwrap();
+        let resolved = resolve_exact_source(&config, linked_source.to_str().unwrap(), false).unwrap();
         assert_eq!(resolved, files[0]);
         let mut body = String::new();
         open_session_file(&resolved.2)
@@ -321,7 +332,7 @@ mod tests {
         let linked_file = root.join("real/project/linked.jsonl");
         std::os::unix::fs::symlink(&source, &linked_file).unwrap();
         assert!(open_session_file(&linked_file).is_err());
-        assert!(resolve_exact_source(&config, linked_file.to_str().unwrap()).is_err());
+        assert!(resolve_exact_source(&config, linked_file.to_str().unwrap(), false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

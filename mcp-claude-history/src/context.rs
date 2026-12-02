@@ -181,6 +181,7 @@ pub fn context(config: &Config, params: ContextParams) -> Result<ContextResponse
             &output_dir_raw,
             &format!("{safe_ref}_context.txt"),
             &format!("{safe_ref}_context_manifest.json"),
+            params.overwrite,
         )?;
         let retention = output.temp_output.then(|| TEMP_OUTPUT_RETENTION.to_string());
         let transaction = OutputTransaction::begin(output, params.overwrite)?;

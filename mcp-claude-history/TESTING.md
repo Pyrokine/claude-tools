@@ -4,6 +4,17 @@
 
 本文件只维护可复用的测试指导、用例定义、验收标准和长期限制，不记录单次执行结果、日期化回归记录或发版日志
 
+## 共用自动验收与候选身份
+
+仓库根目录的[共用入口](../.github/scripts/README_zh.md)按 `.github/validation.json` 执行 Linux 常规、最低工具链及 Windows 原生检查，保留 fmt、完整测试、Clippy、release 构建和 Cargo 包检查
+Windows 同时使用 Git Bash 与原生 PowerShell 执行权限、并发 DACL 和导出事务回归，父进程模块路径按实际环境传递
+
+候选测试使用独立源码副本；记录完整基线 SHA、未提交状态和源码快照，启动所产二进制的 `build-info` 与 `history_build_info`，核对版本、commit、target、profile 和 dirty
+随后通过实际 stdio MCP 入口执行合成历史的普通查询、并发 scan、metadata 释放和导出，检查完整结果及 manifest
+Windows 合成项目创建在本任务测试账户的原生 profile 下，查询显式限定该 project，并在结束后清理本次自建内容
+
+正式发布前，非发布候选工作流在四个目标环境构建并执行 `build-info`，成功制品按同一 SHA 与实际 artifact ID 供 tag 发布复用
+
 **前置条件**：
 
 - 本地 `~/.claude/projects/` 下至少有 1 个 project，且 project 根目录下至少 1 个主会话 jsonl 文件
@@ -268,11 +279,11 @@ history_search(
 
 ### search-14b: 扫描路径不挤占命中消息
 
-**步骤**：构造一条短命中和大量无关会话路径，将最终紧凑响应限制为 1800 字节
+**步骤**：构造一条短命中和大量无关会话路径，将紧凑响应限制为 1800 字节，再用不匹配的关键词执行零命中查询
 
-**预期**：优先缩减 `coverage.searched_files` 并保留首条命中，缩减维度在 `stats.metadata_dimensions` 返回
-`total/returned/omitted` 必要字段和首条记录能够容纳时不返回空结果；实际仍超预算时返回
-`response_too_large`、真实所需字节和不跳过首条的恢复查询按返回预算重新查询可读取该条记录，不能删除遗漏诊断来满足旧预算，展示删减不改变原本精确的匹配数
+**预期**：缩减 `coverage.searched_files` 并保留首条命中，`stats.metadata_dimensions` 返回 `total/returned/omitted`
+只有元数据缩减时，`complete` 与 `total_matches_exact` 保持为 true，包括零命中的查询
+必要字段和首条记录仍超预算时，`response_too_large` 报告所需字节和不跳过首条的恢复查询
 
 ### search-14c: 容量与读取缺口在四种模式下的计数
 
@@ -288,17 +299,15 @@ fixture；同时执行 search-14a 的归因矩阵
 ### search-14d: 已扫描前缀与未扫描后缀
 
 **步骤**：准备排序相邻的两个 session，第一个含 5 条 UUID 各异的短于 8 MiB 的合法命中行，每条正文约 7
-MiB；第二个只有一条短命中对普通、summary 和 output 使用 `max_content=100`
-查询，再缩小响应字节预算并检查导出 manifest 对 aggregate 分别使用超过 50,000 个独立 UUID、超过 50,000 条空 UUID 命中，以及总
-UUID 字节超过 32
-MiB 的 fixture，并在后面保留第二个 session 重复全部文件可扫描、空文件、首文件读取失败和零文件场景；同一 fixture 再执行
-`dry_run=true`
+MiB；第二个只有一条短命中，对普通、summary、`aggregate=true` 加 `output` 使用 `max_content=100` 查询
+在 aggregate 单独测试超过 50,000 个独立 UUID、超过 50,000 条空 UUID 命中，以及总 UUID 字节超过 32 MiB 的 fixture，保留后续 session
+再检查空文件、首文件读取失败、零文件及 `dry_run=true`
 
-**预期**：32 MiB 结果缓存停止后，`files_scanned=1`，`searched_files` 只含第一个 session，`skipped_files`
-只含第二个 aggregate 的去重、命中及字节容量停止使用相同的实际前缀语义；当前文件中途停止仍属于已尝试范围，打开失败也计入尝试数响应与
-manifest 的两个路径集合无交集，预算缩减后的剩余路径不改变归属；全扫描时
-skipped 为空，零文件时两个集合都为空
-`dry_run` 不读取正文，`files_scanned=0`，单独返回完整计划范围
+**预期**：普通和 summary 在 32 MiB 结果缓存停止后，`files_scanned=1`，`searched_files` 只含第一个 session，`skipped_files` 只含第二个
+带 output 的 aggregate 统计两个文件的 6 条命中，导出 6 条预览，manifest 与响应的查询覆盖一致
+去重、命中及字节容量停止时，当前文件仍属于已尝试范围；打开失败也计入尝试数
+两个路径集合无交集，预算缩减后的剩余路径保持归属；全扫描时 skipped 为空，零文件时两个集合为空
+`dry_run` 不读取正文，`files_scanned=0`，单独返回计划范围
 
 ### search-14e: 混合工具名与筛选关联
 
@@ -604,12 +613,22 @@ oversized_jsonl_lines 缺口
 **步骤**：生成带尾标记的 4515 字符消息及嵌套工具字段，分别使用 output_content=preview/full、structured=preview/full 和
 auto/strict/off 导出加入
 thinking/text 与 tool_use/tool_result 混合消息，工具块位于原始 content 数组的非零下标；再加入超过 8
-MiB 的合法正文和能触发 20,000 条或 16 MiB 上限的消息，在排序与写入间模拟来源追加、替换、截短、取消和写入失败
+MiB 的合法正文和能触发 20,000 条或 16 MiB 上限的消息，按 `next_query` 导出剩余条目并比较所有分段的 UUID 顺序
+分别覆盖 `limit` 和正数 `slice`，更改续读的起止位置；在排序与写入之间及分段之间改写等长内容、追加记录或移除已选精确来源，另测取消和写入失败
+在可正常导出的记录之后加入超过脱敏区间上限的记录；分别构造首条正文与首条工具结构单独阻止导出，并验证 `output.blocked_record` 的读取参数
 
-**预期**：preview 保持原有截断，full 正文完整且脱敏，structured 独立选择结构输出；混合消息按选中工具块的实际类型导出，保留原始
-block 下标，工具结果结构保留 content 字段；manifest 的
-record_set_complete、content_complete、unexported_range 与实际文件一致容量停止保留上一条完整 JSONL，来源变化、取消或写入失败时不发布半成品，旧
-bundle 保留，权限保持私有
+**预期**：preview 保持原有截断，full 正文完整且脱敏，structured 独立选择结构输出；工具结构保留实际类型、content 与原始 block 下标
+达到导出上限时停在完整 JSONL 行边界，续读按相同筛选条件、排序与剩余范围写入；来源或续读范围变化返回 `source_changed`
+移除精确来源后首次查询仍返回 `source_unavailable`；取消或写入失败时保留已发布的 bundle，未完成的分段不发布，权限保持私有
+达到脱敏上限时保留此前完整 JSONL 行，`cap_reasons` 包含 `redaction_index_limit`，manifest 的 `unexported_range` 从首个未写入的记录开始，不返回 `next_query`
+首条正文超过字节上限时定位 `content`；工具结构导致超限时定位 `tool_input` 或 `tool_result` 和原始 block 下标
+manifest 的 `record_set_complete`、`content_complete`、`unexported_range` 和 `unexported_range_exact` 与文件一致
+
+### search-26: 有限行范围减去排除
+
+**步骤**：加入已排除前缀中的工具调用、允许范围内的工具返回，以及被尾部范围排除的坏行；用 `lines="2-4,!3,!4"` 分别执行默认 normal 和 `bounded_lines=true`
+
+**预期**：默认 normal 读取 4 行并报告坏行；`bounded_lines=true` 读取 2 行，工具返回仍关联到前缀调用，尾部坏行不计入报告
 
 ## 4. get（获取完整消息）
 
@@ -642,13 +661,16 @@ manifest 使用同一结果，manifest 的
 `start=end`，分别读取 content、tool_input、record 视图及超过 8
 MiB 的记录，再导出一组结果，对起点等于原文长度、超出长度和反向范围分别请求
 
-**预期**：合法空范围返回零正文、零字符和零次替换，导出正文为空，manifest 的替换计数为零；解析成功后超出原文边界的范围返回 `invalid_range`，反向范围返回 `invalid_arguments`
+**预期**：合法空范围的正文为空，字符数和替换数均为零；导出正文为空，manifest 的替换计数为零
+解析成功后，起点等于或大于原文长度时返回 `invalid_range`；反向范围返回 `invalid_arguments`
 
 ### get-03: range 越界
 
 **步骤**：`history_get(ref="<ref>", range="999999-1000000")`
 
 **预期**：返回 `invalid_range`，错误的 `available` 包含 `original_content_size`、`valid_range` 和 `parsed_range`，按原始 Unicode 字符长度报告边界
+
+使用独立 `TMPDIR`（Windows 为 `TMP` 和 `TEMP`），单独执行 `cargo test --locked get::tests::range_errors_match_between_ordinary_and_indexed_records -- --exact`，核对普通记录与索引记录返回相同的范围错误，非法导出不创建目标目录，合法导出由生产入口建立带归属标记的临时会话，随后非法覆盖保留原正文和 manifest
 
 ### get-04: ref 格式错
 
@@ -677,6 +699,8 @@ MiB 的记录，再导出一组结果，对起点等于原文长度、超出长�
 并选择较短的 range
 同时验证绝对目录、对应前缀相对目录和带末尾分隔符的目录写法，正文与 manifest 仍发布到同一目录，内容符合所选
 range；普通新文件名仍按文件处理
+
+执行 `completed_dotted_overwrite_is_recognized_after_initial_lookup_misses`，模拟首次查找时目录暂缺，随后另一进程完成发布；分别在备份已清理、恢复记录还在或也已清理时核对目录识别
 
 ### get-07: TooLarge 直接给 head/tail
 
@@ -1014,9 +1038,11 @@ bundle 保持完整；目录同步只按对应平台合同执行
 
 **条件**：在 Windows runner 执行
 
-**步骤**：以现存盘符、UNC 与 extended
-UNC 路径查询同一项目，对大小写别名和多个项目匹配同一路径的 fixture 分别测试逐个尝试
-`tmp:sample:stream.txt`、`tmp:CON.txt`、尾随空格或点号、控制字符、非法符号路径为受控空文件添加显式 Everyone 读取 ACE，再设置私有
+**步骤**：在已有本机共享可访问的 Windows 测试目录中，用固定盘符、普通及扩展 `\\localhost\...` 路径读取同一自建文件，再用三种路径查询同一合成项目；对照大小写变体、同卷相邻目录，以及两个项目记录指向同一目录
+
+未配置同目录本机共享时，该原生别名子项记录实际前置，其余 Windows 检查继续
+
+逐个尝试 `tmp:sample:stream.txt`、`tmp:CON.txt`、尾随空格或点号、控制字符、非法符号路径为受控空文件添加显式 Everyone 读取 ACE，再设置私有
 DACL 并检查该 ACE 已删除；对不存在的路径设置
 DACL 并检查报错创建目录、含空格正文文件和 manifest 后检查 DACL
 

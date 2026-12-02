@@ -207,6 +207,7 @@ pub fn trace(config: &Config, params: TraceParams) -> Result<TraceResponse, Erro
             &output_dir_raw,
             &format!("{safe_ref}_trace.txt"),
             &format!("{safe_ref}_trace_manifest.json"),
+            params.overwrite,
         )?;
         let retention = output.temp_output.then(|| TEMP_OUTPUT_RETENTION.to_string());
         let transaction = OutputTransaction::begin(output, params.overwrite)?;
