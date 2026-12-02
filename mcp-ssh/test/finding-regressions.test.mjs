@@ -2001,7 +2001,7 @@ test('M23-S01: SDK cancellation cleans only safely owned Windows upload temporar
                 process.platform === 'win32' ? 'win32' : 'posix'
             )
             patch(t, sessionManager, 'getRemotePlatform', () => 'windows')
-            patch(t, sessionManager, 'exec', async (_alias, _command, { signal }) => {
+            patch(t, sessionManager, 'execWindowsControl', async (_alias, _script, { signal }) => {
                 assert.equal(fs.statSync(opened[0].name).size, 0)
                 if (phase === 'content-open') {
                     return { success: true, stdout: 'usable' }
@@ -2655,7 +2655,7 @@ test('M16-S02: Windows ACL cancellation removes only the created private file', 
         },
         end() {},
     }))
-    patch(t, sessionManager, 'exec', (_alias, _command, options) => {
+    patch(t, sessionManager, 'execWindowsControl', (_alias, _script, options) => {
         assert.equal(options.signal, controller.signal)
         started()
         return new Promise((_resolve, reject) =>
@@ -3974,7 +3974,7 @@ test('R-09 Windows private file ACL stays on the creation generation', async (t)
             },
         }
     })
-    patch(t, sessionManager, 'exec', () => assert.fail('replacement generation must not set the ACL'))
+    patch(t, sessionManager, 'execWindowsControl', () => assert.fail('replacement generation must not set the ACL'))
     await assert.rejects(prepareWindowsRemotePrivateFile('private-file', '/owned'), /session changed/)
     assert.equal(acquisitions, 1)
 })
@@ -4656,7 +4656,7 @@ test('Windows upload name timeouts retain the preflight stage before any transfe
             }
             const queryStarted = deferred()
             const reply = deferred()
-            patch(t, sessionManager, 'exec', (_alias, _command, options) => {
+            patch(t, sessionManager, 'execWindowsControl', (_alias, _script, options) => {
                 assert.equal(scan, false)
                 assert.equal(options.timeout, 50)
                 queryStarted.resolve()
