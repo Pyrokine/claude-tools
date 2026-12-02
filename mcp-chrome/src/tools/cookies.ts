@@ -12,16 +12,15 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import type { CookieFilter, CookieScope } from '../core/browser-driver.js'
 import {
-    CWD_PATH_PREFIX,
     formatErrorResponse,
     formatResponse,
     getUnifiedSession,
     resolveScopedOutputPath,
     StructuredToolError,
-    TMP_PATH_PREFIX,
     writePrivateFile,
 } from '../core/index.js'
 import { TEMP_OUTPUT_RETENTION } from '../core/utils.js'
+import { scopedPathDescription } from './schema.js'
 
 /**
  * cookies 参数 schema
@@ -51,10 +50,7 @@ const cookiesSchema = z.object({
     httpOnly: z.boolean().optional().describe('httpOnly 属性（set）'),
     sameSite: z.enum(['Strict', 'Lax', 'None']).optional().describe('SameSite 属性（set）'),
     expirationDate: z.number().optional().describe('过期时间戳（set）'),
-    output: z
-        .string()
-        .optional()
-        .describe(`输出文件路径（get），相对路径默认写入 ${TMP_PATH_PREFIX}，持久化到仓库请显式写 ${CWD_PATH_PREFIX}`),
+    output: z.string().optional().describe(`输出文件路径（get）；${scopedPathDescription}，以响应返回的路径为准`),
 })
 
 /**

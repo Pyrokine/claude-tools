@@ -87,9 +87,8 @@ httpClient.onMessage(async (message, port, signal, reply) => {
             mcpTabGroupId: getMcpTabGroupId(),
             mcpWindowId: getMcpWindowId(),
             serverInstanceId: httpClient.getServerInstanceId(port),
-            connectedServerInstanceIds: httpClient
-                .getConnectedServers()
-                .flatMap(({ instanceId }) => (instanceId ? [instanceId] : [])),
+            isServerConnected: (instanceId) =>
+                httpClient.getConnectedServers().some((server) => server.instanceId === instanceId),
             signal,
         })
         reply(true, result)

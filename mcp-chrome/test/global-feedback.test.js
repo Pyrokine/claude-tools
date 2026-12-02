@@ -2,14 +2,28 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { getSession, getUnifiedSession } from '../dist/core/index.js';
-import { formatErrorResponse, setErrorSource, TimeoutError } from '../dist/core/errors.js';
+import { resolveScopedOutputPath } from '../dist/core/utils.js';
+import {
+    CDPError,
+    formatErrorResponse,
+    setErrorPageContext,
+    setErrorSource,
+    StructuredToolError,
+    TimeoutError,
+} from '../dist/core/errors.js';
+import { registerCookiesTool } from '../dist/tools/cookies.js';
+import { classifyEvaluateFailure, registerEvaluateTool } from '../dist/tools/evaluate.js';
+import { registerLogsTool } from '../dist/tools/logs.js';
 import { sanitizeUrlRecord } from '../dist/tools/network-sanitizer.js';
 import { assertScreenshotBudget } from '../dist/tools/png.js';
 import { registerManageTool } from '../dist/tools/manage.js';
@@ -30,8 +44,8 @@ function deferred() {
     return { promise, resolve };
 }
 
-async function until(check) {
-    const deadline = Date.now() + 8000;
+async function until(check, timeout = 8000, message = 'Synthetic condition was not observed') {
+    const deadline = Date.now() + timeout;
     do {
         const result = await check();
         if (result) {
@@ -39,8 +53,37 @@ async function until(check) {
         }
         await delay(10);
     } while (Date.now() < deadline);
-    throw Error('Synthetic condition was not observed');
+    throw Error(message);
 }
+
+async function feedbackArtifacts(work, requestedOutput) {
+    if (requestedOutput) {
+        await mkdir(requestedOutput, { recursive: true });
+    }
+    const artifacts = requestedOutput ? await mkdtemp(path.join(path.resolve(requestedOutput), 'feedback-')) : work;
+    const textOutput = `tmp:global-feedback-${randomUUID()}/paged-text.txt`;
+    const textOutputDir = path.dirname((await resolveScopedOutputPath(textOutput, 'mcp-chrome')).absolutePath);
+    return { artifacts, textOutput, textOutputDir };
+}
+
+test('feedback artifacts remain isolated across concurrent runs', async () => {
+    const work = await mkdtemp(path.join(tmpdir(), 'feedback-artifact-test-'));
+    try {
+        const base = path.join(work, 'retained');
+        const [first, second] = await Promise.all([feedbackArtifacts(work, base), feedbackArtifacts(work, base)]);
+        assert.notEqual(first.artifacts, second.artifacts);
+        assert.notEqual(first.textOutputDir, second.textOutputDir);
+        await Promise.all([
+            writeFile(path.join(first.artifacts, 'result.txt'), 'first'),
+            writeFile(path.join(second.artifacts, 'result.txt'), 'second'),
+        ]);
+        await rm(first.artifacts, { recursive: true });
+        assert.equal(await readFile(path.join(second.artifacts, 'result.txt'), 'utf8'), 'second');
+        assert.equal((await feedbackArtifacts(work)).artifacts, work);
+    } finally {
+        await rm(work, { recursive: true, force: true });
+    }
+});
 
 test('CSR-20-01 default event configuration waits for temporary selection restoration', async () => {
     const unified = getUnifiedSession();
@@ -94,9 +137,15 @@ test('CSR-20-01 default event configuration waits for temporary selection restor
 test('CSR-20-03 built-in verification selects the backend retry contract', async () => {
     for (const backend of ['cdp', 'extension']) {
         let calls = 0;
+        let refreshes = 0;
         const result = await waitForPostCondition(
             {
                 getMode: () => backend,
+                refreshPostConditionFrame: async (timeout) => {
+                    assert.equal(backend, 'cdp');
+                    assert.ok(timeout > 0 && timeout <= 500);
+                    ++refreshes;
+                },
                 evaluate: async (_code, _mode, _timeout, _args, options) => {
                     assert.equal(options.staleContextRetry, backend === 'cdp' ? 'never' : 'readOnly');
                     if (++calls === 1) {
@@ -110,6 +159,7 @@ test('CSR-20-03 built-in verification selects the backend retry contract', async
         );
         assert.equal(result.verificationStatus, 'matched');
         assert.equal(calls, 2);
+        assert.equal(refreshes, backend === 'cdp' ? 1 : 0);
     }
 });
 
@@ -128,34 +178,203 @@ test('F392 ordinary spinner and heading do not identify a JS challenge', () => {
     assert.equal(classifyChallengeSnapshot({ ...snapshot, inspected: true }, true), 'none');
 });
 
-test('F127 explicit file output materializes an object beyond the inline node limit once', async () => {
-    const unified = getUnifiedSession(),
-        previous = unified.extensionBridge;
-    let propertyReads = 0;
+test('F127 registered evaluate writes the complete object beyond the inline node limit without redispatch', async (t) => {
+    const unified = getUnifiedSession();
+    const output = `tmp:global-feedback-${randomUUID()}/evaluate.json`;
+    const { absolutePath } = await resolveScopedOutputPath(output, 'mcp-chrome');
+    const server = new McpServer({ name: 'file-output-fixture', version: '1.0.0' });
+    const client = new Client({ name: 'file-output-client', version: '1.0.0' });
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+    const page = { targetId: '101', url: 'https://example.invalid/', title: 'Owned fixture' };
+    const calls = [];
+    const script = 'Object.fromEntries(Array.from({ length: 2500 }, (_, i) => [String(i), i]))';
+    let pageValue;
+    const lostOutput = new StructuredToolError(
+        'EXECUTION_RESULT_UNKNOWN',
+        'Owned object read timed out',
+        'Read state',
+        {
+            actionExecuted: 'unknown',
+            actionStatus: 'unknown',
+            failureStage: 'rpc',
+            retryable: false,
+        }
+    );
+    let failObjectRead = false;
+    t.mock.method(unified, 'getPageSnapshot', async () => page);
+    t.mock.method(unified, 'listTargets', async () => [page]);
+    t.mock.method(unified, 'listTopology', async () => null);
+    t.mock.method(unified, 'getLiveState', async () => page);
+    t.mock.method(unified, 'getChallengeState', async () => null);
+    t.mock.method(unified, 'inspectChallenge', async () => ({ ...page, inspected: true }));
+    const previous = {
+        extensionBridge: unified.extensionBridge,
+        activeMode: unified.activeMode,
+        cdpExplicitlySelected: unified.cdpExplicitlySelected,
+    };
+    unified.activeMode = 'extension';
+    unified.cdpExplicitlySelected = false;
+    unified.extensionBridge = {
+        isConnected: () => true,
+        hasBrowserEventObservation: () => false,
+        getState: () => page,
+        getCurrentFrameId: () => 0,
+        getCurrentTargetId: () => page.targetId,
+        debuggerSend: async (method, params, _tabId, _timeout, userAction) => {
+            calls.push(method);
+            if (userAction === 'evaluate') {
+                unified.tabLockContext.getStore().userAction.dispatched = true;
+            }
+            switch (method) {
+                case 'Runtime.evaluate':
+                    assert.equal(params.expression, script);
+                    pageValue = vm.runInNewContext(params.expression);
+                    return { result: { type: 'object', objectId: 'owned' } };
+                case 'Runtime.getProperties':
+                    assert.equal(params.objectId, 'owned');
+                    if (failObjectRead) {
+                        throw lostOutput;
+                    }
+                    return {
+                        result: Object.entries(pageValue).map(([name, value]) => ({
+                            name,
+                            enumerable: true,
+                            value: { type: 'number', value },
+                        })),
+                    };
+                case 'Runtime.releaseObject':
+                    assert.equal(params.objectId, 'owned');
+                    return {};
+                default:
+                    assert.fail(`Unexpected native command: ${method}`);
+            }
+        },
+    };
+    let cwdOutputDir;
+    try {
+        registerEvaluateTool(server);
+        registerExtractTool(server);
+        registerCookiesTool(server);
+        registerLogsTool(server);
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+        const { tools } = await client.listTools();
+        for (const [name, fields] of [
+            ['evaluate', ['scriptFile', 'output']],
+            ['extract', ['compareWith', 'diffOutput', 'output']],
+            ['cookies', ['output']],
+            ['logs', ['output']],
+        ]) {
+            const schema = tools.find((tool) => tool.name === name).inputSchema;
+            for (const field of fields) {
+                assert.match(schema.properties[field].description, /cwd:.*MCP 服务进程的工作目录/);
+            }
+        }
+        const evaluate = (args) => client.callTool({ name: 'evaluate', arguments: { script, timeout: 3000, ...args } });
+        const inline = await evaluate({});
+        assert.equal(inline.isError, true, inline.content[0].text);
+        assert.equal(
+            JSON.parse(inline.content[0].text).error.code,
+            'EVALUATE_RESULT_TOO_LARGE',
+            inline.content[0].text
+        );
+        const expectedCalls = ['Runtime.evaluate', 'Runtime.getProperties', 'Runtime.releaseObject'];
+        assert.deepEqual(calls.splice(0), expectedCalls);
+        const saved = await evaluate({ output });
+        assert.notEqual(saved.isError, true, saved.content[0].text);
+        const result = JSON.parse(saved.content[0].text);
+        assert.equal(result.output, absolutePath);
+        assert.equal(result.actionStatus, 'completed');
+        assert.deepEqual(JSON.parse(await readFile(absolutePath, 'utf8')), { ...pageValue });
+        assert.equal(Object.keys(pageValue).length, 2500);
+        assert.deepEqual(calls.splice(0), expectedCalls);
+
+        cwdOutputDir = await mkdtemp(path.join(process.cwd(), '.mcp-chrome-output-'));
+        const prefix = `cwd:${path.basename(cwdOutputDir)}`;
+        await writeFile(path.join(cwdOutputDir, 'script.js'), script);
+        const cwdResult = await evaluate({
+            script: undefined,
+            scriptFile: `${prefix}/script.js`,
+            output: `${prefix}/evaluate.json`,
+        });
+        assert.notEqual(cwdResult.isError, true, cwdResult.content[0].text);
+        const cwdPath = JSON.parse(cwdResult.content[0].text).output;
+        assert.equal(cwdPath, path.join(await realpath(cwdOutputDir), 'evaluate.json'));
+        assert.deepEqual(JSON.parse(await readFile(cwdPath, 'utf8')), { ...pageValue });
+        assert.deepEqual(calls.splice(0), expectedCalls);
+
+        failObjectRead = true;
+        const lost = await evaluate({});
+        const body = JSON.parse(lost.content[0].text);
+        assert.equal(lost.isError, true);
+        assert.equal(body.actionStatus, 'completed');
+        assert.equal(body.failureStage, 'output');
+        assert.equal(body.retryable, false);
+        assert.equal(body.error.code, lostOutput.code);
+        assert.equal(body.error.message, lostOutput.message);
+        assert.equal(body.error.context.actionStatus, undefined);
+        assert.deepEqual(body.error.context.auxiliaryAction, {
+            stage: 'output',
+            code: lostOutput.code,
+            ...lostOutput.context,
+        });
+        assert.deepEqual(calls, expectedCalls);
+    } finally {
+        Object.assign(unified, previous);
+        await Promise.allSettled([client.close(), server.close()]);
+        await rm(path.dirname(absolutePath), { recursive: true, force: true });
+        if (cwdOutputDir) {
+            await rm(cwdOutputDir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('N034 distinguishes an interrupted script from a completed script whose result was lost', async () => {
+    const lostEvaluation = new CDPError('Runtime.evaluate: Inspected target navigated or closed', {
+        method: 'Runtime.evaluate',
+        nativeSource: 'chrome.debugger',
+        errorSource: 'context',
+    });
+    assert.deepEqual(classifyEvaluateFailure(lostEvaluation), {
+        actionExecuted: 'unknown',
+        actionStatus: 'unknown',
+        failureStage: 'action',
+        retryable: false,
+    });
+    setErrorPageContext(lostEvaluation, { contextPhase: 'preparation' });
+    assert.equal(classifyEvaluateFailure(lostEvaluation).actionStatus, 'not_started');
+
+    const unified = getUnifiedSession();
+    const previous = unified.extensionBridge;
+    const reads = [];
+    const lostResult = new CDPError('Runtime.getProperties: Could not find object with given id', {
+        method: 'Runtime.getProperties',
+        errorSource: 'context',
+    });
     unified.extensionBridge = {
         debuggerSend: async (method) => {
-            if (method === 'Runtime.releaseObject') {
-                return {};
+            reads.push(method);
+            if (method === 'Runtime.getProperties') {
+                throw lostResult;
             }
-            ++propertyReads;
-            return {
-                result: Array.from({ length: 2500 }, (_, i) => ({
-                    name: String(i),
-                    enumerable: true,
-                    value: { type: 'number', value: i },
-                })),
-            };
+            return {};
         },
     };
     try {
         await assert.rejects(
-            unified.materializeCdpResult({ type: 'object', objectId: 'owned' }),
-            (error) => error.constructor.name === 'EvaluateResultTooLargeError'
+            unified.materializeCdpResult({ type: 'object', objectId: 'owned' }, 1000, false, 'evaluate'),
+            (error) => {
+                assert.equal(error, lostResult);
+                assert.deepEqual(classifyEvaluateFailure(error), {
+                    actionExecuted: true,
+                    actionStatus: 'completed',
+                    failureStage: 'output',
+                    retryable: false,
+                });
+                return true;
+            }
         );
-        const object = await unified.materializeCdpResult({ type: 'object', objectId: 'owned' }, 1000, true);
-        assert.equal(Object.keys(object).length, 2500);
-        assert.equal(object['2499'], 2499);
-        assert.equal(propertyReads, 2);
+        assert.deepEqual(reads, ['Runtime.getProperties', 'Runtime.releaseObject']);
     } finally {
         unified.extensionBridge = previous;
     }
@@ -166,6 +385,11 @@ test(
     { skip: !process.env.CHROME_PATH },
     async () => {
         const work = await mkdtemp(path.join(tmpdir(), 'chrome-feedback-'));
+        const requestedOutput = process.env.MCP_CHROME_FEEDBACK_OUTPUT_DIR;
+        const { artifacts, textOutput, textOutputDir } = await feedbackArtifacts(work, requestedOutput);
+        if (requestedOutput) {
+            console.log(`Global feedback artifacts: ${artifacts}`);
+        }
         let slowResponse;
         let probeResponse;
         const http = createServer(
@@ -215,6 +439,11 @@ test(
             ],
             { stdio: 'ignore' }
         );
+        let launchError;
+        browser.once('error', (error) => {
+            launchError = error;
+        });
+        const browserClosed = new Promise((resolve) => browser.once('close', () => resolve(undefined)));
         const session = getSession(),
             unified = getUnifiedSession();
         const saved = {
@@ -223,17 +452,29 @@ test(
             cdpExplicitlySelected: unified.cdpExplicitlySelected,
         };
         try {
-            const port = await until(async () => {
-                try {
-                    return Number(
-                        (await readFile(path.join(work, 'DevToolsActivePort'), { encoding: 'utf8' })).split('\n')[0]
-                    );
-                } catch (error) {
-                    if (error.code !== 'ENOENT') {
-                        throw error;
+            const port = await until(
+                async () => {
+                    if (launchError) {
+                        throw launchError;
                     }
-                }
-            });
+                    if (browser.exitCode !== null || browser.signalCode !== null) {
+                        throw Error(
+                            `Chrome exited before publishing DevToolsActivePort: ${browser.exitCode ?? browser.signalCode}`
+                        );
+                    }
+                    try {
+                        return Number(
+                            (await readFile(path.join(work, 'DevToolsActivePort'), { encoding: 'utf8' })).split('\n')[0]
+                        );
+                    } catch (error) {
+                        if (error.code !== 'ENOENT' && error.code !== 'EBUSY') {
+                            throw error;
+                        }
+                    }
+                },
+                30_000,
+                'Chrome did not publish DevToolsActivePort within 30 seconds'
+            );
             await session.connect({ port, stealth: 'off' });
             unified.extensionBridge = null;
             unified.activeMode = 'cdp';
@@ -273,11 +514,11 @@ test(
             assert.equal(pageText.content, fullText.content.slice(5, 22));
             assert.equal(pageText.nextOffset, fullText.content.length > 22 ? 22 : null);
             assert.equal(pageText.totalLength, fullText.content.length);
-            await mkdir('test-output', { recursive: true });
             const filePage = JSON.parse(
-                (await extract({ type: 'text', maxChars: 4, output: 'cwd:test-output/paged-text.txt' })).content[0].text
+                (await extract({ type: 'text', maxChars: 4, output: textOutput })).content[0].text
             );
             assert.equal(await readFile(filePage.output, { encoding: 'utf8' }), fullText.content.slice(0, 4));
+            await copyFile(filePage.output, path.join(artifacts, 'paged-text.txt'));
             const endPage = JSON.parse(
                 (await extract({ type: 'text', offset: fullText.content.length, maxChars: 4 })).content[0].text
             );
@@ -322,9 +563,8 @@ test(
                 ),
                 geometryBefore
             );
-            const { writeFile: saveOverflow } = await import('node:fs/promises');
-            await saveOverflow(
-                'test-output/global-feedback-overflow.png',
+            await writeFile(
+                path.join(artifacts, 'global-feedback-overflow.png'),
                 Buffer.from(overflow.content.find((entry) => entry.type === 'image').data, 'base64')
             );
             await unified.withTabId(undefined, () =>
@@ -349,11 +589,9 @@ test(
             assert.equal(metadata.clip.y, 230);
             assert.equal(metadata.clip.width, 40);
             assert.equal(metadata.clip.height, 30);
-            await mkdir('test-output', { recursive: true });
             const image = screenshot.content.find((entry) => entry.type === 'image');
             if (image) {
-                const { writeFile } = await import('node:fs/promises');
-                await writeFile('test-output/global-feedback-frame.png', Buffer.from(image.data, 'base64'));
+                await writeFile(path.join(artifacts, 'global-feedback-frame.png'), Buffer.from(image.data, 'base64'));
             }
             await session.evaluate('void fetch("/slow"); true');
             await until(
@@ -436,9 +674,8 @@ test(
             const translatedOrigin = childPointer.screenX - (childPointer.clientX + 500);
             const nativeOrigin = rootPointer.screenX - rootPointer.clientX;
             assert.notEqual(translatedOrigin, nativeOrigin);
-            const { writeFile } = await import('node:fs/promises');
             await writeFile(
-                'test-output/global-feedback-candidates.json',
+                path.join(artifacts, 'global-feedback-candidates.json'),
                 JSON.stringify(
                     {
                         CE_CAND01: { replayed, starts: lateStarts.length, terminals: lateEnds.length },
@@ -451,24 +688,31 @@ test(
         } finally {
             slowResponse?.end();
             probeResponse?.end();
-            const exited = once(browser, 'exit');
-            await session.close();
-            Object.assign(unified, saved);
-            browser.kill();
-            await exited;
-            await new Promise((resolve) => http.close(resolve));
-            await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+            try {
+                await session.close();
+            } finally {
+                Object.assign(unified, saved);
+                if (browser.pid && browser.exitCode === null && browser.signalCode === null) {
+                    browser.kill();
+                }
+                await browserClosed;
+                await new Promise((resolve) => http.close(resolve));
+                await rm(textOutputDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+                await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+            }
         }
     }
 );
 
-test('F257/258 credential URLs are redacted in log text and formatted errors', () => {
-    const text = 'Failed at https://example.com/api?token=owned-secret&safe=1';
-    const log = sanitizeUrlRecord({ text, level: 'error' });
-    assert.match(log.text, /token=\[REDACTED]/);
-    assert.ok(log.text.includes('safe=1'));
-    const response = formatErrorResponse(new Error(text));
-    assert.ok(!response.content[0].text.includes('owned-secret'));
+test('F257/258 and I-01 redact sensitive URL parameters in logs and formatted errors', () => {
+    const url = 'https://example.invalid/api?token=sample-marker&%4aWT=sample-jwt-marker&safe=1';
+    const text = `Failed at ${url}`;
+    const log = sanitizeUrlRecord({ url, text, level: 'error' });
+    const expected = 'https://example.invalid/api?token=[REDACTED]&%4aWT=[REDACTED]&safe=1';
+    assert.equal(log.url, expected);
+    assert.equal(log.text, `Failed at ${expected}`);
+    assert.deepEqual(log.redactedQueryParameters, ['token', 'JWT']);
+    assert.doesNotMatch(formatErrorResponse(new Error(text)).content[0].text, /sample-(?:jwt-)?marker/);
 });
 
 test('F371 screenshot budget reports its typed limits', () => {

@@ -3,6 +3,7 @@ import { DebuggerAttachSchema, DebuggerDetachSchema, DebuggerSendSchema, Keyboar
 import {
     type ActionContext,
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     assertScriptable,
     getTargetTabId,
@@ -23,7 +24,7 @@ export class DebuggerHandler {
         const p = DebuggerAttachSchema.parse(params) ?? {}
         const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'debugger_attach')
         try {
-            await this.debuggerManager.ensureAttached(tabId)
+            await this.debuggerManager.ensureAttached(tabId, context)
         } catch (error) {
             throw wrapDebuggerError(error, { tabId, phase: 'attach' })
         }
@@ -90,10 +91,11 @@ export class DebuggerHandler {
         const p = DebuggerSendSchema.parse(params)
         const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'debugger_send')
         try {
-            await this.debuggerManager.ensureAttached(tabId)
+            await this.debuggerManager.ensureAttached(tabId, context)
         } catch (error) {
             throw wrapDebuggerError(error, { tabId, phase: 'attach' })
         }
+        await assertActionPage(context, tabId)
         if (p.method.startsWith('Fetch.') && this.browserEvents) {
             return this.browserEvents.rawFetch(tabId, p.method, p.params, context)
         }

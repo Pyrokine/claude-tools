@@ -7,10 +7,10 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { readFile } from 'fs/promises'
 import { z } from 'zod'
-import type { StaleContextRetryPolicy } from '../core/browser-driver.js'
+import { DriverCapabilityError, type StaleContextRetryPolicy } from '../core/browser-driver.js'
 import {
     BrowserError,
-    CWD_PATH_PREFIX,
+    CDPError,
     formatErrorResponse,
     formatResponse,
     getErrorPageContext,
@@ -28,8 +28,14 @@ import type { InputMode } from '../core/unified-session.js'
 import { ChallengeDeniedError, challengeResultFields, ChallengeTimeoutError, resolveChallenge } from './challenge.js'
 import { appendDiagnostics, finishDiagnostics, startDiagnostics } from './diagnostics.js'
 import { withPageContext } from './page-context.js'
-import { postConditionSchema, waitForPostCondition } from './post-condition.js'
-import { frameZodSchema, pageConditionSchema, pageTargetIdSchema, resolvePageTargetId } from './schema.js'
+import { type PostConditionResult, postConditionSchema, waitForPostCondition } from './post-condition.js'
+import {
+    frameZodSchema,
+    pageConditionSchema,
+    pageTargetIdSchema,
+    resolvePageTargetId,
+    scopedPathDescription,
+} from './schema.js'
 
 /**
  * evaluate 参数 schema
@@ -40,22 +46,20 @@ const evaluateSchema = z.object({
     scriptFile: z
         .string()
         .optional()
-        .describe(
-            `从文件读取 JavaScript 代码（与 script 二选一），相对路径默认从 ${TMP_PATH_PREFIX} 解析，仓库内文件请显式写 ${CWD_PATH_PREFIX}`
-        ),
+        .describe(`从文件读取 JavaScript 代码（与 script 二选一）；${scopedPathDescription}`),
     args: z
         .array(z.unknown())
         .optional()
         .describe(
-            '函数参数，传入时 script 必须是函数表达式，如 "(x, y) => x + y"；args=[] 调用零参函数，省略 args 按原脚本语义执行'
+            '函数参数，传入时 script 必须是函数表达式，如 "(x, y) => x + y"；args=[] 调用零参函数。' +
+                '省略 args 时直接执行脚本，函数表达式只返回函数值，不自动调用'
         ),
     output: z
         .string()
         .optional()
         .describe(
-            `输出文件路径（可选），相对路径默认写入 ${TMP_PATH_PREFIX}，` +
-                `持久化到仓库请显式写 ${CWD_PATH_PREFIX}，字符串结果直接写原始文本，其他类型写 JSON；` +
-                '绝对路径仅限当前工作目录或本次 Server 会话的受控临时目录，实际允许根见 error.context.allowedRoots；' +
+            `输出文件路径（可选）；${scopedPathDescription}，以响应返回的路径为准；字符串原样保存，其他类型写 JSON；` +
+                '绝对路径仅限服务进程的工作目录或本次 Server 会话的受控临时目录，允许根目录见 error.context.allowedRoots；' +
                 'Extension precise 主 frame 的对象结果字符预算为 16 Mi，深度 64、节点 100000；内联仍为深度 8、节点 2000，临时输出仍受配额约束'
         ),
     timeout: z
@@ -142,8 +146,17 @@ export function classifyEvaluateActionError(error: unknown): {
             retryable: false,
         }
     }
-    if (getErrorSource(error) === 'page') {
+    const source = getErrorSource(error)
+    if (source === 'page') {
         return { actionExecuted: true, actionStatus: 'failed', retryable: false }
+    }
+    if (error instanceof CDPError && error.context.nativeSource === 'chrome.debugger') {
+        if (error.context.phase === 'command' && error.context.reason === 'result_not_serializable') {
+            return { actionExecuted: true, actionStatus: 'unknown', retryable: false }
+        }
+        if (source === 'context' && isNativeExecutionResultUnknown(error)) {
+            return { actionExecuted: 'unknown', actionStatus: 'unknown', retryable: false }
+        }
     }
     const context = error instanceof StructuredToolError || error instanceof BrowserError ? error.context : undefined
     if (
@@ -193,12 +206,15 @@ export function classifyEvaluateFailure(error: unknown): {
     failureStage: string
     retryable: boolean
 } {
-    const contextPhase = getErrorPageContext(error)?.contextPhase
+    const context = getErrorPageContext(error)
+    const contextPhase = context?.contextPhase
     if (
         contextPhase !== 'before' &&
         contextPhase !== 'precondition' &&
         contextPhase !== 'preparation' &&
-        (error instanceof NonSerializableEvaluateResultError || error instanceof EvaluateResultTooLargeError)
+        (context?.failureStage === 'output' ||
+            error instanceof NonSerializableEvaluateResultError ||
+            error instanceof EvaluateResultTooLargeError)
     ) {
         return {
             actionExecuted: true,
@@ -226,9 +242,9 @@ function appendEvaluateFailureMetadata(
     try {
         const payload = JSON.parse(text) as Record<string, unknown>
         const unavailableCondition =
-            error instanceof StructuredToolError &&
+            (error instanceof StructuredToolError || error instanceof DriverCapabilityError) &&
             error.code === 'DRIVER_CAPABILITY_ERROR' &&
-            error.context.actionExecuted === false &&
+            error.context?.actionExecuted === false &&
             error.context.actionStatus === 'not_started' &&
             error.context.failureStage === 'precondition'
         const conditionReadFailed = getErrorPageContext(error)?.contextPhase === 'precondition'
@@ -264,6 +280,15 @@ function appendEvaluateFailureMetadata(
             ...overrides,
         })
         const frameError = payload.error as { code?: string; context?: Record<string, unknown> } | undefined
+        if (
+            payload.actionExecuted === true &&
+            payload.actionStatus === 'unknown' &&
+            frameError?.context?.actionExecuted === 'unknown' &&
+            frameError.context.nativeSource === 'chrome.debugger' &&
+            frameError.context.reason === 'result_not_serializable'
+        ) {
+            frameError.context.actionExecuted = true
+        }
         if (/^FRAME_(?:STALE_CONTEXT|EVALUATION_FAILED|EVALUATION_TIMEOUT)$/.test(frameError?.code ?? '')) {
             if (typeof frameError?.context?.retryAttempted === 'boolean') {
                 payload.retryAttempted = frameError.context.retryAttempted
@@ -315,6 +340,7 @@ async function handleEvaluate(
 
     let challengeFields: Record<string, unknown> = {}
     let evaluationCompleted = false
+    let postCondition: PostConditionResult | undefined
     let failureStage = 'action'
     try {
         const unifiedSession = getUnifiedSession()
@@ -356,7 +382,12 @@ async function handleEvaluate(
                         } catch (error) {
                             unifiedSession.annotateUserActionError(error)
                             evaluationMetadata = unifiedSession.consumeLastEvaluationMetadata()
-                            const response = formatErrorResponse(error)
+                            const outputStage =
+                                getErrorPageContext(error)?.failureStage === 'output' &&
+                                classifyEvaluateFailure(error).actionStatus === 'completed'
+                                    ? 'output'
+                                    : undefined
+                            const response = formatErrorResponse(error, outputStage)
                             const payload = appendEvaluateFailureMetadata(
                                 response,
                                 error,
@@ -375,7 +406,7 @@ async function handleEvaluate(
                         }
 
                         evaluationCompleted = true
-                        failureStage = 'verification'
+                        failureStage = 'challenge_inspection'
                         if (Date.now() < deadline) {
                             Object.assign(
                                 challengeFields,
@@ -395,16 +426,18 @@ async function handleEvaluate(
                             })
                         }
                         const normalizedResult = result === undefined ? null : result
-                        const postCondition = args.postCondition
-                            ? await waitForPostCondition(
-                                  unifiedSession,
-                                  args.postCondition,
-                                  'evaluate',
-                                  evaluationMode,
-                                  deadline,
-                                  signal
-                              )
-                            : undefined
+                        if (args.postCondition) {
+                            failureStage = 'verification'
+                            postCondition = await waitForPostCondition(
+                                unifiedSession,
+                                args.postCondition,
+                                'evaluate',
+                                evaluationMode,
+                                deadline,
+                                signal
+                            )
+                        }
+                        failureStage = 'output'
                         const payload: Record<string, unknown> = {
                             ...challengeFields,
                             success: postCondition ? postCondition.verificationStatus === 'matched' : true,
@@ -419,14 +452,19 @@ async function handleEvaluate(
                                     : undefined,
                             retryable: false,
                             ...(args.frame !== undefined ? { staleContextRetry } : {}),
-                            ...(evaluationMetadata ?? {}),
+                            ...evaluationMetadata,
+                            ...(args.args === undefined && evaluationMetadata?.resultType === 'function'
+                                ? { warning: '脚本返回了函数值；传入 args 调用函数表达式，零参时使用 args=[]' }
+                                : {}),
                             ...(postCondition ? { postCondition } : {}),
                         }
 
                         try {
                             if (outputPath) {
                                 const content =
-                                    typeof result === 'string' ? result : JSON.stringify(normalizedResult, null, 2)
+                                    typeof result === 'string'
+                                        ? result
+                                        : `${JSON.stringify(normalizedResult, null, 2)}\n`
                                 await writePrivateFile(outputPath, content, 'utf-8', () =>
                                     unifiedSession.assertRequestActive()
                                 )
@@ -441,7 +479,7 @@ async function handleEvaluate(
                                             'mcp-chrome'
                                         )
                                     ).absolutePath
-                                    const fileContent = typeof result === 'string' ? result : serialized
+                                    const fileContent = typeof result === 'string' ? result : `${serialized}\n`
                                     await writePrivateFile(autoSavedPath, fileContent, 'utf-8', () =>
                                         unifiedSession.assertRequestActive()
                                     )
@@ -456,7 +494,7 @@ async function handleEvaluate(
                                 }
                             }
                         } catch (error) {
-                            const response = formatErrorResponse(error)
+                            const response = formatErrorResponse(error, 'output')
                             const failurePayload = appendEvaluateFailureMetadata(
                                 response,
                                 error,
@@ -477,8 +515,9 @@ async function handleEvaluate(
                             }
                             return response
                         }
-                        failureStage = 'context'
+                        failureStage = 'diagnostics'
                         appendDiagnostics(payload, await finishDiagnostics(unifiedSession, diagnostics))
+                        failureStage = 'context'
                         return formatResponse(payload)
                     })
                 )
@@ -488,13 +527,14 @@ async function handleEvaluate(
             'evaluate'
         ) // withTabId
     } catch (error) {
-        const response = formatErrorResponse(error)
+        const response = formatErrorResponse(error, evaluationCompleted ? failureStage : undefined)
         const payload = appendEvaluateFailureMetadata(response, error, Boolean(args.postCondition), {
             ...challengeFields,
             ...(evaluationCompleted
                 ? {
                       actionExecuted: true,
                       actionStatus: 'completed',
+                      ...(postCondition ? { verificationStatus: postCondition.verificationStatus, postCondition } : {}),
                       failureStage,
                       retryable: false,
                   }
@@ -503,7 +543,9 @@ async function handleEvaluate(
         if (payload) {
             payload.diagnosticsStatus = args.diagnostics ? 'unavailable' : 'disabled'
             if (args.diagnostics) {
-                payload.diagnosticsError = 'diagnostics 未能在 tab/frame 初始化失败前启动'
+                payload.diagnosticsError = evaluationCompleted
+                    ? 'evaluate 执行后未能取得 diagnostics'
+                    : 'evaluate 开始前未能完成 diagnostics'
             }
             response.content[0].text = JSON.stringify(payload, null, 2)
         }

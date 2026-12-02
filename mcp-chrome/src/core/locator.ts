@@ -14,6 +14,7 @@
  */
 
 import type { CDPClient } from '../cdp/client.js'
+import type { UserActionKind } from './browser-driver.js'
 import { type DomQuery, installDomHelpers } from './dom-helpers.js'
 import { sanitizeErrorMessage } from './error-sanitizer.js'
 import { ElementNotFoundError, StructuredToolError } from './errors.js'
@@ -156,7 +157,11 @@ export class Locator {
      * @param retry 是否在定位失败时按当前预算重试
      * @returns 函数返回值
      */
-    async evaluateOn<T>(fn: string, retry = true): Promise<T> {
+    async evaluateOn<T>(
+        fn: string,
+        retry = true,
+        action?: { kind: UserActionKind; acknowledge: () => void }
+    ): Promise<T> {
         const nodeId = await this.find(retry)
 
         // 将 nodeId 转换为 RemoteObjectId
@@ -171,11 +176,15 @@ export class Locator {
 
         try {
             // 在元素上执行函数
-            const { result, exceptionDetails } = (await this.send('Runtime.callFunctionOn', {
-                objectId: object.objectId,
-                functionDeclaration: fn,
-                returnByValue: true,
-            })) as {
+            const { result, exceptionDetails } = (await this.send(
+                'Runtime.callFunctionOn',
+                {
+                    objectId: object.objectId,
+                    functionDeclaration: fn,
+                    returnByValue: true,
+                },
+                action?.kind
+            )) as {
                 result: { value: T }
                 exceptionDetails?: { text: string }
             }
@@ -183,7 +192,7 @@ export class Locator {
             if (exceptionDetails) {
                 throw new Error(`执行失败: ${exceptionDetails.text}`)
             }
-
+            action?.acknowledge()
             return result.value
         } finally {
             await this.cdp
@@ -536,12 +545,12 @@ export class Locator {
      * 使用 deadline 剩余时间而非静态 timeout，确保单个 CDP 命令不会超出整体预算，
      * withRetry() 在重试间隙检查 deadline，此处保证单命令在当前 tick 内也受预算约束
      */
-    private send<T>(method: string, params?: object): Promise<T> {
+    private send<T>(method: string, params?: object, action?: UserActionKind): Promise<T> {
         const scoped =
             method === 'Runtime.evaluate' && this.contextId !== undefined
                 ? { ...params, contextId: this.contextId }
                 : params
-        return this.cdp.send(method, scoped, this.sessionId, this.remaining())
+        return this.cdp.send(method, scoped, this.sessionId, this.remaining(), false, action)
     }
 
     /**

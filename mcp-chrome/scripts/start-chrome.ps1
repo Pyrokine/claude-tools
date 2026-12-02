@@ -62,5 +62,7 @@ $chromeArguments = @(
     '--no-default-browser-check',
     'about:blank'
 )
-& $ExecutablePath @chromeArguments
+# A GUI process must be in a pipeline for PowerShell to wait for its exit code.
+& $ExecutablePath @chromeArguments | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Chrome exited with code $LASTEXITCODE" }
+

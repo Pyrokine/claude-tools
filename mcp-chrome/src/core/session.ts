@@ -11,7 +11,12 @@
 import { randomUUID } from 'node:crypto'
 import { BehaviorSimulator, getAntiDetectionScript } from '../anti-detection/index.js'
 import { BrowserLauncher, CDPClient, getBrowserWSEndpoint, getTargets } from '../cdp/index.js'
-import { assertScreenshotBase64Budget, assertScreenshotBudget } from '../tools/png.js'
+import {
+    assertScreenshotBase64Budget,
+    assertScreenshotBudget,
+    assertScreenshotDocument,
+    screenshotDocumentChanged,
+} from '../tools/png.js'
 import { AutoWait } from './auto-wait.js'
 import type {
     BrowserRequestContext,
@@ -40,9 +45,12 @@ import {
     type ListedTarget,
     type NewPageOptions,
     type NewTabResult,
+    pageConditionMismatches,
     type PageManagementResult,
     type ReadPageOptions,
     type ReadPageResult,
+    type ScreenshotDocument,
+    type ScreenshotOptions,
     type ScreenshotResult,
     type SetCookieParams,
     type StaleContextRetryPolicy,
@@ -61,6 +69,7 @@ import {
     creationError,
     ElementNotFoundError,
     formatErrorResponse,
+    isNativeExecutionResultUnknown,
     NavigationError,
     NavigationTimeoutError,
     PagePreconditionError,
@@ -165,6 +174,10 @@ interface SessionState {
     targetId: string
 }
 
+type NativeExecutionContext = { id: number; frameId: string; isDefault: boolean }
+type FramePoint = { x: number; y: number }
+type FrameRect = NonNullable<ScreenshotOptions['clip']>
+
 /**
  * 会话管理器（单例）
  */
@@ -223,10 +236,13 @@ class SessionManager implements IBrowserDriver {
     // 监听器安装标志（防止重复安装）
     private listenersInstalled = false
     private targetSessions = new Map<string, string>()
+    private incompleteSessions = new Set<string>()
+    private ownedScripts = new Map<string, Array<{ identifier: string; mode: 'safe' | 'aggressive' }>>()
+    private uncertainScriptSessions = new Set<string>()
     private eventControllers = new Map<string, BrowserEventController>()
     private childSessions = new Map<string, string>()
     private frameSessions = new Map<string, string>()
-    private contexts = new Map<string, Array<{ id: number; frameId: string; isDefault: boolean }>>()
+    private contexts = new Map<string, NativeExecutionContext[]>()
     private frameScopes = new Map<
         number,
         {
@@ -236,10 +252,11 @@ class SessionManager implements IBrowserDriver {
             sessionId: string
             owners: Array<{
                 parentSessionId: string
+                parentContext: NativeExecutionContext
                 backendNodeId: number
                 frameId: string
                 sessionId: string
-                contextId: number
+                context: NativeExecutionContext
             }>
         }
     >()
@@ -460,18 +477,33 @@ class SessionManager implements IBrowserDriver {
             }
 
             const stealthChanged = this.stealthMode !== stealth
+            if (
+                reused &&
+                stealthChanged &&
+                stealth !== 'off' &&
+                (this.uncertainScriptSessions.size > 0 ||
+                    [...this.ownedScripts.values()].some((scripts) =>
+                        scripts.some((script) => script.mode !== stealth)
+                    ))
+            ) {
+                throw new DriverCapabilityError(
+                    'CDP 仍保留旧页面脚本或注册结果未知，请使用 stealth=off 撤销已知注册，或结束原连接后再连接'
+                )
+            }
             if (!reused) {
                 this.resetState()
                 this.cdp = new CDPClient(() => this.requestContext?.())
                 await this.cdp.connect(endpoint, remaining())
                 this.connectedPort = port
             }
-            this.stealthMode = stealth
-            if (reused && this.currentTargetId === pageTarget.id && this.sessionId && stealthChanged) {
-                await this.initSession(deadline)
-            } else {
-                await this.attachToTargetInternal(pageTarget.id, deadline)
+            if (stealth === 'off') {
+                await this.removeOwnedScripts(deadline)
             }
+            this.stealthMode = stealth
+            if (stealthChanged && this.sessionId) {
+                this.incompleteSessions.add(this.sessionId)
+            }
+            await this.attachToTargetInternal(pageTarget.id, deadline)
             remaining()
             return {
                 targetId: pageTarget.id,
@@ -984,72 +1016,96 @@ class SessionManager implements IBrowserDriver {
         await this.dispatchTouch({ type: 'touchEnd', touchPoints: [] })
     }
 
-    /**
-     * 截图
-     */
-    async screenshot(
-        options: {
-            fullPage?: boolean
-            scale?: number
-            format?: string
-            quality?: number
-            clip?: { x: number; y: number; width: number; height: number }
-        } = {}
-    ): Promise<ScreenshotResult> {
-        this.ensureSession()
+    async getScreenshotDocument(timeout?: number): Promise<ScreenshotDocument> {
+        const sessionId = this.sessionId
+        const frameHandle = this.selectedFrame
+        const { frameTree } = await this.send<{ frameTree: { frame: { id: string; loaderId: string } } }>(
+            'Page.getFrameTree',
+            undefined,
+            timeout
+        )
+        const root = frameTree?.frame
+        const frame = this.frameScopes.get(frameHandle)
+        if (
+            !root?.id ||
+            !root.loaderId ||
+            this.sessionId !== sessionId ||
+            this.selectedFrame !== frameHandle ||
+            (frameHandle &&
+                (!frame ||
+                    frame.targetId !== this.currentTargetId ||
+                    !frame.owners.every((owner) => this.contexts.get(owner.sessionId)?.includes(owner.context))))
+        ) {
+            throw screenshotDocumentChanged()
+        }
+        return { root: `${sessionId}:${root.id}:${root.loaderId}`, ...(frame ? { frame: String(frameHandle) } : {}) }
+    }
 
-        const { fullPage = false, scale, format, quality, clip } = options
-        const effectiveFormat = format ?? 'png'
-        const captureParams: Record<string, unknown> = { format: effectiveFormat }
-        if (quality !== undefined && effectiveFormat !== 'png') {
+    async screenshot(options: ScreenshotOptions = {}, timeout?: number): Promise<ScreenshotResult> {
+        this.ensureSession()
+        const scope = this.requestContext?.()
+        const deadline = Math.min(scope?.deadline ?? Infinity, timeout === undefined ? Infinity : Date.now() + timeout)
+        const remaining = () => {
+            scope?.signal?.throwIfAborted()
+            return deadline === Infinity ? undefined : remainingNavigationTimeout(deadline)
+        }
+        const { fullPage = false, scale = 1, format = 'png', quality, clip, document } = options
+        const captureParams: Record<string, unknown> = { format }
+        if (quality !== undefined && format !== 'png') {
             captureParams.quality = quality
         }
-        if (clip) {
-            captureParams.clip = { ...clip, scale: scale ?? 1 }
-            captureParams.captureBeyondViewport = true
+        const frameHandle = this.selectedFrame
+        this.selectedFrame = 0
+        let size: { width: number; height: number; devicePixelRatio: number } | undefined
+        try {
+            const { result } = await this.send<{ result?: { value?: typeof size } }>(
+                'Runtime.evaluate',
+                {
+                    expression: fullPage
+                        ? '({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, ' +
+                          'devicePixelRatio: window.devicePixelRatio })'
+                        : '({ devicePixelRatio: window.devicePixelRatio })',
+                    returnByValue: true,
+                },
+                remaining()
+            )
+            size = result?.value
+        } finally {
+            this.selectedFrame = frameHandle
         }
-
-        if (fullPage) {
-            // 获取页面完整高度
-            const sizeExpr =
-                'JSON.stringify({ width: document.documentElement.scrollWidth, ' +
-                'height: document.documentElement.scrollHeight, devicePixelRatio: window.devicePixelRatio })'
-            const { result } = (await this.send('Runtime.evaluate', {
-                expression: sizeExpr,
-                returnByValue: true,
-            })) as { result: { value: string } }
-
-            let width: number, height: number, devicePixelRatio: number
-            try {
-                ;({ width, height, devicePixelRatio } = JSON.parse(result.value))
-            } catch {
-                throw new Error(`screenshot: 无法解析页面尺寸: ${result.value}`)
-            }
-
-            assertScreenshotBudget(width, height, (scale ?? 1) * devicePixelRatio)
-            captureParams.clip = { x: 0, y: 0, width, height, scale: scale ?? 1 }
-            captureParams.captureBeyondViewport = true
-            const { data } = (await this.send('Page.captureScreenshot', captureParams)) as { data: string }
-            assertScreenshotBase64Budget(data)
-            return { data, format: effectiveFormat }
+        remaining()
+        if (!size || !Number.isFinite(size.devicePixelRatio) || size.devicePixelRatio <= 0) {
+            throw new Error('screenshot: 无法读取根页面的设备像素比，未执行截图')
         }
-
-        if (clip) {
-            assertScreenshotBudget(clip.width, clip.height, scale ?? 1)
+        const area = fullPage ? { x: 0, y: 0, width: size.width, height: size.height } : clip
+        if (area) {
+            assertScreenshotBudget(area.width, area.height, scale * size.devicePixelRatio)
+            captureParams.clip = { ...area, scale }
+            captureParams.captureBeyondViewport = true
         } else {
-            const metrics = (await this.send('Page.getLayoutMetrics')) as {
-                cssVisualViewport?: { clientWidth: number; clientHeight: number }
+            const metrics = await this.send<{
+                cssVisualViewport?: { clientWidth: number; clientHeight: number; scale: number }
                 cssLayoutViewport?: { clientWidth: number; clientHeight: number }
-            }
+            }>('Page.getLayoutMetrics', undefined, remaining())
+            remaining()
             const viewport = metrics.cssVisualViewport ?? metrics.cssLayoutViewport
             if (!viewport) {
                 throw new Error('screenshot: 浏览器未返回 CSS 视口尺寸，未执行截图')
             }
-            assertScreenshotBudget(viewport.clientWidth, viewport.clientHeight, 1)
+            const pageScale = metrics.cssVisualViewport?.scale ?? 1
+            assertScreenshotBudget(viewport.clientWidth, viewport.clientHeight, size.devicePixelRatio * pageScale)
         }
-        const { data } = (await this.send('Page.captureScreenshot', captureParams)) as { data: string }
+        if (document) {
+            assertScreenshotDocument(document, await this.getScreenshotDocument(remaining()))
+        }
+        const { data } = await this.send<{ data: string }>('Page.captureScreenshot', captureParams, remaining())
+        remaining()
+        if (document) {
+            assertScreenshotDocument(document, await this.getScreenshotDocument(remaining()))
+            remaining()
+        }
         assertScreenshotBase64Budget(data)
-        return { data, format: effectiveFormat }
+        return { data, format }
     }
 
     /**
@@ -1149,7 +1205,7 @@ class SessionManager implements IBrowserDriver {
                 [selector]
             )
         }
-        return this.evaluate<string>('document.body.innerText')
+        return this.evaluate<string>('document.body?.innerText ?? document.documentElement?.textContent ?? ""')
     }
 
     // ==================== IBrowserDriver: 页面读取 ====================
@@ -1232,17 +1288,23 @@ class SessionManager implements IBrowserDriver {
             ].join(',');
             var elements = globalThis.__mcpDomHelpers.query({selector:selector}, root);
             if (root.nodeType === 1 && root.matches(selector)) elements.unshift(root);
-            return elements.filter(function(el) {
-                return depthFor(el) <= maxDepth;
-            }).slice(0, 100).map(function(el, index) {
+            var included = [];
+            for (var el of elements) {
+                if (depthFor(el) > maxDepth) continue;
                 var rect = el.getBoundingClientRect();
+                var visible = globalThis.__mcpDomHelpers.hasVisibleBox(el, rect);
+                if (included.length === 100) {
+                    if (!visible) continue;
+                    var hiddenIndex = included.findLastIndex(function(item) { return !item.visible; });
+                    if (hiddenIndex < 0) break;
+                    included.splice(hiddenIndex, 1);
+                }
+                included.push({el: el, rect: rect, visible: visible});
+            }
+            return included.map(function({el, rect, visible}, index) {
                 var cx = rect.left + rect.width / 2;
                 var cy = rect.top + rect.height / 2;
-                var top = rect.width > 0 && rect.height > 0
-                    ? globalThis.__mcpDomHelpers.deepElementFromPoint(cx, cy) : null;
-                var style = getComputedStyle(el);
-                var visible = rect.width > 0 && rect.height > 0 &&
-                    style.visibility !== 'hidden' && style.display !== 'none';
+                var top = visible ? globalThis.__mcpDomHelpers.deepElementFromPoint(cx, cy) : null;
                 var name = globalThis.__mcpDomHelpers.accessibleName(el, true);
                 var type = el.tagName.toLowerCase() === 'input' ? el.type : undefined;
                 var value = type !== undefined && !['hidden','password','file'].includes(type) &&
@@ -1639,6 +1701,7 @@ class SessionManager implements IBrowserDriver {
 
     /** Runtime.enable 会暴露 CDP，只在需要 console 事件时再开 */
     async consoleEnable(): Promise<void> {
+        this.assertLogSessionReady(this.sessionId)
         await this.ensureRuntimeEnabled()
     }
 
@@ -1726,17 +1789,18 @@ class SessionManager implements IBrowserDriver {
         timeout?: number
     ): Promise<void> {
         const snapshot = await this.getPageSnapshot(targetId, timeout)
-        if (
-            (expectedUrl !== undefined && snapshot.url !== expectedUrl) ||
-            (expectedRevision !== undefined && snapshot.revision !== expectedRevision)
-        ) {
-            throw new PagePreconditionError({
-                targetId,
-                expectedUrl: expectedUrl ?? null,
-                expectedRevision: expectedRevision ?? null,
-                actualUrl: snapshot.url,
-                actualRevision: snapshot.revision,
-            })
+        const mismatches = pageConditionMismatches({ url: expectedUrl, revision: expectedRevision }, snapshot)
+        if (mismatches.length) {
+            throw new PagePreconditionError(
+                {
+                    targetId,
+                    expectedUrl: expectedUrl ?? null,
+                    expectedRevision: expectedRevision ?? null,
+                    actualUrl: snapshot.url,
+                    actualRevision: snapshot.revision,
+                },
+                mismatches
+            )
         }
     }
 
@@ -1868,10 +1932,11 @@ class SessionManager implements IBrowserDriver {
                 }
                 owners.push({
                     parentSessionId: objectSessionId,
+                    parentContext: context,
                     backendNodeId: descriptor.node.backendNodeId,
                     frameId: nativeFrame,
                     sessionId: sid,
-                    contextId: childContext.id,
+                    context: childContext,
                 })
             } finally {
                 void this.cdp!.send(
@@ -1910,193 +1975,20 @@ class SessionManager implements IBrowserDriver {
     }
 
     async mapFramePoint(
-        point: { x: number; y: number },
+        point: FramePoint,
         timeout = DEFAULT_TIMEOUT,
         viewportPoint = false,
         frame = this.frameScopes.get(this.selectedFrame)
-    ): Promise<{ x: number; y: number }> {
+    ): Promise<FramePoint> {
         if (!frame) {
             return point
         }
         const deadline = Date.now() + timeout
-        const remaining = () => remainingNavigationTimeout(deadline)
-        let currentSession = frame.sessionId
-        let local = !viewportPoint
-        let mapped = point
+        const points = Array.from({ length: frame.owners.length }, (): FramePoint[] => [])
+        points.push([point])
         try {
-            for (const owner of [...frame.owners].reverse()) {
-                // Same-session quads already include every ancestor in that viewport.
-                const sameViewport = !local && owner.parentSessionId === currentSession
-                if (sameViewport && (await this.getFrameOwnerZoom(owner, remaining())) === 1) {
-                    continue
-                }
-                if (sameViewport) {
-                    // Descendant quads omit an ancestor iframe's CSS zoom. Undo their query viewport first.
-                    const anchor = await this.cdp!.send<{ result: { objectId?: string } }>(
-                        'Runtime.evaluate',
-                        {
-                            contextId: owner.contextId,
-                            returnByValue: false,
-                            expression:
-                                '(() => {\n                            const ' +
-                                'walk=document.createTreeWalker(document,' +
-                                'NodeFilter.SHOW_ELEMENT);\n                    ' +
-                                '        for(let el=walk.nextNode();el;' +
-                                'el=walk.nextNode()) {\n                        ' +
-                                '        const r=el.getBoundingClientRect();\n  ' +
-                                '                              if (!(r.width>0 ' +
-                                '&& r.height>0) || el.getClientRects().length!=' +
-                                '=1) continue;\n                                ' +
-                                'let aligned=true;\n                            ' +
-                                '    for(let p=el;p;p=p.parentElement) {\n      ' +
-                                '                              const ' +
-                                's=getComputedStyle(p),m=new ' +
-                                "DOMMatrix(s.transform==='none'?undefined:s.tra" +
-                                'nsform);\n                                    ' +
-                                'if(!m.is2D || Math.abs(m.b)>1e-12 || ' +
-                                'Math.abs(m.c)>1e-12 || m.a<=0 || m.d<=0 ||\n   ' +
-                                '                                     ' +
-                                "(s.rotate&&s.rotate!=='none'&&!/^(?:[xyz] " +
-                                ')?0deg$/.test(s.rotate)) ||\n                  ' +
-                                "                      (s.scale&&s.scale!=='non" +
-                                "e'&&s.scale.split(/\\s+/).some(value=>" +
-                                'Number(value)<=0))) {aligned=false;break}\n    ' +
-                                '                            }\n                ' +
-                                '                if(aligned)return el;\n        ' +
-                                '                    }\n                        ' +
-                                '    return null;\n                        })()',
-                        },
-                        owner.sessionId,
-                        remaining()
-                    )
-                    const objectId = anchor.result.objectId
-                    if (!objectId) {
-                        // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
-                        throw new Error('Frame zoom viewport anchor is unavailable')
-                    }
-                    try {
-                        const {
-                            result: { value: r },
-                        } = await this.cdp!.send<{
-                            result: { value: { x: number; y: number; width: number; height: number } }
-                        }>(
-                            'Runtime.callFunctionOn',
-                            {
-                                objectId,
-                                functionDeclaration:
-                                    'function(){const r=this.getBoundingClientRect();' +
-                                    'return {x:r.x,y:r.y,width:r.width,' +
-                                    'height:r.height}}',
-                                returnByValue: true,
-                            },
-                            owner.sessionId,
-                            remaining()
-                        )
-                        const {
-                            model: { border: q },
-                        } = await this.cdp!.send<{ model: { border: number[] } }>(
-                            'DOM.getBoxModel',
-                            { objectId },
-                            owner.sessionId,
-                            remaining()
-                        )
-                        if (!(r.width > 0 && r.height > 0) || q.length !== 8 || !q.every(Number.isFinite)) {
-                            // noinspection ExceptionCaughtLocallyJS -- 统一返回几何错误并释放临时对象
-                            throw new Error('Frame zoom viewport anchor is invalid')
-                        }
-                        const [a, b, c, d] = [
-                            (q[2] - q[0]) / r.width,
-                            (q[3] - q[1]) / r.width,
-                            (q[6] - q[0]) / r.height,
-                            (q[7] - q[1]) / r.height,
-                        ]
-                        const determinant = a * d - b * c
-                        if (
-                            Math.abs(determinant) < 1e-12 ||
-                            Math.abs(q[4] - q[2] - q[6] + q[0]) > 0.001 ||
-                            Math.abs(q[5] - q[3] - q[7] + q[1]) > 0.001
-                        ) {
-                            // noinspection ExceptionCaughtLocallyJS -- 统一返回几何错误并释放临时对象
-                            throw new Error('Frame zoom viewport anchor is singular or non-affine')
-                        }
-                        const dx = mapped.x - q[0],
-                            dy = mapped.y - q[1]
-                        mapped = { x: (d * dx - c * dy) / determinant + r.x, y: (a * dy - b * dx) / determinant + r.y }
-                    } finally {
-                        await this.cdp!.send('Runtime.releaseObject', { objectId }, owner.sessionId, 1000).catch(
-                            (error: unknown) => console.warn('[MCP] Frame zoom anchor cleanup failed:', error)
-                        )
-                    }
-                }
-                if (
-                    !(this.contexts.get(owner.sessionId) ?? []).some(
-                        (c) => c.id === owner.contextId && c.frameId === owner.frameId
-                    )
-                ) {
-                    // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 身份变化的几何错误
-                    throw new Error('Frame document identity changed before input')
-                }
-                const { node } = await this.cdp!.send<{ node: { frameId?: string } }>(
-                    'DOM.describeNode',
-                    { backendNodeId: owner.backendNodeId },
-                    owner.parentSessionId,
-                    remaining()
-                )
-                if (node.frameId !== owner.frameId) {
-                    // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 身份变化的几何错误
-                    throw new Error('Frame owner identity changed before input')
-                }
-                const { model } = await this.cdp!.send<{ model: { content: number[] } }>(
-                    'DOM.getBoxModel',
-                    { backendNodeId: owner.backendNodeId },
-                    owner.parentSessionId,
-                    remaining()
-                )
-                const viewport = await this.cdp!.send<{
-                    result: { value: { width: number; height: number } }
-                    exceptionDetails?: unknown
-                }>(
-                    'Runtime.evaluate',
-                    {
-                        expression: '({width:innerWidth,height:innerHeight})',
-                        contextId: owner.contextId,
-                        returnByValue: true,
-                    },
-                    owner.sessionId,
-                    remaining()
-                )
-                const { width, height } = viewport.result.value ?? {}
-                const q = model.content
-                if (
-                    viewport.exceptionDetails ||
-                    !(width > 0 && height > 0) ||
-                    q.length !== 8 ||
-                    !q.every(Number.isFinite)
-                ) {
-                    // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
-                    throw new Error('Frame content quad or viewport is unavailable')
-                }
-                const [a, b, c, d, e, f] = [
-                    (q[2] - q[0]) / width,
-                    (q[3] - q[1]) / width,
-                    (q[6] - q[0]) / height,
-                    (q[7] - q[1]) / height,
-                    q[0],
-                    q[1],
-                ]
-                if (
-                    Math.abs(a * d - b * c) < 1e-12 ||
-                    Math.abs(q[4] - q[2] - q[6] + q[0]) > 0.001 ||
-                    Math.abs(q[5] - q[3] - q[7] + q[1]) > 0.001
-                ) {
-                    // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
-                    throw new Error('Frame content quad is singular or non-affine')
-                }
-                mapped = { x: a * mapped.x + c * mapped.y + e, y: b * mapped.x + d * mapped.y + f }
-                currentSession = owner.parentSessionId
-                local = false
-            }
-            return mapped
+            await this.mapFramePoints(frame.owners, points, () => remainingNavigationTimeout(deadline), viewportPoint)
+            return points.at(-1)![0]
         } catch (error) {
             throw new StructuredToolError(
                 'FRAME_GEOMETRY_UNAVAILABLE',
@@ -2105,6 +1997,476 @@ class SessionManager implements IBrowserDriver {
                 { actionExecuted: false, actionStatus: 'not_started', retryable: false }
             )
         }
+    }
+
+    async getFrameVisibleClip(timeout: number): Promise<FrameRect | null> {
+        return (await this.getFrameScreenshotGeometry(timeout))?.visibleClip ?? null
+    }
+
+    async getFrameScreenshotGeometry(
+        timeout: number,
+        target?: FrameRect
+    ): Promise<{ visibleClip: FrameRect; mappedRect?: FrameRect } | null> {
+        this.ensureSession()
+        const handle = this.selectedFrame
+        const frame = this.frameScopes.get(handle)
+        if (!handle) {
+            return null
+        }
+        if (!frame) {
+            throw new DriverCapabilityError('CDP frame scope is no longer available')
+        }
+        const rootSession = this.sessionId!
+        const scope = this.requestContext?.()
+        const deadline = Math.min(Date.now() + timeout, scope?.deadline ?? Infinity)
+        const remaining = () => {
+            scope?.signal?.throwIfAborted()
+            return remainingNavigationTimeout(deadline)
+        }
+        const clipOwner = function (this: HTMLElement) {
+            if (!this.isConnected || this.ownerDocument !== document) {
+                throw new Error('Frame owner is no longer in its original document')
+            }
+            const parentOf = (node: Element): Element | null =>
+                node.assignedSlot || node.parentElement || (node.getRootNode() as ShadowRoot).host || null
+            const overflowApplies = (style: CSSStyleDeclaration) => !/^table-(?!(?:cell|caption)$)/.test(style.display)
+            const rect = this.getBoundingClientRect()
+            const ownerStyle = getComputedStyle(this)
+            const ownerLayout = JSON.stringify([
+                rect.left,
+                rect.top,
+                rect.width,
+                rect.height,
+                this.clientLeft,
+                this.clientTop,
+                this.clientWidth,
+                this.clientHeight,
+                ownerStyle.paddingLeft,
+                ownerStyle.paddingTop,
+                ownerStyle.paddingRight,
+                ownerStyle.paddingBottom,
+            ])
+            const nonAxis = new Set<Element>()
+            const inspectTransform = (node: Element) => {
+                const style = getComputedStyle(node)
+                const matrix = new DOMMatrix(style.transform === 'none' ? undefined : style.transform)
+                const scale =
+                    style.scale && style.scale !== 'none' ? style.scale.split(/\s+/).map(Number.parseFloat) : []
+                const rotation = style.rotate && style.rotate !== 'none' ? style.rotate : '0deg'
+                const parts = rotation.split(/\s+/)
+                const noRotation =
+                    Number.parseFloat(parts.at(-1)!) === 0 ||
+                    (parts.length === 4 && parts.slice(0, 3).every((part) => Number(part) === 0))
+                if (
+                    !matrix.is2D ||
+                    Math.abs(matrix.a * matrix.d - matrix.b * matrix.c) < 1e-12 ||
+                    style.perspective !== 'none' ||
+                    (style.clipPath && style.clipPath !== 'none') ||
+                    (style.maskImage && style.maskImage !== 'none') ||
+                    (!noRotation && /^[xy] /.test(rotation)) ||
+                    scale.some(
+                        (value, index) => !Number.isFinite(value) || value === 0 || (index > 1 && value !== 1)
+                    ) ||
+                    (style.zoom !== 'normal' && Number.parseFloat(style.zoom) <= 0)
+                ) {
+                    throw new Error('Frame clipping geometry is unavailable for this transform')
+                }
+                if (
+                    matrix.a < 0 ||
+                    matrix.d < 0 ||
+                    Math.abs(matrix.b) > 1e-12 ||
+                    Math.abs(matrix.c) > 1e-12 ||
+                    !noRotation ||
+                    scale.some((value) => value < 0)
+                ) {
+                    nonAxis.add(node)
+                }
+            }
+            inspectTransform(this)
+            for (let node = parentOf(this); node; node = parentOf(node)) {
+                inspectTransform(node)
+            }
+            const assertRectangular = (box: HTMLElement) => {
+                const style = getComputedStyle(box)
+                if (
+                    box !== this &&
+                    (style.overflowX === 'clip' || style.overflowY === 'clip') &&
+                    style.overflowClipMargin &&
+                    !/^(?:padding-box(?: 0px)?|0px)$/.test(style.overflowClipMargin)
+                ) {
+                    throw new Error('Frame clipping geometry is unavailable for this overflow clip margin')
+                }
+                if (
+                    [
+                        style.borderTopLeftRadius,
+                        style.borderTopRightRadius,
+                        style.borderBottomLeftRadius,
+                        style.borderBottomRightRadius,
+                    ].some((radius) => radius && radius.split(/\s+/).some((value) => Number.parseFloat(value) > 0))
+                ) {
+                    throw new Error('Rounded frame clipping geometry is unavailable')
+                }
+            }
+            const clientBox = (box: HTMLElement) => {
+                assertRectangular(box)
+                const bounds = box === this ? rect : box.getBoundingClientRect()
+                if (box.offsetWidth === 0 || box.offsetHeight === 0) {
+                    if (bounds.width === 0 || bounds.height === 0) {
+                        return { left: bounds.left, top: bounds.top, right: bounds.left, bottom: bounds.top }
+                    }
+                    throw new Error('Frame clipping scale is unavailable')
+                }
+                const xScale = bounds.width / box.offsetWidth
+                const yScale = bounds.height / box.offsetHeight
+                if (!Number.isFinite(xScale) || !Number.isFinite(yScale) || xScale <= 0 || yScale <= 0) {
+                    throw new Error('Frame clipping scale is unavailable')
+                }
+                const left = bounds.left + box.clientLeft * xScale
+                const top = bounds.top + box.clientTop * yScale
+                const right = left + box.clientWidth * xScale
+                const bottom = top + box.clientHeight * yScale
+                if (box === this) {
+                    return {
+                        left: left + (Number.parseFloat(ownerStyle.paddingLeft) || 0) * xScale,
+                        top: top + (Number.parseFloat(ownerStyle.paddingTop) || 0) * yScale,
+                        right: right - (Number.parseFloat(ownerStyle.paddingRight) || 0) * xScale,
+                        bottom: bottom - (Number.parseFloat(ownerStyle.paddingBottom) || 0) * yScale,
+                    }
+                }
+                return { left, top, right, bottom }
+            }
+            if (nonAxis.size) {
+                assertRectangular(this)
+                const right = rect.left + rect.width
+                const bottom = rect.top + rect.height
+                if (
+                    ![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) ||
+                    rect.left < 0 ||
+                    rect.top < 0 ||
+                    right > innerWidth ||
+                    bottom > innerHeight
+                ) {
+                    throw new Error('Transformed frame extends beyond its parent viewport')
+                }
+                for (let parent = parentOf(this); parent; parent = parentOf(parent)) {
+                    const style = getComputedStyle(parent)
+                    const canClip = overflowApplies(style)
+                    const clipsX = canClip && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowX)
+                    const clipsY = canClip && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowY)
+                    if (!clipsX && !clipsY) {
+                        continue
+                    }
+                    for (let ancestor: Element | null = parent; ancestor; ancestor = parentOf(ancestor)) {
+                        if (nonAxis.has(ancestor)) {
+                            throw new Error('Transformed overflow clipping cannot be represented by a rectangle')
+                        }
+                    }
+                    const clip = clientBox(parent as HTMLElement)
+                    if (
+                        (clipsX && (rect.left < clip.left || right > clip.right)) ||
+                        (clipsY && (rect.top < clip.top || bottom > clip.bottom))
+                    ) {
+                        throw new Error('Transformed frame intersects a parent clipping boundary')
+                    }
+                }
+                return { x: rect.left, y: rect.top, width: rect.width, height: rect.height, ownerLayout }
+            }
+            const bounds = clientBox(this)
+            let { left, top, right, bottom } = bounds
+            let position = ownerStyle.position
+            let escaping = position === 'absolute' || position === 'fixed'
+            for (let parent = parentOf(this); parent; parent = parentOf(parent)) {
+                const style = getComputedStyle(parent)
+                if (escaping) {
+                    const containing =
+                        style.transform !== 'none' ||
+                        (([style.translate, style.rotate, style.scale].some((value) => value && value !== 'none') ||
+                            /(?:^|,\s*)(?:rotate|translate|scale)\s*(?:,|$)/i.test(style.willChange)) &&
+                            !/^(?:inline(?: flow)?(?: list-item)?|contents|ruby(?:-[a-z-]+)?|table-column(?:-group)?)$/.test(
+                                style.display
+                            )) ||
+                        style.perspective !== 'none' ||
+                        style.filter !== 'none' ||
+                        /(?:^|,\s*)transform\s*(?:,|$)/.test(style.willChange) ||
+                        /(?:paint|layout|strict|content)/.test(style.contain) ||
+                        (position === 'absolute' && style.position !== 'static')
+                    if (!containing) {
+                        continue
+                    }
+                    escaping = false
+                }
+                const canClip = overflowApplies(style)
+                const clipsX = canClip && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowX)
+                const clipsY = canClip && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowY)
+                if (clipsX || clipsY) {
+                    const rect = clientBox(parent as HTMLElement)
+                    if (clipsX) {
+                        left = Math.max(left, rect.left)
+                        right = Math.min(right, rect.right)
+                    }
+                    if (clipsY) {
+                        top = Math.max(top, rect.top)
+                        bottom = Math.min(bottom, rect.bottom)
+                    }
+                }
+                if (style.position === 'absolute' || style.position === 'fixed') {
+                    position = style.position
+                    escaping = true
+                }
+            }
+            left = Math.max(left, 0)
+            top = Math.max(top, 0)
+            right = Math.min(right, innerWidth)
+            bottom = Math.min(bottom, innerHeight)
+            return { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top), ownerLayout }
+        }.toString()
+        const objects: Array<{ objectId: string; sessionId: string }> = []
+        const assertIdentity = () => {
+            remaining()
+            if (
+                !this.cdp?.isConnected ||
+                this.currentTargetId !== frame.targetId ||
+                this.sessionId !== rootSession ||
+                this.selectedFrame !== handle ||
+                this.frameScopes.get(handle) !== frame ||
+                !frame.owners.every(
+                    (owner) =>
+                        (this.contexts.get(owner.parentSessionId) ?? []).includes(owner.parentContext) &&
+                        (this.contexts.get(owner.sessionId) ?? []).includes(owner.context) &&
+                        (this.frameSessions.get(owner.frameId) ?? owner.parentSessionId) === owner.sessionId
+                )
+            ) {
+                throw new Error('Frame document identity changed during clipping')
+            }
+        }
+        const readClip = async (objectId: string, sessionId: string) => {
+            const response = await this.cdp!.send<{
+                result?: { value?: FrameRect & { ownerLayout: string } }
+                exceptionDetails?: unknown
+            }>(
+                'Runtime.callFunctionOn',
+                { objectId, functionDeclaration: clipOwner, returnByValue: true },
+                sessionId,
+                remaining()
+            )
+            const rect = response.result?.value
+            if (
+                response.exceptionDetails ||
+                !rect ||
+                ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
+                rect.width < 0 ||
+                rect.height < 0
+            ) {
+                throw new Error('Frame owner clipping geometry is unavailable')
+            }
+            return rect
+        }
+        try {
+            const clips: Array<Awaited<ReturnType<typeof readClip>>> = []
+            for (const owner of frame.owners) {
+                assertIdentity()
+                const { object } = await this.cdp!.send<{ object: { objectId?: string } }>(
+                    'DOM.resolveNode',
+                    { backendNodeId: owner.backendNodeId, executionContextId: owner.parentContext.id },
+                    owner.parentSessionId,
+                    remaining()
+                )
+                if (!object.objectId) {
+                    throw new Error('Frame owner is unavailable')
+                }
+                objects.push({ objectId: object.objectId, sessionId: owner.parentSessionId })
+                const { node } = await this.cdp!.send<{ node: { frameId?: string; backendNodeId: number } }>(
+                    'DOM.describeNode',
+                    { objectId: object.objectId },
+                    owner.parentSessionId,
+                    remaining()
+                )
+                if (node.frameId !== owner.frameId || node.backendNodeId !== owner.backendNodeId) {
+                    throw new Error('Frame owner identity changed during clipping')
+                }
+                clips.push(await readClip(object.objectId, owner.parentSessionId))
+            }
+            // Project the target and every ancestor clip with the same owner measurements.
+            const rectangles = target ? [...clips, target] : clips
+            const points = rectangles.map(({ x, y, width, height }) => [
+                { x, y },
+                { x: x + width, y },
+                { x, y: y + height },
+                { x: x + width, y: y + height },
+            ])
+            await this.mapFramePoints(frame.owners, points, remaining)
+            assertIdentity()
+            for (const [index, object] of objects.entries()) {
+                const owner = frame.owners[index]
+                const { node } = await this.cdp!.send<{ node: { frameId?: string; backendNodeId: number } }>(
+                    'DOM.describeNode',
+                    { objectId: object.objectId },
+                    object.sessionId,
+                    remaining()
+                )
+                const current = await readClip(object.objectId, object.sessionId)
+                if (
+                    node.frameId !== owner.frameId ||
+                    node.backendNodeId !== owner.backendNodeId ||
+                    (['x', 'y', 'width', 'height', 'ownerLayout'] as const).some(
+                        (key) => current[key] !== clips[index][key]
+                    )
+                ) {
+                    throw new Error('Frame owner or layout changed during clipping')
+                }
+            }
+            assertIdentity()
+            if (!clips.length) {
+                throw new Error('Frame owner path is unavailable')
+            }
+            const bounds = points.map((group) => ({
+                left: Math.min(...group.map(({ x }) => x)),
+                top: Math.min(...group.map(({ y }) => y)),
+                right: Math.max(...group.map(({ x }) => x)),
+                bottom: Math.max(...group.map(({ y }) => y)),
+            }))
+            const mapped = target ? bounds.pop()! : undefined
+            const x = Math.max(...bounds.map(({ left }) => left))
+            const y = Math.max(...bounds.map(({ top }) => top))
+            return {
+                visibleClip: {
+                    x,
+                    y,
+                    width: Math.max(0, Math.min(...bounds.map(({ right }) => right)) - x),
+                    height: Math.max(0, Math.min(...bounds.map(({ bottom }) => bottom)) - y),
+                },
+                ...(mapped && {
+                    mappedRect: {
+                        x: mapped.left,
+                        y: mapped.top,
+                        width: mapped.right - mapped.left,
+                        height: mapped.bottom - mapped.top,
+                    },
+                }),
+            }
+        } catch (error) {
+            remaining()
+            throw new StructuredToolError(
+                'FRAME_GEOMETRY_UNAVAILABLE',
+                error instanceof Error ? error.message : String(error),
+                '重新读取 frame 文档和布局',
+                { actionExecuted: false, actionStatus: 'not_started' }
+            )
+        } finally {
+            for (const object of objects) {
+                void this.cdp
+                    ?.send('Runtime.releaseObject', { objectId: object.objectId }, object.sessionId)
+                    .catch(() => {})
+            }
+        }
+    }
+
+    async refreshPostConditionFrame(timeout: number): Promise<boolean> {
+        this.ensureSession()
+        const handle = this.selectedFrame
+        const frame = this.frameScopes.get(handle)
+        if (!frame) {
+            return false
+        }
+        const deadline = Date.now() + timeout
+        const rootSession = this.sessionId!
+        const identityChanged = () => setErrorSource(new DriverCapabilityError('FRAME_IDENTITY_CHANGED'), 'context')
+        const remaining = () => remainingNavigationTimeout(deadline)
+        for (const [index, owner] of frame.owners.entries()) {
+            if (
+                this.currentTargetId !== frame.targetId ||
+                this.sessionId !== rootSession ||
+                this.selectedFrame !== handle ||
+                !(this.contexts.get(owner.parentSessionId) ?? []).includes(owner.parentContext)
+            ) {
+                throw identityChanged()
+            }
+            const { object } = await this.cdp!.send<{ object: { objectId?: string } }>(
+                'DOM.resolveNode',
+                { backendNodeId: owner.backendNodeId, executionContextId: owner.parentContext.id },
+                owner.parentSessionId,
+                remaining()
+            ).catch((error: unknown) => {
+                if (error instanceof CDPError && error.context.nativeCode === -32000) {
+                    throw identityChanged()
+                }
+                throw error
+            })
+            if (!object.objectId) {
+                throw identityChanged()
+            }
+            try {
+                const { result } = await this.cdp!.send<{ result: { value?: boolean } }>(
+                    'Runtime.callFunctionOn',
+                    {
+                        objectId: object.objectId,
+                        functionDeclaration:
+                            'function() { return this.isConnected && this.ownerDocument === document }',
+                        returnByValue: true,
+                    },
+                    owner.parentSessionId,
+                    remaining()
+                )
+                const { node } = await this.cdp!.send<{ node: { frameId?: string; backendNodeId: number } }>(
+                    'DOM.describeNode',
+                    { objectId: object.objectId },
+                    owner.parentSessionId,
+                    remaining()
+                ).catch((error: unknown) => {
+                    if (error instanceof CDPError && error.context.nativeCode === -32000) {
+                        throw identityChanged()
+                    }
+                    throw error
+                })
+                if (
+                    result.value !== true ||
+                    node.backendNodeId !== owner.backendNodeId ||
+                    node.frameId !== owner.frameId
+                ) {
+                    throw identityChanged()
+                }
+            } finally {
+                void this.cdp
+                    ?.send('Runtime.releaseObject', { objectId: object.objectId }, owner.parentSessionId)
+                    .catch(() => {})
+            }
+            const sessionId = this.frameSessions.get(owner.frameId) ?? owner.parentSessionId
+            const next = frame.owners[index + 1]
+            if (next && (sessionId !== next.parentSessionId || owner.context !== next.parentContext)) {
+                throw identityChanged()
+            }
+            if (!next) {
+                const context = (this.contexts.get(sessionId) ?? []).find(
+                    (candidate) =>
+                        candidate.frameId === owner.frameId && candidate.isDefault && candidate !== owner.context
+                )
+                if (!context) {
+                    return false
+                }
+                this.requestContext?.()?.signal?.throwIfAborted()
+                remaining()
+                if (
+                    !this.cdp?.isConnected ||
+                    this.currentTargetId !== frame.targetId ||
+                    this.sessionId !== rootSession ||
+                    this.selectedFrame !== handle ||
+                    this.frameScopes.get(handle) !== frame ||
+                    !frame.owners.every((part) =>
+                        (this.contexts.get(part.parentSessionId) ?? []).includes(part.parentContext)
+                    ) ||
+                    (this.frameSessions.get(owner.frameId) ?? owner.parentSessionId) !== sessionId ||
+                    !(this.contexts.get(sessionId) ?? []).includes(context)
+                ) {
+                    throw identityChanged()
+                }
+                owner.sessionId = sessionId
+                owner.context = context
+                frame.sessionId = sessionId
+                frame.contextId = context.id
+                return true
+            }
+        }
+        return false
     }
 
     getCurrentFrameId(): number {
@@ -2156,47 +2518,45 @@ class SessionManager implements IBrowserDriver {
         if (!id || !sid) {
             throw new DriverCapabilityError('No observed CDP session for this target')
         }
+        if (action === 'read') {
+            this.assertLogSessionReady(sid)
+        }
         const controller = this.ensureEventController(id, sid)
         const scope = this.requestContext?.()
-        scope?.signal?.throwIfAborted()
-        if (scope?.deadline !== undefined && Date.now() >= scope.deadline) {
-            throw new TimeoutError('Browser event deadline exceeded')
-        }
-        const abort = () => {
-            void controller.abortPending('request cancelled')
-        }
-        scope?.signal?.addEventListener('abort', abort, { once: true })
-        try {
-            return await controller.command(
-                action,
-                {
-                    ...command,
-                    ...(action === 'download' && command.op === 'wait' && timeout
-                        ? { timeout: Math.min(Number(command.timeout ?? timeout), timeout) }
-                        : {}),
-                },
-                scope?.signal
-            )
-        } finally {
-            scope?.signal?.removeEventListener('abort', abort)
-        }
+        return controller.command(
+            action,
+            {
+                ...command,
+                ...(action === 'download' && command.op === 'wait' && timeout
+                    ? { timeout: Math.min(Number(command.timeout ?? timeout), timeout) }
+                    : {}),
+            },
+            scope?.signal,
+            () => this.assertEventRequestActive(scope)
+        )
     }
 
     async browserFetchCommand(method: string, params?: Record<string, unknown>, targetId?: string): Promise<unknown> {
+        this.ensureConnected()
         const id = targetId ?? this.currentTargetId
         const sid = id && this.targetSessions.get(id)
         if (!id || !sid) {
             throw new DriverCapabilityError('No observed CDP session for this target')
         }
-        return this.ensureEventController(id, sid).rawFetch(method, params)
+        const scope = this.requestContext?.()
+        const client = this.cdp!
+        return this.ensureEventController(id, sid).rawFetch(method, params, () => {
+            this.assertEventRequestActive(scope)
+            if (client !== this.cdp || !client.isConnected || this.targetSessions.get(id) !== sid) {
+                throw new DriverCapabilityError('The original CDP Fetch session is no longer available')
+            }
+        })
     }
 
     async suspendBrowserEventsForChallenge(): Promise<Record<string, unknown>> {
         this.ensureSession()
         return this.ensureEventController(this.currentTargetId!, this.sessionId!).suspend('Cloudflare challenge')
     }
-
-    // ==================== IBrowserDriver: CDP 直通 ====================
 
     /**
      * 发送 CDP 命令（IBrowserDriver 接口）：
@@ -2210,8 +2570,7 @@ class SessionManager implements IBrowserDriver {
         timeout?: number
     ): Promise<unknown> {
         if (method.startsWith('Fetch.')) {
-            this.ensureSession()
-            return this.ensureEventController(this.currentTargetId!, this.sessionId!).rawFetch(method, params)
+            return this.browserFetchCommand(method, params)
         }
         const domain = method.split('.')[0]
         const browserLevelDomains = ['Target', 'Browser', 'SystemInfo', 'DeviceAccess', 'IO']
@@ -2224,7 +2583,10 @@ class SessionManager implements IBrowserDriver {
         if (this.pendingPageCondition) {
             const condition = this.pendingPageCondition
             if (condition.targetId !== this.currentTargetId) {
-                throw new PagePreconditionError({ targetId: condition.targetId, actualTargetId: this.currentTargetId })
+                throw new PagePreconditionError(
+                    { targetId: condition.targetId, actualTargetId: this.currentTargetId },
+                    this.currentTargetId === null ? [] : ['targetId']
+                )
             }
             await this.assertPageCondition(condition.targetId, condition.expectedUrl, condition.expectedRevision)
             this.pendingPageCondition = null
@@ -2319,6 +2681,8 @@ class SessionManager implements IBrowserDriver {
             return true
         })
     }
+
+    // ==================== IBrowserDriver: CDP 直通 ====================
 
     /**
      * 设置 Cookie
@@ -2582,6 +2946,7 @@ class SessionManager implements IBrowserDriver {
     async getConsoleLogs(
         options: { level?: string; pattern?: string; clear?: boolean } = {}
     ): Promise<ConsoleLogEntry[]> {
+        this.assertLogSessionReady(this.sessionId)
         let logs = this.consoleLogs
         const { level, pattern, clear } = options
         if (level && level !== 'all') {
@@ -2604,16 +2969,22 @@ class SessionManager implements IBrowserDriver {
     }
 
     async getNetworkRequests(options: { urlPattern?: string; clear?: boolean } = {}): Promise<NetworkRequestEntry[]> {
+        this.assertLogSessionReady(this.sessionId)
         const { urlPattern, clear } = options
-        let requests = this.networkRequests
-        if (urlPattern) {
-            requests = requests.filter((r) => matchesUrlPattern(String(r.url ?? ''), urlPattern))
+        const requests = this.networkRequests
+        if (!urlPattern) {
+            if (clear) {
+                this.networkRequests = []
+            }
+            return requests
         }
-        const result = requests
+
+        const selected = requests.filter((request) => matchesUrlPattern(String(request.url ?? ''), urlPattern))
         if (clear) {
-            this.networkRequests = []
+            const removed = new Set(selected)
+            this.networkRequests = requests.filter((request) => !removed.has(request))
         }
-        return result
+        return selected
     }
 
     async getChallengeState(): Promise<boolean> {
@@ -2631,7 +3002,13 @@ class SessionManager implements IBrowserDriver {
     /**
      * 执行 JavaScript
      */
-    async evaluate<T>(script: string, args?: unknown[], timeout?: number, userAction?: UserActionKind): Promise<T> {
+    async evaluate<T>(
+        script: string,
+        args?: unknown[],
+        timeout?: number,
+        userAction?: UserActionKind,
+        onFunctionResult?: () => void
+    ): Promise<T> {
         this.ensureSession()
 
         // CDP 命令超时需大于脚本执行超时，给 WebSocket 通信留余量
@@ -2695,7 +3072,9 @@ class SessionManager implements IBrowserDriver {
         if (exceptionDetails) {
             throw setErrorSource(new Error(formatCdpException(exceptionDetails)), 'page')
         }
-
+        if (result?.type === 'function') {
+            onFunctionResult?.()
+        }
         return extractCdpValue<T>(result)
     }
 
@@ -2836,6 +3215,9 @@ class SessionManager implements IBrowserDriver {
             if (sid) {
                 this.eventControllers.delete(sid)
                 this.targetSessions.delete(id)
+                this.incompleteSessions.delete(sid)
+                this.ownedScripts.delete(sid)
+                this.uncertainScriptSessions.delete(sid)
             }
 
             // 如果关闭的是当前页面，清除会话状态
@@ -2927,10 +3309,10 @@ class SessionManager implements IBrowserDriver {
         const condition = mutation ? this.pendingPageCondition : null
         if (condition) {
             if (condition.targetId !== this.currentTargetId) {
-                throw new PagePreconditionError({
-                    targetId: condition.targetId,
-                    actualTargetId: this.currentTargetId,
-                })
+                throw new PagePreconditionError(
+                    { targetId: condition.targetId, actualTargetId: this.currentTargetId },
+                    this.currentTargetId === null ? [] : ['targetId']
+                )
             }
             await this.assertPageCondition(
                 condition.targetId,
@@ -2981,6 +3363,218 @@ class SessionManager implements IBrowserDriver {
     sendBrowserCommand<T>(method: string, params?: object, timeout?: number): Promise<T> {
         this.ensureConnected()
         return this.cdp!.send(method, params, undefined, timeout)
+    }
+
+    private async mapFramePoints(
+        owners: NonNullable<ReturnType<typeof this.frameScopes.get>>['owners'],
+        pointsByDepth: FramePoint[][],
+        remaining: () => number,
+        viewportPoints = false
+    ): Promise<void> {
+        for (let depth = owners.length - 1; depth >= 0; --depth) {
+            const owner = owners[depth]
+            const local = viewportPoints ? undefined : pointsByDepth[depth + 1]
+            let groups = pointsByDepth.slice(depth + (viewportPoints ? 1 : 2)).filter((points) => points.length)
+            // Descendant points already include same-session ancestors, except for CSS zoom.
+            if (groups.length && owner.parentSessionId === owner.sessionId) {
+                if ((await this.getFrameOwnerZoom(owner, remaining())) === 1) {
+                    groups = []
+                } else {
+                    // Descendant quads omit an ancestor iframe's CSS zoom. Undo their query viewport first.
+                    const anchor = await this.cdp!.send<{ result: { objectId?: string } }>(
+                        'Runtime.evaluate',
+                        {
+                            contextId: owner.context.id,
+                            returnByValue: false,
+                            expression:
+                                '(() => {\n                            const ' +
+                                'walk=document.createTreeWalker(document,' +
+                                'NodeFilter.SHOW_ELEMENT);\n                    ' +
+                                '        for(let el=walk.nextNode();el;' +
+                                'el=walk.nextNode()) {\n                        ' +
+                                '        const r=el.getBoundingClientRect();\n  ' +
+                                '                              if (!(r.width>0 ' +
+                                '&& r.height>0) || el.getClientRects().length!=' +
+                                '=1) continue;\n                                ' +
+                                'let aligned=true;\n                            ' +
+                                '    for(let p=el;p;p=p.parentElement) {\n      ' +
+                                '                              const ' +
+                                's=getComputedStyle(p),m=new ' +
+                                "DOMMatrix(s.transform==='none'?undefined:s.tra" +
+                                'nsform);\n                                    ' +
+                                'if(!m.is2D || Math.abs(m.b)>1e-12 || ' +
+                                'Math.abs(m.c)>1e-12 || m.a<=0 || m.d<=0 ||\n   ' +
+                                '                                     ' +
+                                "(s.rotate&&s.rotate!=='none'&&!/^(?:[xyz] " +
+                                ')?0deg$/.test(s.rotate)) ||\n                  ' +
+                                "                      (s.scale&&s.scale!=='non" +
+                                "e'&&s.scale.split(/\\s+/).some(value=>" +
+                                'Number(value)<=0))) {aligned=false;break}\n    ' +
+                                '                            }\n                ' +
+                                '                if(aligned)return el;\n        ' +
+                                '                    }\n                        ' +
+                                '    return null;\n                        })()',
+                        },
+                        owner.sessionId,
+                        remaining()
+                    )
+                    const objectId = anchor.result.objectId
+                    if (!objectId) {
+                        // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
+                        throw new Error('Frame zoom viewport anchor is unavailable')
+                    }
+                    try {
+                        const {
+                            result: { value: r },
+                        } = await this.cdp!.send<{
+                            result: { value: { x: number; y: number; width: number; height: number } }
+                        }>(
+                            'Runtime.callFunctionOn',
+                            {
+                                objectId,
+                                functionDeclaration:
+                                    'function(){const r=this.getBoundingClientRect();' +
+                                    'return {x:r.x,y:r.y,width:r.width,' +
+                                    'height:r.height}}',
+                                returnByValue: true,
+                            },
+                            owner.sessionId,
+                            remaining()
+                        )
+                        const {
+                            model: { border: q },
+                        } = await this.cdp!.send<{ model: { border: number[] } }>(
+                            'DOM.getBoxModel',
+                            { objectId },
+                            owner.sessionId,
+                            remaining()
+                        )
+                        if (!(r.width > 0 && r.height > 0) || q.length !== 8 || !q.every(Number.isFinite)) {
+                            // noinspection ExceptionCaughtLocallyJS -- 统一返回几何错误并释放临时对象
+                            throw new Error('Frame zoom viewport anchor is invalid')
+                        }
+                        const [a, b, c, d] = [
+                            (q[2] - q[0]) / r.width,
+                            (q[3] - q[1]) / r.width,
+                            (q[6] - q[0]) / r.height,
+                            (q[7] - q[1]) / r.height,
+                        ]
+                        const determinant = a * d - b * c
+                        if (
+                            Math.abs(determinant) < 1e-12 ||
+                            Math.abs(q[4] - q[2] - q[6] + q[0]) > 0.001 ||
+                            Math.abs(q[5] - q[3] - q[7] + q[1]) > 0.001
+                        ) {
+                            // noinspection ExceptionCaughtLocallyJS -- 统一返回几何错误并释放临时对象
+                            throw new Error('Frame zoom viewport anchor is singular or non-affine')
+                        }
+                        for (const group of groups) {
+                            for (const [index, point] of group.entries()) {
+                                const dx = point.x - q[0],
+                                    dy = point.y - q[1]
+                                group[index] = {
+                                    x: (d * dx - c * dy) / determinant + r.x,
+                                    y: (a * dy - b * dx) / determinant + r.y,
+                                }
+                            }
+                        }
+                    } finally {
+                        await this.cdp!.send('Runtime.releaseObject', { objectId }, owner.sessionId, 1000).catch(
+                            (error: unknown) => console.warn('[MCP] Frame zoom anchor cleanup failed:', error)
+                        )
+                    }
+                }
+            }
+            if (local?.length) {
+                groups.push(local)
+            }
+            if (!groups.length) {
+                continue
+            }
+            if (
+                !(this.contexts.get(owner.sessionId) ?? []).some(
+                    (c) => c.id === owner.context.id && c.frameId === owner.frameId
+                )
+            ) {
+                // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 身份变化的几何错误
+                throw new Error('Frame document identity changed before input')
+            }
+            const { node } = await this.cdp!.send<{ node: { frameId?: string } }>(
+                'DOM.describeNode',
+                { backendNodeId: owner.backendNodeId },
+                owner.parentSessionId,
+                remaining()
+            )
+            if (node.frameId !== owner.frameId) {
+                // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 身份变化的几何错误
+                throw new Error('Frame owner identity changed before input')
+            }
+            const { model } = await this.cdp!.send<{ model: { content: number[] } }>(
+                'DOM.getBoxModel',
+                { backendNodeId: owner.backendNodeId },
+                owner.parentSessionId,
+                remaining()
+            )
+            const viewport = await this.cdp!.send<{
+                result: { value: { width: number; height: number } }
+                exceptionDetails?: unknown
+            }>(
+                'Runtime.evaluate',
+                {
+                    expression: '({width:innerWidth,height:innerHeight})',
+                    contextId: owner.context.id,
+                    returnByValue: true,
+                },
+                owner.sessionId,
+                remaining()
+            )
+            const { width, height } = viewport.result.value ?? {}
+            const q = model.content
+            if (
+                viewport.exceptionDetails ||
+                !(width > 0 && height > 0) ||
+                q.length !== 8 ||
+                !q.every(Number.isFinite)
+            ) {
+                // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
+                throw new Error('Frame content quad or viewport is unavailable')
+            }
+            const [a, b, c, d, e, f] = [
+                (q[2] - q[0]) / width,
+                (q[3] - q[1]) / width,
+                (q[6] - q[0]) / height,
+                (q[7] - q[1]) / height,
+                q[0],
+                q[1],
+            ]
+            if (
+                Math.abs(a * d - b * c) < 1e-12 ||
+                Math.abs(q[4] - q[2] - q[6] + q[0]) > 0.001 ||
+                Math.abs(q[5] - q[3] - q[7] + q[1]) > 0.001
+            ) {
+                // noinspection ExceptionCaughtLocallyJS -- 外层统一返回 frame 几何错误
+                throw new Error('Frame content quad is singular or non-affine')
+            }
+            for (const group of groups) {
+                for (const [index, { x, y }] of group.entries()) {
+                    group[index] = { x: a * x + c * y + e, y: b * x + d * y + f }
+                }
+            }
+        }
+    }
+
+    private assertEventRequestActive(scope: BrowserRequestContext | undefined): void {
+        if (scope?.budgetError) {
+            throw scope.budgetError
+        }
+        scope?.signal?.throwIfAborted()
+        if (scope?.deadline !== undefined && Date.now() >= scope.deadline) {
+            throw new TimeoutError('Browser event deadline exceeded', {
+                actionExecuted: false,
+                actionStatus: 'not_started',
+                retryable: false,
+            })
+        }
     }
 
     /**
@@ -3039,9 +3633,16 @@ class SessionManager implements IBrowserDriver {
         }
     }
 
+    private assertLogSessionReady(sessionId: string | null): void {
+        if (sessionId && this.incompleteSessions.has(sessionId)) {
+            throw new DriverCapabilityError('CDP 页面会话尚未完成初始化，请重新连接或选择该页面后读取日志')
+        }
+    }
+
     private ensureEventController(targetId: string, sessionId: string): BrowserEventController {
         let controller = this.eventControllers.get(sessionId)
         if (!controller) {
+            const client = this.cdp!
             controller = new BrowserEventController(
                 {
                     backend: 'cdp',
@@ -3050,7 +3651,8 @@ class SessionManager implements IBrowserDriver {
                     nativeSessionId: sessionId,
                     generation: randomUUID(),
                 },
-                (method, params, childSessionId) => this.cdp!.send(method, params, childSessionId ?? sessionId)
+                (method, params, childSessionId, cleanup) =>
+                    client.send(method, params, childSessionId ?? sessionId, undefined, cleanup)
             )
             this.eventControllers.set(sessionId, controller)
         }
@@ -3417,8 +4019,14 @@ class SessionManager implements IBrowserDriver {
     private async attachToTargetInternal(targetId: string, deadline?: number): Promise<void> {
         this.ensureConnected()
 
-        // 如果已经附加到同一个 target，跳过
-        if (this.currentTargetId === targetId && this.sessionId) {
+        // 原生 attach 完成后仍须等待会话初始化
+        if (
+            this.currentTargetId === targetId &&
+            this.sessionId &&
+            !this.incompleteSessions.has(this.sessionId) &&
+            (this.stealthMode === 'off' ||
+                this.ownedScripts.get(this.sessionId)?.some((script) => script.mode === this.stealthMode))
+        ) {
             return
         }
 
@@ -3445,8 +4053,10 @@ class SessionManager implements IBrowserDriver {
         this.networkRequests = logs?.network ?? []
         this.requestMap = logs?.requests ?? new Map()
 
-        // 初始化会话
+        // 初始化失败时保留 native session，重试时重新完成初始化
+        this.incompleteSessions.add(sessionId)
         await this.initSession(deadline)
+        this.incompleteSessions.delete(sessionId)
     }
 
     /**
@@ -3547,6 +4157,9 @@ class SessionManager implements IBrowserDriver {
         }
         this.eventControllers.clear()
         this.targetSessions.clear()
+        this.incompleteSessions.clear()
+        this.ownedScripts.clear()
+        this.uncertainScriptSessions.clear()
         this.childSessions.clear()
         this.frameSessions.clear()
         this.contexts.clear()
@@ -3687,6 +4300,30 @@ class SessionManager implements IBrowserDriver {
         })
     }
 
+    private async removeOwnedScripts(deadline?: number): Promise<void> {
+        if (this.uncertainScriptSessions.size) {
+            throw new DriverCapabilityError('Page script registration outcome is unknown; end the CDP connection first')
+        }
+        for (const [sessionId, scripts] of this.ownedScripts) {
+            while (scripts.length) {
+                await this.cdp!.send(
+                    'Page.removeScriptToEvaluateOnNewDocument',
+                    { identifier: scripts[0].identifier },
+                    sessionId,
+                    deadline === undefined ? undefined : remainingNavigationTimeout(deadline)
+                ).catch((error: unknown) => {
+                    if (this.ownedScripts.get(sessionId) === scripts && isNativeExecutionResultUnknown(error)) {
+                        this.uncertainScriptSessions.add(sessionId)
+                        this.incompleteSessions.add(sessionId)
+                    }
+                    throw error
+                })
+                scripts.shift()
+            }
+            this.ownedScripts.delete(sessionId)
+        }
+    }
+
     /**
      * 初始化会话
      */
@@ -3711,15 +4348,34 @@ class SessionManager implements IBrowserDriver {
         this.mainFrameLoaderId = frameTree.frame.loaderId ?? null
 
         // 根据 stealth 模式注入反检测脚本。不在当前文档 Runtime.evaluate，避免干扰 Cloudflare JS Challenge
-        if (this.stealthMode !== 'off') {
-            const script = getAntiDetectionScript(this.stealthMode)
-            await this.send(
-                'Page.addScriptToEvaluateOnNewDocument',
-                {
-                    source: script,
-                },
-                remaining()
-            )
+        const sessionId = this.sessionId!
+        const mode = this.stealthMode
+        const scripts = this.ownedScripts.get(sessionId) ?? []
+        if (this.uncertainScriptSessions.has(sessionId)) {
+            throw new DriverCapabilityError('Page script registration outcome is unknown; end the CDP connection first')
+        }
+        if (mode !== 'off' && !scripts.some((script) => script.mode === mode)) {
+            let result: { identifier?: string }
+            try {
+                result = await this.send(
+                    'Page.addScriptToEvaluateOnNewDocument',
+                    {
+                        source: getAntiDetectionScript(mode),
+                    },
+                    remaining()
+                )
+            } catch (error) {
+                if (isNativeExecutionResultUnknown(error)) {
+                    this.uncertainScriptSessions.add(sessionId)
+                }
+                throw error
+            }
+            if (!result.identifier) {
+                this.uncertainScriptSessions.add(sessionId)
+                throw new DriverCapabilityError('Script registration did not return an identifier')
+            }
+            scripts.push({ identifier: result.identifier, mode })
+            this.ownedScripts.set(sessionId, scripts)
         }
 
         // 监听事件
@@ -3799,6 +4455,9 @@ class SessionManager implements IBrowserDriver {
                 const controller = this.eventControllers.get(sid)
                 this.targetSessions.delete(targetId)
                 this.eventControllers.delete(sid)
+                this.incompleteSessions.delete(sid)
+                this.ownedScripts.delete(sid)
+                this.uncertainScriptSessions.delete(sid)
                 if (this.currentTargetId === targetId) {
                     this.clearAttachedTargetState()
                 }

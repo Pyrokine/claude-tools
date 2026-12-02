@@ -1,5 +1,5 @@
 import { sanitizeErrorMessage } from '../core/error-sanitizer.js'
-import { getErrorSource, setErrorPageContext } from '../core/errors.js'
+import { getErrorSource, getUnconfirmedAction, setErrorPageContext } from '../core/errors.js'
 import { formatErrorResponse, formatResponse, getUnifiedSession } from '../core/index.js'
 import { withNavigationBudget } from '../core/utils.js'
 import { sanitizeUrlRecords } from './network-sanitizer.js'
@@ -15,6 +15,7 @@ export interface DiagnosticsResult {
     diagnosticsStatus: DiagnosticsStatus
     diagnostics?: Record<string, unknown>
     diagnosticsError?: string
+    diagnosticsFailure?: ReturnType<typeof getUnconfirmedAction>
 }
 
 function errorSummary(error: unknown): string {
@@ -115,6 +116,7 @@ export async function finishDiagnostics(
         return {
             diagnosticsStatus: 'error',
             diagnosticsError: errorSummary(error),
+            diagnosticsFailure: getUnconfirmedAction(error, 'diagnostics'),
         }
     }
 }
@@ -126,6 +128,9 @@ export function appendDiagnostics(target: Record<string, unknown>, result: Diagn
     }
     if (result.diagnosticsError) {
         target.diagnosticsError = result.diagnosticsError
+    }
+    if (result.diagnosticsFailure) {
+        target.diagnosticsFailure = result.diagnosticsFailure
     }
 }
 

@@ -17,10 +17,11 @@ if (!chromePath) {
     throw new Error('Usage: node test/review-c31f6-wheel-native.mjs CHROME_PATH [OUTPUT_JSON]')
 }
 const phaseControl = process.env.C31F7_WHEEL_PHASE_CONTROL === '1'
-const wheelCases = cases({
-    boundaryObservations: process.env.C31F7_BOUNDARY_OBSERVATIONS === '1',
-    remaining: process.env.C31F6_REMAINING === '1',
-}).filter((options) => !process.env.C31F6_CASE_FILTER || new RegExp(process.env.C31F6_CASE_FILTER).test(options.id))
+const remaining = process.env.C31F6_REMAINING === '1'
+const wheelCases = [
+    ...cases({ boundaryObservations: process.env.C31F7_BOUNDARY_OBSERVATIONS === '1', remaining }),
+    ...(!remaining && !phaseControl ? cases({ remaining: true }) : []),
+].filter((options) => !process.env.C31F6_CASE_FILTER || new RegExp(process.env.C31F6_CASE_FILTER).test(options.id))
 if (
     phaseControl &&
     (process.env.C31F6_WHEEL_ONLY !== '1' ||
@@ -274,7 +275,7 @@ try {
         evaluate(`c31f6.command('input_mouse',${JSON.stringify({ tabId: tab.id, frameId: wheelFrameId, ...params })})`)
     let publicWheel
     let refreshPublicWheel
-    if (process.env.C31F6_REMAINING === '1') {
+    if (wheelCases.some((options) => options.layoutMatrix || options.remainingWheel)) {
         const { getUnifiedSession } = await import(pathToFileURL(path.join(root, 'dist/core/index.js')))
         const { ExtensionBridge } = await import(pathToFileURL(path.join(root, 'dist/extension/bridge.js')))
         const { registerInputTool } = await import(pathToFileURL(path.join(root, 'dist/tools/input.js')))
@@ -1373,6 +1374,7 @@ try {
         }
         return groups
     }, {})
+    assert.ok(result.checks.length > 0, `No cases matched C31F6_CASE_FILTER=${process.env.C31F6_CASE_FILTER ?? ''}`)
     result.status = result.checks.some((c) => c.status === 'FAIL') ? 'FAIL' : 'PASS'
 } catch (error) {
     result.status = 'FAIL'

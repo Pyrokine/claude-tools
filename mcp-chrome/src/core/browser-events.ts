@@ -1,5 +1,5 @@
-import { sanitizeUrl } from '../tools/network-sanitizer.js'
-import { getErrorSource } from './errors.js'
+import { sanitizeUrl, sanitizeUrlRecord, sanitizeUrlsInText } from '../tools/network-sanitizer.js'
+import { getErrorSource, StructuredToolError } from './errors.js'
 
 export type BytePayload = { encoding: 'utf8' | 'base64'; data: string }
 export type BrowserEventAction = 'dialog' | 'networkCapture' | 'route' | 'httpAuth' | 'download' | 'read'
@@ -16,15 +16,22 @@ interface NativeEvent extends Record<string, unknown> {
     requestId: string
     request: { url: string; method?: string } & Record<string, unknown>
     response?: { payloadData?: string } & Record<string, unknown>
-    frame?: { id?: string; parentId?: string }
+    frame?: { id?: string; parentId?: string; loaderId?: string }
     frameId?: string
     loaderId?: string
     networkId?: string
+    redirectedRequestId?: string
+    resourceType?: string
     url: string
     data?: string
     timestamp?: number
 }
-type NativeSend = (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<unknown>
+type NativeSend = (
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+    cleanup?: boolean
+) => Promise<unknown>
 type Entry = Record<string, unknown> & { ref: string; kind: string; timestamp: number; sessionId?: string }
 type Pause = Entry & {
     requestId: string
@@ -34,6 +41,20 @@ type Pause = Entry & {
     bodyRead?: Promise<void>
 }
 type Request = Entry & { requestId: string; hop: number; url: string; request: Record<string, unknown>; state: string }
+type DownloadSource = {
+    frameId?: string
+    url?: string
+    sessionId?: string
+    documentId?: string
+    generation: number
+    revision: number
+}
+type DownloadRelease = DownloadSource & {
+    ref?: string
+    reason?: string
+    alternateUrl?: string
+    awaitingResponse?: string
+}
 const MAX_ENTRIES = 500
 const MAX_PENDING = 64
 const MAX_METADATA = 16 * 1024 * 1024
@@ -42,6 +63,7 @@ const MAX_BODY = 16 * 1024 * 1024
 const MAX_MESSAGE = 64 * 1024
 const TTL = 5 * 60_000
 const PAUSE_TTL = 30_000
+const RAW_AUTH_RESPONSE = 'awaiting-explicit-native-control'
 
 export function eventRefTarget(ref: string): { backend: string; targetId: string } {
     const parts = ref.split(':')
@@ -195,8 +217,10 @@ function redact(value: unknown, key = ''): unknown {
         typeof value === 'string' &&
         /^(?:url|documentURL|origin|location|content-location|referer|referrer)$/i.test(key)
     ) {
-        const sanitized = sanitizeUrl(value).url
-        return sanitized.replace(/^(?<scheme>(?:https?|wss?):\/\/)[^/@]+@/i, '$<scheme>[REDACTED]@')
+        return sanitizeUrl(value).url
+    }
+    if (typeof value === 'string' && /^(?:errorText|errorMessage|urlPattern)$/i.test(key)) {
+        return sanitizeUrlsInText(value)
     }
     return value
 }
@@ -210,6 +234,7 @@ export class BrowserEventController {
     private readonly streamSocketRefs = new WeakMap<Entry, string>()
     private extras = new Map<string, { request: unknown[]; response: unknown[] }>()
     private pauses = new Map<string, Pause>()
+    private readonly pauseResponses = new WeakMap<Pause, Promise<unknown>>()
     private bodies = new Map<string, BytePayload>()
     private bodyBytes = 0
     private dropped = 0
@@ -225,21 +250,14 @@ export class BrowserEventController {
     private downloading = false
     private downloadPattern = '*'
     private fetchEnabled = false
+    private fetchConfigurationUnknown = false
     private fetchConfig: Promise<unknown> = Promise.resolve()
     private active = true
     private documentRevision = 0
     private downloadGeneration = 0
-    private readonly downloadBodies = new Map<
-        string,
-        Array<{
-            ref: string
-            frameId: string
-            url: string
-            sessionId?: string
-            generation: number
-            documentRevision: number
-        }>
-    >()
+    private readonly downloadSources = new WeakMap<Pause, DownloadSource>()
+    private readonly downloadReleases: DownloadRelease[] = []
+    private downloadAssociationLost = false
 
     private downloadWaiters = new Set<() => void>()
     private cleanupFailures: Array<{
@@ -265,11 +283,27 @@ export class BrowserEventController {
         private send: NativeSend
     ) {}
 
+    get hasFetchState(): boolean {
+        return this.fetchEnabled || this.fetchConfigurationUnknown || this.pauses.size > 0
+    }
+
     handle(method: string, raw: unknown, sessionId?: string): void {
         if (!this.active) {
             return
         }
         const p = raw as NativeEvent
+        if (method === 'Page.frameNavigated') {
+            const { id, loaderId } = p.frame ?? {}
+            if (id && loaderId) {
+                // A committed document consumed its own response without starting a download.
+                this.forgetDownloadReleases(
+                    (release) =>
+                        release.documentId === loaderId &&
+                        release.frameId === id &&
+                        release.sessionId === (sessionId ?? this.identity.nativeSessionId)
+                )
+            }
+        }
         if (method === 'Page.javascriptDialogOpening') {
             if (!this.dialogWatching) {
                 return
@@ -289,7 +323,6 @@ export class BrowserEventController {
         ) {
             this.documentRevision++
             this.socketRefs.clear()
-            this.downloadBodies.clear()
             void this.abortPending('navigation')
             this.challenged.clear()
             if (this.dialog) {
@@ -304,16 +337,12 @@ export class BrowserEventController {
                     }
                 }
             }
-            for (const [frameId, candidates] of this.downloadBodies) {
-                const remaining = candidates.filter(
-                    (candidate) =>
-                        candidate.frameId !== p.frame?.id &&
-                        (sessionId === this.identity.nativeSessionId || candidate.sessionId !== sessionId)
-                )
-                if (remaining.length) {
-                    this.downloadBodies.set(frameId, remaining)
-                } else {
-                    this.downloadBodies.delete(frameId)
+            for (const release of this.downloadReleases) {
+                if (
+                    release.frameId === p.frame?.id ||
+                    (sessionId !== this.identity.nativeSessionId && release.sessionId === sessionId)
+                ) {
+                    release.ref = undefined
                 }
             }
             for (const pause of this.pauses.values()) {
@@ -448,32 +477,23 @@ export class BrowserEventController {
             if (existing) {
                 return
             }
-            const candidates = (p.frameId ? (this.downloadBodies.get(p.frameId) ?? []) : []).filter(
-                (candidate) =>
-                    candidate.generation === this.downloadGeneration &&
-                    candidate.documentRevision === this.documentRevision &&
-                    candidate.sessionId === (sessionId ?? this.identity.nativeSessionId)
-            )
-            const candidate = candidates.length === 1 && candidates[0].url === p.url ? candidates[0] : undefined
-            const source = candidate && (this.entries.get(candidate.ref) as Pause | undefined)
-            const captured =
-                candidate && source && !source.abortReason && this.bodies.has(candidate.ref) ? candidate : undefined
+            const { source, reason } = this.takeDownloadRelease(p, sessionId)
+            const captured = source?.kind === 'download-capture' && !source.abortReason && this.bodies.has(source.ref)
             const entry = this.make('download', {
                 ...p,
                 sessionId,
                 state: 'inProgress',
                 artifact: captured ? 'available' : 'unavailable',
-                bodyRef: captured?.ref,
+                bodyRef: captured ? source.ref : undefined,
                 artifactReason: captured
                     ? undefined
-                    : candidates.length > 1
-                      ? 'Multiple original response candidates in this frame; native GUID cannot be assigned safely'
-                      : 'Original response unavailable (blob, Save As, browser security, or uncaptured response)',
+                    : (reason ??
+                      source?.error ??
+                      'Original response unavailable (blob, Save As, browser security, or uncaptured response)'),
             })
-            if (p.frameId && (captured || candidates.length > 1)) {
-                this.downloadBodies.delete(p.frameId)
+            if (source) {
+                source.downloadRef = entry.ref
             }
-            void entry
             this.notifyDownloads()
         } else if (method === 'Page.downloadProgress' || method === 'Browser.downloadProgress') {
             const entry = [...this.entries.values()].find((e) => e.kind === 'download' && e.guid === p.guid)
@@ -523,7 +543,7 @@ export class BrowserEventController {
         }
         assertRequestActive()
         if (action === 'read') {
-            return this.read(command as unknown as BrowserEventRead)
+            return this.read(command as unknown as BrowserEventRead, assertRequestActive)
         }
         const op = command.op
         if (action === 'dialog') {
@@ -606,15 +626,15 @@ export class BrowserEventController {
                     }
                     return { ...this.status(), rule: redact(rule) }
                 }
-                this.require(command.ref, 'route')
-                this.routes.delete(command.ref!)
-                await Promise.all(
-                    [...this.pauses.values()]
-                        .filter((pause) => pause.ruleRef === command.ref)
-                        .map((pause) => this.abortOne(pause, 'route removed'))
+                const { ref } = this.require(command.ref, 'route')
+                assertRequestActive()
+                this.routes.delete(ref)
+                return this.settleFetchRemoval(
+                    (pause) => pause.ruleRef === ref,
+                    'route removed',
+                    'ROUTE_REMOVE_PARTIAL',
+                    { ref, routeRemoved: true }
                 )
-                await this.configureFetch(assertRequestActive)
-                return this.status()
             }, assertRequestActive)
         }
         if (action === 'httpAuth') {
@@ -631,26 +651,34 @@ export class BrowserEventController {
                         username: String(command.username),
                         password: String(command.password),
                     }
-                } else {
-                    this.credentials = undefined
-                    await this.abortPending('authentication cleared', 'auth')
+                    await this.configureFetch(assertRequestActive)
+                    return this.status()
                 }
-                await this.configureFetch(assertRequestActive)
-                return this.status()
+                this.credentials = undefined
+                return this.settleFetchRemoval(
+                    (pause) =>
+                        pause.kind === 'auth' && (!this.rawAuthentication || pause.response !== RAW_AUTH_RESPONSE),
+                    'authentication cleared',
+                    'HTTP_AUTH_CLEAR_PARTIAL',
+                    { credentialsCleared: true }
+                )
             }, assertRequestActive)
         }
         if (action === 'download') {
             if (op === 'watch' || op === 'stop') {
                 return this.queueFetch(async () => {
                     this.downloadGeneration++
-                    this.downloadBodies.clear()
                     this.downloading = op === 'watch'
-                    if (op === 'watch') {
-                        this.downloadPattern = String(command.urlPattern ?? '*')
-                        await this.send('Page.enable')
-                    } else {
-                        await this.abortPending('download observation stopped', 'download-capture')
+                    if (op === 'stop') {
+                        return this.settleFetchRemoval(
+                            (pause) => pause.kind === 'download-capture',
+                            'download observation stopped',
+                            'DOWNLOAD_STOP_PARTIAL',
+                            { downloadObservationStopped: true }
+                        )
                     }
+                    this.downloadPattern = String(command.urlPattern ?? '*')
+                    await this.send('Page.enable')
                     await this.configureFetch(assertRequestActive)
                     return this.status()
                 }, assertRequestActive)
@@ -693,7 +721,6 @@ export class BrowserEventController {
             this.socketRefs.clear()
             this.downloading = false
             this.downloadGeneration++
-            this.downloadBodies.clear()
             await this.abortPending(reason)
             const unresolved = [...this.pauses.values()]
             if (unresolved.length) {
@@ -725,7 +752,7 @@ export class BrowserEventController {
             this.requests.clear()
             this.extras.clear()
             this.challenged.clear()
-            this.downloadBodies.clear()
+            this.downloadReleases.length = 0
             this.cleanupFailures = []
             this.bodyBytes = 0
             // 进行中的原生命令沿用自身的完成、取消与超时结果
@@ -744,7 +771,7 @@ export class BrowserEventController {
                 throw new Error('Browser event session is closed')
             }
         }
-        assertActive?.()
+        assertRequestActive()
         if (method === 'Fetch.enable' || method === 'Fetch.disable') {
             return this.queueFetch(async () => {
                 const previous = {
@@ -754,6 +781,7 @@ export class BrowserEventController {
                     downloading: this.downloading,
                     fetchEnabled: this.fetchEnabled,
                 }
+                const releasingPauses = method === 'Fetch.disable' && this.pauses.size > 0
                 let nativeParams = params
                 if (method === 'Fetch.enable') {
                     const patterns = params.patterns as
@@ -789,7 +817,9 @@ export class BrowserEventController {
                         handleAuthRequests: !!this.credentials || this.rawAuthentication,
                     }
                 } else {
-                    await this.abortPending('raw Fetch.disable')
+                    if (releasingPauses) {
+                        await this.abortPending('raw Fetch.disable')
+                    }
                     if (this.pauses.size) {
                         throw new Error('Fetch cleanup incomplete; debugger remains attached')
                     }
@@ -806,8 +836,11 @@ export class BrowserEventController {
                     this.rawAuthentication ||= previous.rawAuthentication
                 }
                 try {
-                    assertRequestActive()
-                    const result = await this.send(method, nativeParams)
+                    // Once pause cleanup has started, finish the operation using its native receipts.
+                    if (!releasingPauses) {
+                        assertRequestActive()
+                    }
+                    const result = await this.sendFetchConfiguration(method, nativeParams)
                     Object.assign(this, configured)
                     return result
                 } catch (error) {
@@ -841,20 +874,7 @@ export class BrowserEventController {
         if (entry.state !== 'pending') {
             throw new Error('Fetch operation already dispatched')
         }
-        entry.state = 'resolving'
-        clearTimeout(entry.timer)
-        try {
-            const result = await this.send(method, params, entry.sessionId)
-            entry.state = 'resolved'
-            return result
-        } catch (e) {
-            this.nativeFailure(entry, e)
-            throw e
-        } finally {
-            if (entry.state === 'resolved') {
-                this.pauses.delete(entry.ref)
-            }
-        }
+        return this.sendPauseResponse(entry, method, params)
     }
 
     private make(kind: string, fields: Record<string, unknown> = {}): Entry {
@@ -987,7 +1007,7 @@ export class BrowserEventController {
     private nativeRefusal(error: unknown): { refused: boolean; expired: boolean } {
         const context = (error as { context?: { nativeCode?: number; actionExecuted?: unknown; method?: string } })
             ?.context
-        const message = this.failure(error)
+        const message = error instanceof Error ? error.message : String(error)
         let code = context?.nativeCode
         let nativeMessage: string | undefined
         if (code !== undefined && context?.method?.startsWith('Fetch.') && message.startsWith(`${context.method}: `)) {
@@ -1033,7 +1053,7 @@ export class BrowserEventController {
     }
 
     private failure(error: unknown): string {
-        return error instanceof Error ? error.message : String(error)
+        return sanitizeUrlsInText(error instanceof Error ? error.message : String(error))
     }
 
     private recordCleanupFailure(
@@ -1105,6 +1125,7 @@ export class BrowserEventController {
             sessionGeneration: this.identity.generation,
             capture: [...this.capture],
             fetchEnabled: this.fetchEnabled,
+            ...(this.fetchConfigurationUnknown ? { fetchConfiguration: 'unknown' } : {}),
             routes: this.routes.size,
             authConfigured: !!this.credentials,
             dialogWatching: this.dialogWatching,
@@ -1128,8 +1149,10 @@ export class BrowserEventController {
                 .map((e) => ({
                     ref: e.ref,
                     state: e.state,
-                    nativeState: 'not-observed',
-                    error: e.error ?? e.reason,
+                    nativeState:
+                        (typeof e.downloadRef === 'string' ? this.entries.get(e.downloadRef)?.state : undefined) ??
+                        'not-observed',
+                    error: e.error,
                     cleanupError: e.cleanupError,
                 })),
         }
@@ -1146,12 +1169,50 @@ export class BrowserEventController {
         return configured
     }
 
-    private async configureFetch(assertActive?: () => void): Promise<void> {
+    private async settleFetchRemoval(
+        matchesPause: (pause: Pause) => boolean,
+        reason: string,
+        code: string,
+        effect: Record<string, unknown>
+    ): Promise<Record<string, unknown>> {
+        // Settle only the pauses held when this consumer was removed, on the original native session.
+        const removedPauses = new Set([...this.pauses.values()].filter(matchesPause))
+        try {
+            await Promise.all(Array.from(removedPauses, (pause) => this.abortOne(pause, reason)))
+            await this.configureFetch(undefined, removedPauses)
+        } catch (error) {
+            throw new StructuredToolError(
+                code,
+                this.failure(error),
+                'Check the remaining Fetch state and paused request refs before issuing further commands',
+                {
+                    ...this.status(),
+                    ...effect,
+                    actionExecuted: true,
+                    actionStatus: 'partial',
+                    retryable: false,
+                    fetchConfiguration: this.fetchConfigurationUnknown ? 'unknown' : 'unchanged',
+                    unresolved: [...this.pauses.values()].map((pause) => ({
+                        ref: pause.ref,
+                        state: pause.state,
+                        cleanupError: pause.cleanupError,
+                    })),
+                }
+            )
+        }
+        return this.status()
+    }
+
+    private async configureFetch(assertActive?: () => void, removedPauses?: ReadonlySet<Pause>): Promise<void> {
         // A body read owns its pause until getResponseBody completes, including stop/cleanup.
         await Promise.all([...this.pauses.values()].map((p) => p.bodyRead))
         assertActive?.()
-        if ([...this.pauses.values()].some((p) => p.state === 'unknown')) {
-            throw new Error('Fetch cleanup outcome is unknown; configuration and debugger attachment are preserved')
+        const pauses = [...this.pauses.values()]
+        if (pauses.some((p) => p.state === 'unknown')) {
+            throw Object.assign(
+                new Error('Fetch cleanup outcome is unknown; configuration and debugger attachment are preserved'),
+                { actionExecuted: false }
+            )
         }
         const patterns = [...this.routes.values()].map((r) => ({
             urlPattern: r.urlPattern,
@@ -1163,19 +1224,198 @@ export class BrowserEventController {
         if (this.credentials || (this.rawAuthentication && patterns.length === 0)) {
             patterns.push({ urlPattern: '*', requestStage: 'Request' })
         }
-        if (patterns.length || this.credentials || this.rawAuthentication) {
-            await this.send('Fetch.enable', {
-                patterns,
-                handleAuthRequests: !!this.credentials || this.rawAuthentication,
-            })
-            this.fetchEnabled = true
-        } else if (this.fetchEnabled) {
-            if (this.pauses.size) {
-                throw new Error('Fetch cleanup is incomplete; pending requests and debugger attachment are preserved')
-            }
-            await this.send('Fetch.disable')
-            this.fetchEnabled = false
+        const enable = patterns.length > 0 || this.credentials || this.rawAuthentication
+        if ((removedPauses && pauses.some((pause) => removedPauses.has(pause))) || (!enable && pauses.length)) {
+            throw Object.assign(
+                new Error('Fetch cleanup is incomplete; pending requests and debugger attachment are preserved'),
+                { actionExecuted: false }
+            )
         }
+        if (enable) {
+            await this.sendFetchConfiguration(
+                'Fetch.enable',
+                { patterns, handleAuthRequests: !!this.credentials || this.rawAuthentication },
+                removedPauses !== undefined
+            )
+        } else if (this.hasFetchState) {
+            await this.sendFetchConfiguration('Fetch.disable', undefined, true)
+        }
+    }
+
+    private async sendFetchConfiguration(
+        method: 'Fetch.enable' | 'Fetch.disable',
+        params?: Record<string, unknown>,
+        cleanup?: boolean
+    ): Promise<unknown> {
+        try {
+            const result = await this.send(method, params, undefined, cleanup)
+            this.fetchEnabled = method === 'Fetch.enable'
+            this.fetchConfigurationUnknown = false
+            return result
+        } catch (error) {
+            if (!this.nativeRefusal(error).refused) {
+                this.fetchConfigurationUnknown = true
+            }
+            throw error
+        }
+    }
+
+    private rememberDownloadRelease(release?: DownloadRelease): DownloadRelease | undefined {
+        if ((!release?.url && !release?.alternateUrl) || this.downloadAssociationLost) {
+            return
+        }
+        if (this.downloadReleases.length >= MAX_ENTRIES) {
+            this.downloadAssociationLost = true
+            this.downloadReleases.length = 0
+            this.dropped++
+            return
+        }
+        this.downloadReleases.push(release)
+        return release
+    }
+
+    private forgetDownloadReleases(predicate: (release: DownloadRelease) => boolean): void {
+        for (let i = this.downloadReleases.length - 1; i >= 0; --i) {
+            if (predicate(this.downloadReleases[i])) {
+                this.downloadReleases.splice(i, 1)
+            }
+        }
+    }
+
+    private async sendDownloadRelease(
+        method: string,
+        params: Record<string, unknown>,
+        sessionId: string | undefined,
+        candidate?: DownloadRelease,
+        cleanup?: boolean
+    ): Promise<unknown> {
+        // Chrome may emit downloadWillBegin before acknowledging the release command.
+        const release = this.rememberDownloadRelease(candidate)
+        try {
+            return await this.send(method, params, sessionId, cleanup)
+        } catch (error) {
+            if (release) {
+                const capture = release.ref ? this.entries.get(release.ref) : undefined
+                const download =
+                    typeof capture?.downloadRef === 'string' ? this.entries.get(capture.downloadRef) : undefined
+                release.reason = 'Original download response release was not confirmed'
+                if (capture && download && download.bodyRef === release.ref) {
+                    download.bodyRef = undefined
+                    download.artifact = 'unavailable'
+                    download.artifactReason = release.reason
+                    capture.downloadRef = undefined
+                }
+                release.ref = undefined
+                const index = this.downloadReleases.indexOf(release)
+                const { refused, expired } = this.nativeRefusal(error)
+                if (index >= 0 && refused && !expired) {
+                    this.downloadReleases.splice(index, 1)
+                }
+            }
+            throw error
+        }
+    }
+
+    private async sendPauseResponse(
+        entry: Pause,
+        method: string,
+        params: Record<string, unknown>,
+        abortReason?: string
+    ): Promise<unknown> {
+        clearTimeout(entry.timer)
+        entry.state = 'resolving'
+        const response = (async () => {
+            try {
+                const result = await this.releaseRoutedResponse(entry, method, params)
+                entry.state = abortReason === undefined ? 'resolved' : 'aborted'
+                if (abortReason !== undefined) {
+                    entry.reason = abortReason
+                }
+                this.pauses.delete(entry.ref)
+                return result
+            } catch (error) {
+                this.nativeFailure(entry, error)
+                if (abortReason !== undefined && entry.state !== 'expired') {
+                    entry.cleanupError = this.failure(error)
+                    this.recordCleanupFailure(
+                        error,
+                        `abortPending:${abortReason}`,
+                        entry.requestId,
+                        entry.sessionId,
+                        entry.ref
+                    )
+                }
+                throw error
+            }
+        })()
+        this.pauseResponses.set(entry, response)
+        try {
+            return await response
+        } finally {
+            this.pauseResponses.delete(entry)
+        }
+    }
+
+    private releaseRoutedResponse(entry: Pause, method: string, params: Record<string, unknown>): Promise<unknown> {
+        const source = this.downloadSources.get(entry)
+        const rewritten =
+            method === 'Fetch.continueRequest' && typeof params.url === 'string' && params.url !== source?.url
+                ? params.url
+                : undefined
+        const releasesResponse =
+            method === 'Fetch.continueResponse' ||
+            method === 'Fetch.fulfillRequest' ||
+            (method === 'Fetch.continueRequest' &&
+                (entry.stage === 'Response' || params.interceptResponse === false || rewritten !== undefined))
+        if (!source || !releasesResponse) {
+            return this.send(method, params, entry.sessionId)
+        }
+        return this.sendDownloadRelease(method, params, entry.sessionId, {
+            ...source,
+            alternateUrl: rewritten && rewritten.length <= MAX_MESSAGE ? rewritten : undefined,
+            awaitingResponse:
+                entry.stage === 'Request' && method === 'Fetch.continueRequest' ? entry.requestId : undefined,
+        })
+    }
+
+    private takeDownloadRelease(p: NativeEvent, sessionId?: string): { source?: Pause; reason?: string } {
+        if (this.downloadAssociationLost) {
+            return { reason: 'Download response association exceeded its tracking limit' }
+        }
+        const candidates = this.downloadReleases.filter(
+            (release) =>
+                (!p.frameId || !release.frameId || release.frameId === p.frameId) &&
+                (release.url === p.url || release.alternateUrl === p.url) &&
+                release.sessionId === (sessionId ?? this.identity.nativeSessionId)
+        )
+        const [released] = candidates
+        if (!released) {
+            return {}
+        }
+        const exact =
+            p.frameId && candidates.every((candidate) => candidate.frameId === p.frameId && !candidate.alternateUrl)
+        if (exact) {
+            this.downloadReleases.splice(this.downloadReleases.indexOf(released), 1)
+        }
+        if (!exact || candidates.length > 1) {
+            const reason =
+                candidates.length > 1
+                    ? 'Multiple original response candidates in this frame; original file unavailable because the native GUID cannot be assigned safely'
+                    : 'Original file unavailable because the download source frame or URL could not be verified'
+            // An ambiguous GUID must not make a remaining candidate eligible for byte association.
+            for (const candidate of candidates) {
+                candidate.ref = undefined
+                candidate.reason = reason
+            }
+            return { reason }
+        }
+        const source =
+            released.generation === this.downloadGeneration &&
+            released.revision === this.documentRevision &&
+            released.ref
+                ? (this.entries.get(released.ref) as Pause | undefined)
+                : undefined
+        return { source, reason: released.reason }
     }
 
     private async onPaused(p: NativeEvent, sessionId?: string): Promise<void> {
@@ -1184,25 +1424,70 @@ export class BrowserEventController {
             ([, r]) => r.stage === stage && matches(p.request.url, r.urlPattern)
         )
         const native = { requestId: p.requestId }
-        if (!rule && !(this.downloading && stage === 'Response' && matches(p.request.url, this.downloadPattern))) {
-            await this.send(
-                stage === 'Response' ? 'Fetch.continueResponse' : 'Fetch.continueRequest',
-                native,
-                sessionId
+        const nativeSessionId = sessionId ?? this.identity.nativeSessionId
+        if (stage === 'Response' || p.redirectedRequestId) {
+            this.forgetDownloadReleases(
+                (release) =>
+                    release.sessionId === nativeSessionId &&
+                    release.awaitingResponse !== undefined &&
+                    ((stage === 'Response' && release.awaitingResponse === p.requestId) ||
+                        release.awaitingResponse === p.redirectedRequestId)
             )
+        }
+        if (!rule && stage === 'Request') {
+            await this.send('Fetch.continueRequest', native, sessionId)
+            return
+        }
+        const generation = this.downloadGeneration
+        const documentRevision = this.documentRevision
+        // Subresource loads cannot hand their HTTP response directly to the browser download manager.
+        const source =
+            !p.resourceType || p.resourceType === 'Document' || p.resourceType === 'Other'
+                ? {
+                      frameId: p.frameId || undefined,
+                      url: p.request.url.length <= MAX_MESSAGE ? p.request.url : undefined,
+                      sessionId: nativeSessionId,
+                      // Chromium uses the navigation loader ID as the document's Network request ID.
+                      documentId: p.resourceType === 'Document' ? p.networkId : undefined,
+                      generation,
+                      revision: documentRevision,
+                  }
+                : undefined
+        const headers = p.responseHeaders as Array<{ name: string; value: string }> | undefined
+        const redirect =
+            [301, 302, 303, 307, 308].includes(Number(p.responseStatusCode)) &&
+            headers?.some((h) => h.name.toLowerCase() === 'location')
+        const ordinaryRelease =
+            stage === 'Response' && p.responseErrorReason === undefined && !redirect ? source : undefined
+        const attachment = headers?.some(
+            (h) => h.name.toLowerCase() === 'content-disposition' && /^attachment(?:;|$)/i.test(h.value)
+        )
+        const capturing =
+            this.downloading &&
+            !this.downloadAssociationLost &&
+            ordinaryRelease?.frameId &&
+            ordinaryRelease.url &&
+            matches(ordinaryRelease.url, this.downloadPattern) &&
+            attachment
+        if (!rule && !capturing) {
+            await this.sendDownloadRelease('Fetch.continueResponse', native, sessionId, ordinaryRelease)
             return
         }
         if (this.pauses.size >= MAX_PENDING) {
             this.dropped++
-            await this.send('Fetch.failRequest', { ...native, errorReason: 'Aborted' }, sessionId)
-            return
-        }
-        const headers = p.responseHeaders as Array<{ name: string; value: string }> | undefined
-        const attachment = headers?.some(
-            (h) => h.name.toLowerCase() === 'content-disposition' && /^attachment(?:;|$)/i.test(h.value)
-        )
-        if (!rule && !attachment) {
-            await this.send('Fetch.continueResponse', native, sessionId)
+            if (rule) {
+                await this.send('Fetch.failRequest', { ...native, errorReason: 'Aborted' }, sessionId)
+            } else {
+                await this.sendDownloadRelease(
+                    'Fetch.continueResponse',
+                    native,
+                    sessionId,
+                    ordinaryRelease && {
+                        ...ordinaryRelease,
+                        reason: 'Download exceeds the pending response capture limit',
+                    }
+                )
+            }
             return
         }
         const entry = this.make(rule ? 'paused' : 'download-capture', {
@@ -1214,19 +1499,8 @@ export class BrowserEventController {
             networkRef: this.latest(p.networkId, sessionId)?.ref,
         }) as Pause
         this.pauses.set(entry.ref, entry)
-        const generation = this.downloadGeneration
-        const documentRevision = this.documentRevision
-        if (this.downloading && attachment && p.frameId && matches(p.request.url, this.downloadPattern)) {
-            const candidates = this.downloadBodies.get(p.frameId) ?? []
-            candidates.push({
-                ref: entry.ref,
-                frameId: p.frameId,
-                url: p.request.url,
-                sessionId: sessionId ?? this.identity.nativeSessionId,
-                generation,
-                documentRevision,
-            })
-            this.downloadBodies.set(p.frameId, candidates.slice(-MAX_ENTRIES))
+        if (source) {
+            this.downloadSources.set(entry, source)
         }
         entry.timer = setTimeout(() => {
             void this.abortOne(entry, 'pause timeout')
@@ -1238,8 +1512,7 @@ export class BrowserEventController {
                         headers?.find((h) => h.name.toLowerCase() === 'content-length')?.value ?? 0
                     )
                     if (contentLength >= MAX_BODY) {
-                        // 配额拒绝与原生读取失败共用下方中止路径
-                        // noinspection ExceptionCaughtLocallyJS
+                        // noinspection ExceptionCaughtLocallyJS -- The original response still continues.
                         throw new Error('Download exceeds the original body budget')
                     }
                     const body = (await this.send('Fetch.getResponseBody', native, sessionId)) as {
@@ -1254,48 +1527,51 @@ export class BrowserEventController {
                         entry.abortReason ??= 'download capture identity changed'
                     }
                     if (entry.abortReason) {
-                        await this.send('Fetch.failRequest', { ...native, errorReason: 'Aborted' }, sessionId)
-                        entry.state = 'aborted'
-                        entry.reason = entry.abortReason
+                        entry.error = entry.abortReason
                     } else {
                         this.saveBody(entry.ref, { encoding: body.base64Encoded ? 'base64' : 'utf8', data: body.body })
-                        await this.send('Fetch.continueResponse', native, sessionId)
-                        entry.state = 'resolved'
                     }
-                } catch (e) {
-                    this.nativeFailure(entry, e)
-                    if (entry.state === 'expired') {
+                } catch (error) {
+                    if (this.nativeRefusal(error).expired) {
+                        this.nativeFailure(entry, error)
                         return
                     }
-                    await this.send('Fetch.failRequest', { ...native, errorReason: 'Aborted' }, sessionId).then(
-                        () => {
-                            entry.state = 'aborted'
-                        },
-                        (cleanup) => {
-                            this.nativeFailure(entry, cleanup)
-                            entry.error = this.failure(e)
-                            entry.cleanupError = this.failure(cleanup)
-                            if (entry.state !== 'expired') {
-                                this.recordCleanupFailure(
-                                    cleanup,
-                                    'downloadCapture:abort',
-                                    entry.requestId,
-                                    entry.sessionId,
-                                    entry.ref
-                                )
-                            }
-                        }
-                    )
-                } finally {
-                    if (entry.state !== 'pending') {
-                        clearTimeout(entry.timer)
-                    }
-                    if (['resolved', 'aborted', 'expired'].includes(entry.state)) {
-                        this.pauses.delete(entry.ref)
-                    }
+                    entry.error = this.failure(error)
                 }
+                await this.resumeDownloadResponse(entry)
             })()
             await entry.bodyRead
+        }
+    }
+
+    private async resumeDownloadResponse(entry: Pause): Promise<void> {
+        const captureError = entry.error
+        clearTimeout(entry.timer)
+        entry.state = 'resolving'
+        const source = this.downloadSources.get(entry)
+        try {
+            await this.sendDownloadRelease(
+                'Fetch.continueResponse',
+                { requestId: entry.requestId },
+                entry.sessionId,
+                source && { ...source, ref: entry.ref },
+                true
+            )
+            entry.state = 'resolved'
+            this.pauses.delete(entry.ref)
+        } catch (error) {
+            this.nativeFailure(entry, error)
+            entry.cleanupError = this.failure(error)
+            entry.error = captureError ?? entry.cleanupError
+            if (entry.state !== 'expired') {
+                this.recordCleanupFailure(
+                    error,
+                    'downloadCapture:continue',
+                    entry.requestId,
+                    entry.sessionId,
+                    entry.ref
+                )
+            }
         }
     }
 
@@ -1318,7 +1594,7 @@ export class BrowserEventController {
                 challenge,
                 sessionId,
                 state: 'pending',
-                response: 'awaiting-explicit-native-control',
+                response: RAW_AUTH_RESPONSE,
                 url: p.request?.url,
             }) as Pause
             this.pauses.set(entry.ref, entry)
@@ -1346,25 +1622,14 @@ export class BrowserEventController {
             url: p.request?.url,
         }) as Pause
         this.pauses.set(entry.ref, entry)
-        try {
-            await this.send(
-                'Fetch.continueWithAuth',
-                {
-                    requestId: p.requestId,
-                    authChallengeResponse: permitted
-                        ? { response: 'ProvideCredentials', username: c.username, password: c.password }
-                        : { response: 'CancelAuth' },
-                },
-                sessionId
-            )
-            entry.state = 'resolved'
-        } catch (e) {
-            this.nativeFailure(entry, e)
-        } finally {
-            if (entry.state === 'resolved') {
-                this.pauses.delete(entry.ref)
-            }
-        }
+        await this.sendPauseResponse(entry, 'Fetch.continueWithAuth', {
+            requestId: p.requestId,
+            authChallengeResponse: permitted
+                ? { response: 'ProvideCredentials', username: c.username, password: c.password }
+                : { response: 'CancelAuth' },
+        }).catch(() => {
+            // The observed pause retains the native outcome for later inspection and cleanup.
+        })
     }
 
     private async resolvePause(command: EventCommand): Promise<Record<string, unknown>> {
@@ -1414,57 +1679,49 @@ export class BrowserEventController {
                 })
             }
         }
-        entry.state = 'resolving'
-        clearTimeout(entry.timer)
-        try {
-            await this.send(method, params, entry.sessionId)
-            entry.state = 'resolved'
-        } catch (e) {
-            this.nativeFailure(entry, e)
-            throw e
-        } finally {
-            if (entry.state === 'resolved') {
-                this.pauses.delete(entry.ref)
-            }
-        }
+        await this.sendPauseResponse(entry, method, params)
         return { ...this.status(), paused: redact(entry) }
     }
 
     private async abortOne(entry: Pause, reason: string): Promise<void> {
+        const response = this.pauseResponses.get(entry)
+        if (response) {
+            await response.catch(() => {
+                // The original dispatch retains the outcome; cleanup does not send a second response.
+            })
+            return
+        }
         entry.abortReason = reason
-        await entry.bodyRead
+        if (entry.bodyRead) {
+            await entry.bodyRead
+        }
         if (entry.state !== 'pending') {
             return
         }
-        clearTimeout(entry.timer)
-        entry.state = 'resolving'
-        try {
-            await this.send(
-                entry.kind === 'auth' ? 'Fetch.continueWithAuth' : 'Fetch.failRequest',
-                {
-                    requestId: entry.requestId,
-                    ...(entry.kind === 'auth'
-                        ? { authChallengeResponse: { response: 'CancelAuth' } }
-                        : { errorReason: 'Aborted' }),
-                },
-                entry.sessionId
-            )
-            entry.state = 'aborted'
-            entry.reason = reason
-        } catch (e) {
-            this.nativeFailure(entry, e)
-            if (entry.state !== 'expired') {
-                entry.cleanupError = this.failure(e)
-                this.recordCleanupFailure(e, `abortPending:${reason}`, entry.requestId, entry.sessionId, entry.ref)
-            }
-        } finally {
-            if (entry.state === 'aborted') {
-                this.pauses.delete(entry.ref)
-            }
+        if (entry.kind === 'download-capture') {
+            entry.error ??= reason
+            return this.resumeDownloadResponse(entry)
         }
+        await this.sendPauseResponse(
+            entry,
+            entry.kind === 'auth' ? 'Fetch.continueWithAuth' : 'Fetch.failRequest',
+            {
+                requestId: entry.requestId,
+                ...(entry.kind === 'auth'
+                    ? { authChallengeResponse: { response: 'CancelAuth' } }
+                    : { errorReason: 'Aborted' }),
+            },
+            reason
+        ).catch(() => {
+            // sendPauseResponse records the cleanup failure against the original ref.
+        })
     }
 
-    private async readBody(request: Request, view: 'requestBody' | 'responseBody'): Promise<BytePayload> {
+    private async readBody(
+        request: Request,
+        view: 'requestBody' | 'responseBody',
+        assertActive?: () => void
+    ): Promise<BytePayload> {
         const bodyKey = view === 'requestBody' ? `${request.ref}/request` : request.ref
         const cached = this.bodies.get(bodyKey)
         if (cached) {
@@ -1481,6 +1738,7 @@ export class BrowserEventController {
             { requestId: request.requestId },
             request.sessionId
         )) as { body?: string; base64Encoded?: boolean; postData?: string }
+        assertActive?.()
         const data = view === 'requestBody' ? result.postData : result.body
         if (typeof data !== 'string') {
             throw new Error('Native protocol did not provide the original body (multipart file parts are not provided)')
@@ -1490,13 +1748,14 @@ export class BrowserEventController {
         return payload
     }
 
-    private async read(options: BrowserEventRead): Promise<Record<string, unknown>> {
+    private async read(options: BrowserEventRead, assertActive: () => void): Promise<Record<string, unknown>> {
         this.sweep()
         const view = options.view ?? 'summary'
         const selected = options.ref ? this.require(options.ref) : undefined
         if (view === 'requestBody' || view === 'responseBody') {
             const entry = this.require(options.ref, 'request') as Request
-            const payload = await this.readBody(entry, view)
+            const payload = await this.readBody(entry, view, assertActive)
+            assertActive()
             if (options.clear) {
                 this.remove(entry.ref)
             }
@@ -1547,12 +1806,13 @@ export class BrowserEventController {
         })
         const logs = entries.slice(-(options.limit ?? 100)).map((e) => {
             if (kind === 'request' && view === 'summary') {
-                return redact({
-                    ref: e.ref,
-                    requestId: e.requestId,
-                    hop: e.hop,
-                    url: e.url,
-                    method: (e.request as Record<string, unknown>).method,
+                const request = e as Request
+                return sanitizeUrlRecord({
+                    ref: request.ref,
+                    requestId: request.requestId,
+                    hop: request.hop,
+                    url: request.url,
+                    method: request.request.method,
                     status: (e.response as Record<string, unknown> | undefined)?.status,
                     type: e.type,
                     state: e.state,
@@ -1580,7 +1840,8 @@ export class BrowserEventController {
         })
         if (options.clear) {
             for (const e of entries) {
-                if (!this.pauses.has(e.ref) && e !== this.dialog) {
+                const inFlight = e.kind === 'request' && e.state === 'pending'
+                if (!inFlight && !this.pauses.has(e.ref) && e !== this.dialog) {
                     this.remove(e.ref)
                 }
             }

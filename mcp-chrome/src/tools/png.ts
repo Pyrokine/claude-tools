@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from 'zlib'
+import type { ScreenshotDocument } from '../core/browser-driver.js'
 import { StructuredToolError } from '../core/errors.js'
 
 export const MAX_COMPARE_PNG_BYTES = 25 * 1024 * 1024
@@ -6,7 +7,12 @@ export const MAX_COMPARE_PIXELS = 12_000_000
 export const MAX_SCREENSHOT_DIMENSION = 16384
 export const MAX_SCREENSHOT_ESTIMATED_BYTES = 48 * 1024 * 1024
 
-export function assertScreenshotBudget(width: number, height: number, scale = 1): void {
+export function assertScreenshotBudget(
+    width: number,
+    height: number,
+    scale = 1,
+    stage: 'preflight' | 'output' = 'preflight'
+): void {
     const scaledWidth = Math.ceil(width * scale)
     const scaledHeight = Math.ceil(height * scale)
     if (
@@ -30,15 +36,31 @@ export function assertScreenshotBudget(width: number, height: number, scale = 1)
                 maxDimension: MAX_SCREENSHOT_DIMENSION,
                 maxPixels: MAX_COMPARE_PIXELS,
                 maxEstimatedBytes: MAX_SCREENSHOT_ESTIMATED_BYTES,
-                actionExecuted: false,
-                actionStatus: 'not_started',
+                ...(stage === 'output'
+                    ? { actionExecuted: true, actionStatus: 'completed', failureStage: 'output' }
+                    : { actionExecuted: false, actionStatus: 'not_started' }),
             }
         )
     }
 }
 
+export function screenshotDocumentChanged(): StructuredToolError {
+    return new StructuredToolError(
+        'SCREENSHOT_DOCUMENT_CHANGED',
+        '截图文档已变化，未返回图像',
+        '重新读取页面和目标位置后再截图',
+        { retryable: false }
+    )
+}
+
+export function assertScreenshotDocument(expected: ScreenshotDocument, current: ScreenshotDocument): void {
+    if (current.root !== expected.root || current.frame !== expected.frame) {
+        throw screenshotDocumentChanged()
+    }
+}
+
 export function assertScreenshotBase64Budget(data: string): void {
-    if (Math.floor((data.length * 3) / 4) > MAX_COMPARE_PNG_BYTES) {
+    if (Buffer.byteLength(data, 'base64') > MAX_COMPARE_PNG_BYTES) {
         throw new StructuredToolError(
             'SCREENSHOT_BUDGET_EXCEEDED',
             `screenshot 数据超过 ${MAX_COMPARE_PNG_BYTES} 字节，请用 clip 或 scale 缩小截图`,

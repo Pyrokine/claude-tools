@@ -1,6 +1,7 @@
 import { ExpectedOperationError, wrapDebuggerError } from '../types/expected-errors'
 import {
     EvaluateInFrameSchema,
+    FrameVisibleClipSchema,
     GetAllFramesSchema,
     PrepareFrameEvaluationSchema,
     ResolveFrameSchema,
@@ -8,6 +9,7 @@ import {
 import {
     type ActionContext,
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     assertReadableTab,
     assertScriptable,
@@ -15,10 +17,11 @@ import {
     getDomFrameSnapshot,
     getTargetTabId,
     probeCdpFrameOwner,
+    readActionGrantDocumentId,
     resolveCdpFramePath,
+    waitForAction,
 } from './action-utils.js'
 import type { DebuggerManager } from './debugger-manager.js'
-import { readGrantDocumentId } from './read-grants.js'
 
 export class FrameResolver {
     constructor(private debuggerManager: DebuggerManager) {}
@@ -28,21 +31,21 @@ export class FrameResolver {
         context: ActionContext
     ): Promise<{ frameId: number; offset: { x: number; y: number } | null; frameContext?: Record<string, unknown> }> {
         const p = ResolveFrameSchema.parse(params)
-        const tabId = await getTargetTabId(p.tabId)
+        const tabId = await waitForAction(getTargetTabId(p.tabId), context)
         const readable = await assertReadableTab(tabId, context, 'resolve_frame')
-        await assertScriptable(tabId)
-        const root = await this.getExtensionFrameIdentity(tabId, 0)
+        await waitForAction(assertScriptable(tabId), context)
+        const root = await this.getExtensionFrameIdentity(tabId, 0, context)
         if (readable.documentId && readable.documentId !== root.documentId) {
             throw new ExpectedOperationError('resolve_frame 授权文档已变化，未读取')
         }
         const selections = Array.isArray(p.frame) ? p.frame : [p.frame]
-        let parentFrameId = 0
         let offset: { x: number; y: number } | null = { x: 0, y: 0 }
         const path: Array<Record<string, unknown>> = []
         let identity = root
         for (const selection of selections) {
             assertActionActive(context)
-            const parent = await this.getExtensionFrameIdentity(tabId, parentFrameId)
+            const parent = identity
+            const parentFrameId = parent.frameId
             const snapshot = await getDomFrameSnapshot(
                 tabId,
                 parentFrameId,
@@ -51,12 +54,10 @@ export class FrameResolver {
                 parent.url,
                 context
             )
-            const currentRoot = await this.getExtensionFrameIdentity(tabId, 0)
+            const currentRoot = await this.getExtensionFrameIdentity(tabId, 0, context)
             if (
                 currentRoot.documentId !== root.documentId ||
-                (readable.documentId &&
-                    (await readGrantDocumentId(context.serverInstanceId, tabId, () => assertActionActive(context))) !==
-                        readable.documentId)
+                (readable.documentId && (await readActionGrantDocumentId(tabId, context)) !== readable.documentId)
             ) {
                 throw new ExpectedOperationError('resolve_frame 页面或授权已变化，未读取')
             }
@@ -86,9 +87,10 @@ export class FrameResolver {
                     { tabId, selection, path, candidateFrameIds: selected?.candidateFrameIds ?? [] }
                 )
             }
-            identity = await this.getExtensionFrameIdentity(tabId, selected.frameId)
-            const currentParent = await this.getExtensionFrameIdentity(tabId, parentFrameId)
+            identity = await this.getExtensionFrameIdentity(tabId, selected.frameId, context)
+            const currentParent = await this.getExtensionFrameIdentity(tabId, parentFrameId, context)
             if (
+                identity.documentId !== selected.documentId ||
                 identity.parentFrameId !== parentFrameId ||
                 currentParent.documentId !== parent.documentId ||
                 (identity.parentDocumentId && identity.parentDocumentId !== parent.documentId)
@@ -104,12 +106,140 @@ export class FrameResolver {
                     ? { x: offset.x + selected.contentOffset.x, y: offset.y + selected.contentOffset.y }
                     : null
             path.push({ selection, domIndex: selected.index, ...this.frameIdentitySummary(identity) })
-            parentFrameId = identity.frameId
         }
         return {
             frameId: identity.frameId,
             offset,
-            frameContext: { tabId, ...this.frameIdentitySummary(identity), domIndex: path.at(-1)?.domIndex, path },
+            frameContext: {
+                tabId,
+                rootDocumentId: root.documentId ?? null,
+                ...this.frameIdentitySummary(identity),
+                domIndex: path.at(-1)?.domIndex,
+                path,
+            },
+        }
+    }
+
+    async frameVisibleClip(
+        params: unknown,
+        context: ActionContext
+    ): Promise<{
+        visibleClip: { x: number; y: number; width: number; height: number }
+        offset: { x: number; y: number }
+    }> {
+        const p = FrameVisibleClipSchema.parse(params)
+        const unavailable = () =>
+            this.frameEvaluationError('FRAME_GEOMETRY_UNAVAILABLE', '无法确认 iframe 可见区域或文档身份', {
+                tabId: p.tabId,
+                frameId: p.frameId,
+                actionExecuted: false,
+                actionStatus: 'not_started',
+                retryable: false,
+            })
+        const readable = await assertReadableTab(p.tabId, context, 'frame_visible_clip')
+        await waitForAction(assertScriptable(p.tabId), context)
+        if (readable.documentId && readable.documentId !== p.frameContext.rootDocumentId) {
+            throw unavailable()
+        }
+        const path = p.frameContext.path
+        const target = path.at(-1)
+        if (target?.extensionFrameId !== p.frameId || target.documentId !== p.documentId) {
+            throw unavailable()
+        }
+        const verify = async () => {
+            assertActionActive(context)
+            const frames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId: p.tabId }), context)
+            let parent = frames?.find((frame) => frame.frameId === 0)
+            if (parent?.documentId !== p.frameContext.rootDocumentId) {
+                throw unavailable()
+            }
+            for (const step of path) {
+                const child = frames?.find((frame) => frame.frameId === step.extensionFrameId)
+                if (
+                    !child ||
+                    child.documentId !== step.documentId ||
+                    child.parentFrameId !== parent.frameId ||
+                    step.parentFrameId !== parent.frameId ||
+                    (child.parentDocumentId ?? null) !== step.parentDocumentId ||
+                    (child.parentDocumentId && child.parentDocumentId !== parent.documentId)
+                ) {
+                    throw unavailable()
+                }
+                parent = child
+            }
+            if (readable.documentId && (await readActionGrantDocumentId(p.tabId, context)) !== readable.documentId) {
+                throw unavailable()
+            }
+            assertActionActive(context)
+        }
+        try {
+            await verify()
+            let parentFrameId = 0
+            let parentDocumentId = p.frameContext.rootDocumentId
+            let offsetX = 0
+            let offsetY = 0
+            let clip: { x: number; y: number; width: number; height: number } | undefined
+            for (const step of path) {
+                const snapshot = await getDomFrameSnapshot(
+                    p.tabId,
+                    parentFrameId,
+                    undefined,
+                    parentDocumentId,
+                    undefined,
+                    context,
+                    true
+                )
+                const matches = snapshot.frames.filter((frame) => frame.frameId === step.extensionFrameId)
+                const frame = matches[0]
+                if (
+                    matches.length !== 1 ||
+                    !frame?.translationOnly ||
+                    frame.documentId !== step.documentId ||
+                    !frame.visibleClip ||
+                    ![
+                        frame.visibleClip.x,
+                        frame.visibleClip.y,
+                        frame.visibleClip.width,
+                        frame.visibleClip.height,
+                        frame.contentOffset.x,
+                        frame.contentOffset.y,
+                    ].every(Number.isFinite)
+                ) {
+                    throw unavailable()
+                }
+                const current = {
+                    ...frame.visibleClip,
+                    x: frame.visibleClip.x + offsetX,
+                    y: frame.visibleClip.y + offsetY,
+                }
+                if (clip) {
+                    const left = Math.max(clip.x, current.x)
+                    const top = Math.max(clip.y, current.y)
+                    clip = {
+                        x: left,
+                        y: top,
+                        width: Math.max(0, Math.min(clip.x + clip.width, current.x + current.width) - left),
+                        height: Math.max(0, Math.min(clip.y + clip.height, current.y + current.height) - top),
+                    }
+                } else {
+                    clip = current
+                }
+                offsetX += frame.contentOffset.x
+                offsetY += frame.contentOffset.y
+                parentFrameId = step.extensionFrameId
+                parentDocumentId = step.documentId
+            }
+            await verify()
+            if (!clip) {
+                throw unavailable()
+            }
+            return { visibleClip: clip, offset: { x: offsetX, y: offsetY } }
+        } catch (error) {
+            assertActionActive(context)
+            if (error instanceof ExpectedOperationError && error.message.includes('FRAME_GEOMETRY_UNAVAILABLE')) {
+                throw error
+            }
+            throw unavailable()
         }
     }
 
@@ -131,21 +261,17 @@ export class FrameResolver {
         unavailableFrames?: DomFrameSnapshot['unavailableFrames']
     }> {
         const p = GetAllFramesSchema.parse(params) ?? {}
-        const tabId = await getTargetTabId(p.tabId)
+        const tabId = await waitForAction(getTargetTabId(p.tabId), context)
         const readable = await assertReadableTab(tabId, context, 'get_all_frames')
-        await assertScriptable(tabId)
+        await waitForAction(assertScriptable(tabId), context)
 
-        const frames = await chrome.webNavigation.getAllFrames({ tabId })
+        const frames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
         if (!frames) {
             throw new Error('Failed to get frames')
         }
 
         const snapshot = await getDomFrameSnapshot(tabId, 0, undefined, readable.documentId, readable.tab.url, context)
-        if (
-            readable.documentId &&
-            (await readGrantDocumentId(context.serverInstanceId, tabId, () => assertActionActive(context))) !==
-                readable.documentId
-        ) {
+        if (readable.documentId && (await readActionGrantDocumentId(tabId, context)) !== readable.documentId) {
             throw new ExpectedOperationError('get_all_frames 页面已变化，未读取')
         }
         const domFramesByFrameId = new Map(
@@ -196,11 +322,12 @@ export class FrameResolver {
             const options = params as { returnByValue?: boolean; awaitPromise?: boolean; prepareOnly?: boolean }
             tabId = p.tabId
             tabId = await this.getManagedScriptableTabId(tabId, context, 'evaluate_in_frame')
-            await this.debuggerManager.ensureAttached(tabId)
+            await this.debuggerManager.ensureAttached(tabId, context)
             const startedAt = Date.now()
             assertActionActive(context)
-            const originalFrame = await this.getExtensionFrameIdentity(tabId, p.frameId)
+            const originalFrame = await this.getExtensionFrameIdentity(tabId, p.frameId, context)
             let retryAttempted = false
+            let preDispatchRecovery = false
             let retryReason: string | undefined
             const maxAttempts = p.staleContextRetry === 'readOnly' ? 2 : 1
 
@@ -224,7 +351,7 @@ export class FrameResolver {
                 const prepared = attempt === 0 ? p.preparedContext : undefined
                 let resolved: { cdpFrameId: string; querySessionId?: string; ownerSessionId?: string }
                 try {
-                    identity = await this.getExtensionFrameIdentity(tabId, p.frameId)
+                    identity = await this.getExtensionFrameIdentity(tabId, p.frameId, context)
                     if (prepared) {
                         if (
                             prepared.tabId !== tabId ||
@@ -251,7 +378,11 @@ export class FrameResolver {
                         for (;;) {
                             if (
                                 identity.parentFrameId !== originalFrame.parentFrameId ||
-                                identity.frameId !== originalFrame.frameId
+                                identity.frameId !== originalFrame.frameId ||
+                                (preDispatchRecovery &&
+                                    (identity.documentId !== originalFrame.documentId ||
+                                        identity.parentDocumentId !== originalFrame.parentDocumentId ||
+                                        identity.url !== originalFrame.url))
                             ) {
                                 // noinspection ExceptionCaughtLocallyJS -- Report failure
                                 throw this.frameEvaluationError(
@@ -289,7 +420,7 @@ export class FrameResolver {
                                     )
                                 }
                                 await new Promise((resolve) => setTimeout(resolve, Math.min(25, remainingResolution)))
-                                identity = await this.getExtensionFrameIdentity(tabId, p.frameId)
+                                identity = await this.getExtensionFrameIdentity(tabId, p.frameId, context)
                             }
                         }
                     }
@@ -313,11 +444,14 @@ export class FrameResolver {
                     tabId,
                     ...(resolved.querySessionId ? { sessionId: resolved.querySessionId } : {}),
                 }
-                let contexts = this.debuggerManager
-                    .getExecutionContexts(tabId)
-                    .filter((item) => item.sessionId === resolved.querySessionId)
+                const readContexts = () =>
+                    this.debuggerManager
+                        .getExecutionContexts(queryTarget.tabId)
+                        .filter((item) => item.sessionId === resolved.querySessionId)
+                let contexts = readContexts()
                 if (!prepared && (contexts.length === 0 || attempt > 0)) {
                     await chrome.debugger.sendCommand(queryTarget, 'Runtime.enable')
+                    contexts = readContexts()
                 }
                 let targetCtx = contexts.find(
                     (item) =>
@@ -331,10 +465,20 @@ export class FrameResolver {
                     await new Promise((resolve) =>
                         setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now())))
                     )
-                    contexts = this.debuggerManager
-                        .getExecutionContexts(tabId)
-                        .filter((item) => item.sessionId === resolved.querySessionId)
+                    contexts = readContexts()
                     targetCtx = contexts.find((item) => item.frameId === resolved.cdpFrameId && item.isDefault)
+                }
+                const recoverPreparedContext = () => {
+                    if (!prepared || p.staleContextRetry !== 'readOnly') {
+                        return false
+                    }
+                    retryAttempted = true
+                    preDispatchRecovery = true
+                    retryReason = 'Prepared execution context is unavailable before dispatch'
+                    return true
+                }
+                if (!targetCtx && recoverPreparedContext()) {
+                    continue
                 }
                 if (!targetCtx) {
                     throw this.frameEvaluationError('FRAME_CONTEXT_UNAVAILABLE', 'No execution context for frame', {
@@ -361,21 +505,15 @@ export class FrameResolver {
                                 context
                             )
                           : null
-                const current = await this.getExtensionFrameIdentity(tabId, p.frameId)
+                await assertActionPage(context, tabId)
+                const current = await this.getExtensionFrameIdentity(tabId, p.frameId, context)
+                assertActionActive(context)
                 if (
                     owner !== identity.frameId ||
                     current.documentId !== identity.documentId ||
                     current.url !== identity.url ||
                     current.parentFrameId !== identity.parentFrameId ||
-                    !this.debuggerManager
-                        .getExecutionContexts(tabId)
-                        .some(
-                            (item) =>
-                                item.id === targetCtx!.id &&
-                                item.frameId === resolved.cdpFrameId &&
-                                item.isDefault &&
-                                item.sessionId === resolved.querySessionId
-                        )
+                    current.parentDocumentId !== identity.parentDocumentId
                 ) {
                     throw this.frameEvaluationError(
                         'FRAME_IDENTITY_CHANGED',
@@ -387,6 +525,33 @@ export class FrameResolver {
                             retryable: false,
                             originalFrame: this.frameIdentitySummary(identity),
                             currentFrame: this.frameIdentitySummary(current),
+                        }
+                    )
+                }
+                const contextId = targetCtx.id
+                const contextPresent = this.debuggerManager
+                    .getExecutionContexts(tabId)
+                    .some(
+                        (item) =>
+                            item.id === contextId &&
+                            item.frameId === resolved.cdpFrameId &&
+                            item.isDefault &&
+                            item.sessionId === resolved.querySessionId
+                    )
+                if (!contextPresent) {
+                    if (recoverPreparedContext()) {
+                        continue
+                    }
+                    throw this.frameEvaluationError(
+                        'FRAME_CONTEXT_UNAVAILABLE',
+                        'Execution context disappeared before dispatch',
+                        {
+                            tabId,
+                            ...this.frameIdentitySummary(identity),
+                            cdpFrameId: resolved.cdpFrameId,
+                            executionContextId: contextId,
+                            retryAttempted,
+                            retryReason,
                         }
                     )
                 }
@@ -557,6 +722,7 @@ export class FrameResolver {
         return {
             extensionFrameId: frame.frameId,
             parentFrameId: frame.parentFrameId,
+            parentDocumentId: frame.parentDocumentId ?? null,
             documentId: frame.documentId ?? null,
             ...this.frameUrlSummary(frame.url),
         }
@@ -599,9 +765,10 @@ export class FrameResolver {
 
     private async getExtensionFrameIdentity(
         tabId: number,
-        frameId: number
+        frameId: number,
+        context: ActionContext
     ): Promise<chrome.webNavigation.GetAllFrameResultDetails> {
-        const frames = await chrome.webNavigation.getAllFrames({ tabId })
+        const frames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
         const frame = frames?.find((candidate) => candidate.frameId === frameId)
         if (!frame) {
             throw this.frameEvaluationError('FRAME_NOT_FOUND', `Frame ${frameId} not found`, {
@@ -632,11 +799,11 @@ export class FrameResolver {
         const path = await resolveCdpFramePath(
             tabId,
             frame,
-            await this.debuggerManager.getFrameSessions(tabId),
+            await this.debuggerManager.getFrameSessions(tabId, context),
             context
         )
         const selected = path.at(-1)!
-        const current = await this.getExtensionFrameIdentity(tabId, frame.frameId)
+        const current = await this.getExtensionFrameIdentity(tabId, frame.frameId, context)
         if (
             current.documentId !== frame.documentId ||
             current.parentFrameId !== frame.parentFrameId ||

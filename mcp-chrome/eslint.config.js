@@ -48,7 +48,7 @@ export default tseslint.config(
         },
     },
     {
-        files: ['test/**/*.{js,mjs}', 'extension/test/**/*.{js,mjs}'],
+        files: ['test/**/*.{js,mjs}', 'extension/test/**/*.{js,mjs}', '.github/scripts/**/*.mjs'],
         languageOptions: {
             globals: {
                 AbortController: 'readonly',
@@ -60,6 +60,7 @@ export default tseslint.config(
                 process: 'readonly',
                 setImmediate: 'readonly',
                 setTimeout: 'readonly',
+                structuredClone: 'readonly',
                 URL: 'readonly',
                 WeakRef: 'readonly',
             },

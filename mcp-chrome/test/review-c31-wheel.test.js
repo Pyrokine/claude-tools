@@ -114,6 +114,10 @@ async function publicWheel(mode, scenario, options = {}) {
             './action-utils': {
                 getTargetTabId: async (id) => id,
                 assertManagedTab: async () => tab,
+                assertActionPage: async (context, id) => {
+                    assert.equal(id, tab.id);
+                    assert.equal(context.pageCondition, undefined);
+                },
                 assertActionActive: (context) => {
                     assert.equal(context.signal?.aborted ?? false, false);
                     assert.ok(Date.now() < context.deadline);

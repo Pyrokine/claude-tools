@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { readFile, rm } from 'node:fs/promises';
 
 const root = process.env.MCP_EVENT_DIST ?? path.resolve(import.meta.dirname, '../dist');
 // noinspection ES6TopLevelAwaitExpression -- Node ESM 等待所选候选模块加载后注册测试
@@ -13,9 +15,34 @@ const { browserEventCommandSchema } = await import(pathToFileURL(path.join(root,
 const { CDPClient } = await import(pathToFileURL(path.join(root, 'cdp/client.js')));
 // noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
 const { CDPError, getErrorSource, setErrorSource } = await import(pathToFileURL(path.join(root, 'core/errors.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { getSession, getUnifiedSession } = await import(pathToFileURL(path.join(root, 'core/index.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { registerExtractTool } = await import(pathToFileURL(path.join(root, 'tools/extract.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { registerManageTool } = await import(pathToFileURL(path.join(root, 'tools/manage.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { registerLogsTool } = await import(pathToFileURL(path.join(root, 'tools/logs.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { sanitizeUrlRecord } = await import(pathToFileURL(path.join(root, 'tools/network-sanitizer.js')));
+// noinspection ES6TopLevelAwaitExpression -- 与 MCP_EVENT_DIST 指定的同一候选保持一致
+const { sanitizeErrorMessage } = await import(pathToFileURL(path.join(root, 'core/error-sanitizer.js')));
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function registeredTool(register) {
+    let invoke;
+    register({
+        registerTool(_name, { inputSchema }, handler) {
+            invoke = (args, extra) => handler(inputSchema.parse(args), extra);
+        },
+    });
+    return async (args, extra) => {
+        const response = await invoke(args, extra);
+        return JSON.parse(response.content[0].text);
+    };
+}
 /**
- * @param {(method: string, params?: object, sessionId?: string) => Promise<object>} [send]
+ * @param {(method: string, params?: object, sessionId?: string, cleanup?: boolean) => Promise<object>} [send]
  * @param {object} [identity]
  */
 function fixture(send = async () => ({}), identity = {}) {
@@ -86,6 +113,7 @@ for (const backend of ['cdp', 'extension']) {
                     controller.handle('Network.webSocketCreated', { requestId: `filter-${index}`, url }, 'session');
                 } else {
                     begin(controller, `filter-${index}`, { request: { url, method: 'GET' } });
+                    controller.handle('Network.loadingFinished', { requestId: `filter-${index}` }, 'session');
                 }
             }
             await flush();
@@ -109,6 +137,29 @@ for (const backend of ['cdp', 'extension']) {
                 await controller.command('read', { ...options, clear: true });
                 assert.equal((await read(controller, 'network', view)).count, 1);
             }
+        });
+    }
+    for (const [view, event, state] of [
+        ['summary', 'Network.loadingFinished', 'finished'],
+        ['details', 'Network.loadingFailed', 'failed'],
+    ]) {
+        test(`network ${view} clear retains ${backend} requests through ${state}`, async (t) => {
+            const { controller, calls } = fixture(undefined, { backend });
+            t.after(() => controller.dispose('test finished'));
+            begin(controller, 'in-flight');
+            const { logs } = await read(controller, 'network', view, undefined, true);
+            assert.equal(logs.length, 1);
+            const [{ ref }] = logs;
+            assert.equal((await read(controller, 'network', view, ref)).logs[0].state, 'pending');
+
+            controller.handle(event, { requestId: 'in-flight' }, 'session');
+            const finished = await read(controller, 'network', view, undefined, true);
+            assert.deepEqual(
+                finished.logs.map((entry) => [entry.ref, entry.state]),
+                [[ref, state]]
+            );
+            assert.equal((await read(controller, 'network', view)).count, 0);
+            assert.equal(calls.length, 0);
         });
     }
 }
@@ -359,9 +410,11 @@ test('dialog observations interrupt blocked native operations and remain indepen
 });
 
 test('I034 cleanup failures retain bounded event time, ref and session ownership', async () => {
+    const url = 'wss://fixture-user:fixture-pass@example.test/owned?token=sample-value&name=keep';
+    const errorText = 'Synthetic cleanup failure: wss://[REDACTED]@example.test/owned?token=[REDACTED]&name=keep';
     const { controller } = fixture(async (method) => {
         if (method === 'Fetch.failRequest') {
-            throw new Error('Synthetic cleanup failure');
+            throw new Error(`Synthetic cleanup failure: ${url}`);
         }
         return {};
     });
@@ -377,7 +430,7 @@ test('I034 cleanup failures retain bounded event time, ref and session ownership
     assert.equal(result.cleanupFailureDetails.length, 20);
     for (const [index, detail] of result.cleanupFailureDetails.entries()) {
         assert.equal(result.cleanupFailures[index], detail.error);
-        assert.equal(detail.error, 'Synthetic cleanup failure');
+        assert.equal(detail.error, errorText);
         assert.ok(detail.timestamp >= start && detail.timestamp <= Date.now());
         assert.equal(detail.phase, 'abortPending:owned stop');
         assert.equal(detail.requestId, `owned-${index + 3}`);
@@ -385,7 +438,7 @@ test('I034 cleanup failures retain bounded event time, ref and session ownership
         assert.equal(detail.owner, 'owner');
         assert.equal(detail.sessionGeneration, 'generation');
         assert.equal(detail.nativeSessionId, 'session');
-        assert.ok(result.logs.some((entry) => entry.ref === detail.ref));
+        assert.equal(result.logs.find((entry) => entry.ref === detail.ref)?.cleanupError, errorText);
     }
     const fresh = fixture().controller;
     const watched = await fresh.command('download', { op: 'watch' });
@@ -495,6 +548,117 @@ test('raw handshake headers redact credentials, folded values and request URL fi
     assert.ok(result.logs[0].response.headers.Location.includes('/owned?token=[REDACTED]&plain=kept'));
     assert.equal(result.logs[0].response.headers['Content-Location'], '/relative?password=[REDACTED]&plain=kept');
     assert.equal(result.logs[0].response.headers['X-Trace'], 'kept');
+});
+
+test('HTTP and WebSocket URLs use the same display policy in error and console text', () => {
+    for (const scheme of ['http', 'https', 'ws', 'wss']) {
+        const url = `${scheme}://fixture-user:fixture-pass@example.test/channel?%74oken=sample-value&name=keep`;
+        const expected = `${scheme}://[REDACTED]@example.test/channel?%74oken=[REDACTED]&name=keep`;
+        const result = sanitizeUrlRecord({ url, text: `Connection to ${url} failed` });
+        assert.equal(result.url, expected);
+        assert.equal(result.text, `Connection to ${expected} failed`);
+        assert.equal(sanitizeErrorMessage(new Error(`Connection to ${url} failed`)), result.text);
+        assert.equal(result.urlOriginalLength, url.length);
+        assert.deepEqual(result.redactedQueryParameters, ['token']);
+    }
+});
+
+test('network summary retains pre-redaction lengths and keeps explicit bodies separate', async (t) => {
+    const url = `wss://fixture-user:fixture-pass@example.test/${'a'.repeat(2200)}?ticket=sample-value&name=keep`;
+    const displayUrl = `wss://[REDACTED]@example.test/${'a'.repeat(2200)}?ticket=[REDACTED]&name=keep`;
+    const original = `synthetic request body: ${url}`;
+    const { controller } = fixture(async (method) =>
+        method === 'Network.getRequestPostData' ? { postData: original } : {}
+    );
+    t.mock.method(getUnifiedSession(), 'browserEvents', (action, command) => controller.command(action, command));
+    begin(controller, 'owned-summary', { request: { url, method: 'POST', postData: original } });
+    const logs = registeredTool(registerLogsTool);
+    const options = { type: 'network', view: 'summary', urlPattern: '*ticket=sample-value*' };
+    const inline = await logs(options);
+    assert.equal(inline.success, true);
+    const [entry] = inline.logs;
+    assert.equal(entry.url, displayUrl.slice(0, 2048));
+    assert.equal(entry.urlOriginalLength, url.length);
+    assert.equal(entry.urlLength, url.length);
+    assert.equal(entry.urlTruncated, true);
+    assert.deepEqual(entry.redactedQueryParameters, ['ticket']);
+    const output = await logs({ ...options, output: `tmp:browser-events-${randomUUID()}.json` });
+    assert.equal(output.success, true);
+    t.after(() => rm(output.output));
+    const exported = await readFile(output.output, 'utf8');
+    assert.equal(output.logs, undefined);
+    const [record] = JSON.parse(exported).logs;
+    assert.equal(record.url, displayUrl);
+    assert.equal(record.urlOriginalLength, url.length);
+    assert.equal(record.urlTruncated, undefined);
+    assert.doesNotMatch(exported, /fixture-user|fixture-pass|sample-value|synthetic request body/);
+    const details = await logs({ type: 'network', view: 'details', ref: entry.ref });
+    assert.equal(details.logs[0].request.postData, '[read original requestBody by ref]');
+    assert.doesNotMatch(JSON.stringify(details), /fixture-user|fixture-pass|sample-value|synthetic request body/);
+    const body = await logs({ type: 'network', view: 'requestBody', ref: entry.ref });
+    assert.deepEqual(body.payload, { encoding: 'utf8', data: original });
+    const saved = await logs({
+        type: 'network',
+        view: 'requestBody',
+        ref: entry.ref,
+        output: `tmp:browser-events-${randomUUID()}.txt`,
+    });
+    assert.equal(saved.success, true);
+    t.after(() => rm(saved.output));
+    assert.equal(await readFile(saved.output, 'utf8'), original);
+});
+
+test('unavailable frame diagnostics share URL redaction in inline and exported extracts', async (t) => {
+    const url = 'https://example.test/frame?%74oken=sample-frame&name=keep#section';
+    const reason = 'Frame read failed for wss://example.test/debug?ticket=sample-error&name=keep';
+    const displayUrl = 'https://example.test/frame?%74oken=[REDACTED]&name=keep#section';
+    const displayReason = 'Frame read failed for wss://example.test/debug?ticket=[REDACTED]&name=keep';
+    const frames = {
+        frames: [{ frameId: 1, url, unavailableReason: reason }],
+        unavailableFrames: [{ frameId: 1, documentId: 'child', url, error: reason }],
+    };
+    const text = `Original text: ${url}`;
+    const unified = getUnifiedSession();
+    t.mock.method(unified, 'getMode', () => 'extension');
+    t.mock.method(unified, 'getCurrentTargetId', () => null);
+    t.mock.method(unified, 'listTopology', async () => null);
+    t.mock.method(unified, 'getLiveState', async () => ({ url: 'https://example.test' }));
+    t.mock.method(unified, 'getMetadata', async () => ({ title: 'Frame fixture' }));
+    t.mock.method(unified, 'getFrames', async () => frames);
+    t.mock.method(unified, 'enableConsole', async () => {});
+    t.mock.method(unified, 'enableNetwork', async () => {});
+    t.mock.method(unified, 'getConsoleLogs', async () => []);
+    t.mock.method(unified, 'getNetworkRequests', async () => []);
+    t.mock.method(unified, 'getText', async () => text);
+    const extract = registeredTool(registerExtractTool);
+    for (const type of ['metadata', 'diagnosticBundle']) {
+        const inline = await extract({ type });
+        assert.equal(inline.success, true, JSON.stringify(inline.error));
+        const saved = await extract({ type, output: `tmp:frame-diagnostics-${randomUUID()}.json` });
+        assert.equal(saved.success, true, JSON.stringify(saved.error));
+        t.after(() => rm(saved.output));
+        const exported = JSON.parse(await readFile(saved.output, 'utf8'));
+        const display = (result) => (type === 'metadata' ? result : result.frames);
+        const expected = { url: displayUrl, urlRedacted: true, urlOriginalLength: url.length };
+        for (const result of [display(inline), display(exported)]) {
+            assert.deepEqual(result.frames[0], {
+                ...expected,
+                frameId: 1,
+                unavailableReason: displayReason,
+                redactedQueryParameters: ['token'],
+            });
+            assert.deepEqual(result.unavailableFrames[0], {
+                ...expected,
+                frameId: 1,
+                documentId: 'child',
+                error: displayReason,
+                redactedQueryParameters: ['token'],
+            });
+        }
+    }
+    assert.equal(frames.unavailableFrames[0].url, url);
+    assert.equal(frames.frames[0].unavailableReason, reason);
+    assert.equal((await extract({ type: 'text' })).content, text);
 });
 
 test('managed auth remains observed with route, download and raw Fetch configuration', async () => {
@@ -676,13 +840,21 @@ test('raw Fetch consumers observe native pauses and auth before enable acknowled
             const { controller, calls } = fixture((method) =>
                 method === 'Fetch.enable' ? native : Promise.resolve({})
             );
-            st.after(() => controller.dispose('test finished'));
             const operation = controller.rawFetch('Fetch.enable', { handleAuthRequests: true });
             const failure = new CDPError('enable acknowledgement lost', {
                 actionExecuted: 'unknown',
                 actionStatus: 'unknown',
             });
             const result = outcome === 'unknown' ? assert.rejects(operation, (error) => error === failure) : operation;
+            st.after(async () => {
+                if (outcome === 'unknown') {
+                    fail(failure);
+                } else {
+                    finish({ nativeResult: 'enabled' });
+                }
+                await result.catch(() => {});
+                await controller.dispose('test finished');
+            });
             await flush();
             paused(controller, 'early-pause');
             controller.handle(
@@ -725,21 +897,33 @@ test('raw Fetch replacement keeps prior consumers until the native acknowledgeme
             const { controller, calls } = fixture((method) =>
                 method === 'Fetch.enable' && replacement ? native : Promise.resolve({})
             );
-            st.after(() => controller.dispose('test finished'));
-            await controller.rawFetch('Fetch.enable', {
-                patterns: [{ urlPattern: 'https://example.com/old' }],
-                handleAuthRequests: true,
-            });
-            replacement = true;
-            const pending = controller.rawFetch('Fetch.enable', {
-                patterns: [{ urlPattern: 'https://example.com/new' }],
-            });
+            let pending;
+            let result;
             const failure = new CDPError('Fetch.enable: original native failure', {
                 nativeCode: outcome === 'refused' ? -32602 : -32000,
                 actionExecuted: outcome === 'refused' ? false : 'unknown',
                 actionStatus: outcome === 'refused' ? 'not_started' : 'unknown',
             });
-            const result = outcome === 'success' ? pending : assert.rejects(pending, (error) => error === failure);
+            st.after(async () => {
+                if (pending) {
+                    if (outcome === 'success') {
+                        finish({});
+                    } else {
+                        fail(failure);
+                    }
+                    await result.catch(() => {});
+                }
+                await controller.dispose('test finished');
+            });
+            await controller.rawFetch('Fetch.enable', {
+                patterns: [{ urlPattern: 'https://example.com/old' }],
+                handleAuthRequests: true,
+            });
+            replacement = true;
+            pending = controller.rawFetch('Fetch.enable', {
+                patterns: [{ urlPattern: 'https://example.com/new' }],
+            });
+            result = outcome === 'success' ? pending : assert.rejects(pending, (error) => error === failure);
             await flush();
             for (const name of ['old', 'new']) {
                 paused(controller, name, { request: { url: `https://example.com/${name}` } });
@@ -969,17 +1153,23 @@ test('queued managed Fetch configuration observes cancellation before changing s
     const native = new Promise((resolve) => {
         finish = resolve;
     });
-    const { controller, calls } = fixture((method) => (method === 'Fetch.enable' ? native : Promise.resolve({})));
+    let holdEnable = false;
+    const { controller, calls } = fixture((method) =>
+        holdEnable && method === 'Fetch.enable' ? native : Promise.resolve({})
+    );
     t.after(async () => {
         finish({});
         await controller.dispose('test finished');
     });
-    const pending = controller.rawFetch('Fetch.enable');
+    const { rule } = await controller.command('route', { op: 'add', urlPattern: '*' });
+    holdEnable = true;
+    const pending = controller.rawFetch('Fetch.enable', { patterns: [] });
     await flush();
     const abort = new AbortController();
     const reason = Error('owned queued request cancelled');
     const rejected = [
         ['route', { op: 'add', urlPattern: '*' }],
+        ['route', { op: 'remove', ref: rule.ref }],
         [
             'httpAuth',
             {
@@ -1001,7 +1191,489 @@ test('queued managed Fetch configuration observes cancellation before changing s
     assert.equal(state.routes, 1);
     assert.equal(state.authConfigured, false);
     assert.equal(state.downloadWatching, false);
-    assert.equal(calls.length, 1);
+    assert.deepEqual(
+        calls.map(([method]) => method),
+        ['Fetch.enable', 'Fetch.enable']
+    );
+});
+
+test('admitted route removal settles native cleanup after caller cancellation', async (t) => {
+    for (const outcome of ['disabled', 'reconfigured', 'pause refused', 'disable unconfirmed']) {
+        await t.test(outcome, { timeout: 5000 }, async (st) => {
+            const unified = getUnifiedSession();
+            const session = getSession();
+            st.mock.method(unified, 'getMode', () => 'cdp');
+            const client = new CDPClient(() => session.requestContext?.());
+            const previous = {
+                cdp: session.cdp,
+                eventControllers: session.eventControllers,
+                targetSessions: session.targetSessions,
+            };
+            Object.assign(session, {
+                cdp: client,
+                eventControllers: new Map(),
+                targetSessions: new Map([['page', 'session']]),
+            });
+            const sent = [];
+            let awaitingRemoval = false;
+            const reply = (command, error) =>
+                client.handleMessage(
+                    Buffer.from(JSON.stringify({ id: command.id, ...(error ? { error } : { result: {} }) }))
+                );
+            client.ws = {
+                readyState: 1,
+                send(wire) {
+                    const command = JSON.parse(wire);
+                    if (awaitingRemoval) {
+                        sent.push(command);
+                    } else {
+                        reply(command);
+                    }
+                },
+                close() {},
+            };
+            let removal;
+            st.after(async () => {
+                client.close();
+                await removal;
+                for (const controller of session.eventControllers.values()) {
+                    for (const entry of controller.pauses.values()) {
+                        clearTimeout(entry.timer);
+                    }
+                }
+                Object.assign(session, previous);
+            });
+            const manage = registeredTool(registerManageTool);
+            const add = (urlPattern) => manage({ action: 'route', targetId: 'page', route: { op: 'add', urlPattern } });
+            const { rule } = await add('*/api');
+            if (outcome === 'reconfigured') {
+                await add('*/keep');
+            }
+            const controller = session.eventControllers.get('session');
+            paused(controller);
+            const [pause] = (await read(controller, 'network', 'paused')).logs;
+            awaitingRemoval = true;
+            const abort = new AbortController();
+            removal = manage({ action: 'route', route: { op: 'remove', ref: rule.ref } }, { signal: abort.signal });
+            await flush();
+            assert.deepEqual(
+                sent.map(({ method }) => method),
+                ['Fetch.failRequest']
+            );
+            assert.equal(sent[0].params.requestId, pause.requestId);
+            assert.equal(sent[0].sessionId, 'session');
+            abort.abort(Error('Synthetic caller cancellation'));
+            await flush();
+            assert.equal(sent.length, 1);
+            assert.equal((await read(controller, 'network', 'paused', pause.ref)).logs[0].state, 'resolving');
+            reply(sent[0], outcome === 'pause refused' ? { code: -32602, message: 'Invalid parameters' } : undefined);
+            if (outcome !== 'pause refused') {
+                await flush();
+                const reconfigured = outcome === 'reconfigured';
+                assert.deepEqual(
+                    sent.map(({ method }) => method),
+                    ['Fetch.failRequest', reconfigured ? 'Fetch.enable' : 'Fetch.disable']
+                );
+                assert.equal(sent[1].sessionId, 'session');
+                if (reconfigured) {
+                    assert.deepEqual(sent[1].params.patterns, [{ urlPattern: '*/keep', requestStage: 'Request' }]);
+                }
+                if (outcome === 'disable unconfirmed') {
+                    client.close();
+                } else {
+                    reply(sent[1]);
+                }
+            }
+            const result = await removal;
+            if (outcome === 'disabled' || outcome === 'reconfigured') {
+                assert.equal(result.success, true);
+                assert.equal(result.fetchEnabled, outcome === 'reconfigured');
+                assert.equal(result.routes, outcome === 'reconfigured' ? 1 : 0);
+                assert.equal((await read(controller, 'network', 'paused', pause.ref)).logs[0].state, 'aborted');
+            } else {
+                assert.equal(result.error.code, 'ROUTE_REMOVE_PARTIAL');
+                const state = result.error.context;
+                assert.equal(state.ref, rule.ref);
+                assert.equal(state.routeRemoved, true);
+                assert.equal(state.actionStatus, 'partial');
+                assert.equal(state.fetchEnabled, true);
+                assert.equal(state.routes, 0);
+                if (outcome === 'pause refused') {
+                    assert.equal(state.fetchConfiguration, 'unchanged');
+                    assert.deepEqual(
+                        state.unresolved.map(({ ref, state }) => [ref, state]),
+                        [[pause.ref, 'pending']]
+                    );
+                    assert.equal(sent.length, 1);
+                } else {
+                    assert.equal(state.fetchConfiguration, 'unknown');
+                    assert.deepEqual(state.unresolved, []);
+                }
+            }
+        });
+    }
+});
+
+test('auth clear and download stop settle native Fetch cleanup in their original sessions', async (t) => {
+    const refusal = { code: -32602, message: 'Synthetic native refusal' };
+    for (const action of ['httpAuth', 'download']) {
+        const auth = action === 'httpAuth';
+        const activeField = auth ? 'authConfigured' : 'downloadWatching';
+        const release = auth ? 'Fetch.continueWithAuth' : 'Fetch.continueResponse';
+        for (const outcome of ['queued cancellation', 'disabled', 'reconfigured', 'pause refused', 'config timeout']) {
+            await t.test(`${action}/${outcome}`, { timeout: 5000 }, async (st) => {
+                if (outcome === 'config timeout') {
+                    st.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+                }
+                const storage = new AsyncLocalStorage();
+                const client = new CDPClient(() => storage.getStore());
+                const { controller } = fixture((method, params, sessionId, cleanup) =>
+                    client.send(method, params, sessionId ?? 'session', undefined, cleanup)
+                );
+                const sent = [];
+                let hold = false;
+                const reply = (command, result = {}, error) =>
+                    client.handleMessage(
+                        Buffer.from(JSON.stringify({ id: command.id, ...(error ? { error } : { result }) }))
+                    );
+                client.ws = {
+                    readyState: 1,
+                    send(wire) {
+                        const message = JSON.parse(wire);
+                        if (hold) {
+                            sent.push(message);
+                        } else {
+                            reply(message);
+                        }
+                    },
+                    close() {},
+                };
+                let settlement;
+                st.after(async () => {
+                    client.close();
+                    await settlement;
+                    for (const entry of controller.pauses.values()) {
+                        clearTimeout(entry.timer);
+                    }
+                });
+                const retainRoute = outcome === 'reconfigured' || outcome === 'pause refused';
+                if (retainRoute) {
+                    await controller.command('route', { op: 'add', urlPattern: '*/keep' });
+                }
+                await controller.command(
+                    action,
+                    auth
+                        ? {
+                              op: 'set',
+                              scope: { source: 'Server', origin: 'https://example.test', realm: 'fixture' },
+                              username: 'sample-user',
+                              password: 'sample-value',
+                          }
+                        : { op: 'watch' }
+                );
+                const abort = new AbortController();
+                const cancel = () => abort.abort(Error('Synthetic caller cancellation'));
+                const stop = () =>
+                    storage.run({ signal: abort.signal }, () =>
+                        controller.command(action, { op: auth ? 'clear' : 'stop' }, abort.signal)
+                    );
+                hold = true;
+                if (outcome === 'queued cancellation') {
+                    const prior = controller.rawFetch('Fetch.enable', { patterns: [] });
+                    await flush();
+                    settlement = assert.rejects(stop(), /Synthetic caller cancellation/);
+                    cancel();
+                    reply(sent[0]);
+                    await prior;
+                    await settlement;
+                    assert.equal(sent.length, 1);
+                    assert.equal((await read(controller, 'network'))[activeField], true);
+                    return;
+                }
+                const event = { requestId: 'owned', frameId: 'frame', request: { url: 'https://example.test/frame' } };
+                if (auth) {
+                    controller.handle(
+                        'Fetch.authRequired',
+                        {
+                            ...event,
+                            authChallenge: { source: 'Server', origin: 'https://example.test', realm: 'other' },
+                        },
+                        'child-session'
+                    );
+                } else {
+                    controller.handle(
+                        'Fetch.requestPaused',
+                        {
+                            ...event,
+                            responseStatusCode: 200,
+                            responseHeaders: [{ name: 'Content-Disposition', value: 'attachment' }],
+                        },
+                        'child-session'
+                    );
+                    assert.equal(sent[0].method, 'Fetch.getResponseBody');
+                    reply(sent.shift(), { body: 'synthetic file', base64Encoded: false });
+                    await flush();
+                }
+                assert.equal(sent[0].method, release);
+                reply(sent.shift(), undefined, refusal);
+                await flush();
+                const [pause] = controller.pauses.values();
+                assert.equal(pause.state, 'pending');
+
+                settlement = stop().then(
+                    (result) => ({ result }),
+                    (error) => ({ error })
+                );
+                await flush();
+                assert.deepEqual(
+                    sent.map(({ method, sessionId }) => [method, sessionId]),
+                    [[release, 'child-session']]
+                );
+                assert.equal(sent[0].params.requestId, pause.requestId);
+                cancel();
+                await flush();
+                assert.equal(sent.length, 1);
+                assert.equal(pause.state, 'resolving');
+                reply(sent[0], undefined, outcome === 'pause refused' ? refusal : undefined);
+                await flush();
+                if (outcome !== 'pause refused') {
+                    assert.equal(sent.length, 2);
+                    assert.equal(sent[1].sessionId, 'session');
+                    assert.equal(sent[1].method, retainRoute ? 'Fetch.enable' : 'Fetch.disable');
+                    if (retainRoute) {
+                        assert.deepEqual(sent[1].params, {
+                            patterns: [{ urlPattern: '*/keep', requestStage: 'Request' }],
+                            handleAuthRequests: false,
+                        });
+                    }
+                    if (outcome === 'config timeout') {
+                        st.mock.timers.tick(CDPClient.DEFAULT_COMMAND_TIMEOUT);
+                    } else {
+                        reply(sent[1]);
+                    }
+                }
+                const { result, error } = await settlement;
+                if (outcome === 'pause refused' || outcome === 'config timeout') {
+                    assert.equal(error.code, auth ? 'HTTP_AUTH_CLEAR_PARTIAL' : 'DOWNLOAD_STOP_PARTIAL');
+                    assert.equal(error.context[auth ? 'credentialsCleared' : 'downloadObservationStopped'], true);
+                    assert.equal(error.context[activeField], false);
+                    assert.equal(error.context.actionExecuted, true);
+                    assert.equal(error.context.actionStatus, 'partial');
+                    assert.equal(error.context.retryable, false);
+                    assert.equal(error.context.fetchEnabled, true);
+                    assert.equal(
+                        error.context.fetchConfiguration,
+                        outcome === 'pause refused' ? 'unchanged' : 'unknown'
+                    );
+                    assert.deepEqual(
+                        error.context.unresolved.map(({ ref, state }) => [ref, state]),
+                        outcome === 'pause refused' ? [[pause.ref, 'pending']] : []
+                    );
+                    assert.equal(sent.length, outcome === 'pause refused' ? 1 : 2);
+                } else {
+                    assert.equal(result[activeField], false);
+                    assert.equal(result.fetchEnabled, retainRoute);
+                    assert.equal(controller.pauses.size, 0);
+                }
+            });
+        }
+    }
+});
+
+test('removing a managed consumer settles a possibly applied first Fetch enable', async (t) => {
+    for (const action of ['httpAuth', 'download']) {
+        for (const refused of [true, false]) {
+            await t.test(`${action}/${refused ? 'refused' : 'lost acknowledgement'}`, async () => {
+                const method = 'Fetch.enable';
+                const failure = new CDPError(`${method}: synthetic failure`, {
+                    method,
+                    nativeCode: refused ? -32602 : undefined,
+                    actionStatus: refused ? 'not_started' : 'unknown',
+                });
+                const { controller, calls } = fixture(async (name) => {
+                    if (name === method) {
+                        throw failure;
+                    }
+                    return {};
+                });
+                const auth = action === 'httpAuth';
+                await assert.rejects(
+                    controller.command(
+                        action,
+                        auth
+                            ? {
+                                  op: 'set',
+                                  scope: { source: 'Server', origin: 'https://example.test' },
+                                  username: 'fixture',
+                                  password: 'fixture',
+                              }
+                            : { op: 'watch' }
+                    ),
+                    (error) => error === failure
+                );
+                const initial = await read(controller, 'network');
+                assert.equal(initial.fetchEnabled, false);
+                assert.equal(initial.fetchConfiguration, refused ? undefined : 'unknown');
+
+                const stopped = await controller.command(action, { op: auth ? 'clear' : 'stop' });
+                assert.equal(stopped[auth ? 'authConfigured' : 'downloadWatching'], false);
+                assert.equal(stopped.fetchEnabled, false);
+                assert.equal(stopped.fetchConfiguration, undefined);
+                assert.deepEqual(
+                    calls.filter(([name]) => name.startsWith('Fetch.')).map(([name]) => name),
+                    refused ? ['Fetch.enable'] : ['Fetch.enable', 'Fetch.disable']
+                );
+            });
+        }
+    }
+});
+
+test('clearing credentials awaits an already dispatched managed auth response without duplicating it', async (t) => {
+    for (const outcome of ['acknowledged', 'refused', 'lost acknowledgement']) {
+        await t.test(outcome, { timeout: 5000 }, async (st) => {
+            let acknowledge;
+            let refuse;
+            const native = new Promise((resolve, reject) => {
+                acknowledge = resolve;
+                refuse = reject;
+            });
+            const method = 'Fetch.continueWithAuth';
+            const { controller, calls } = fixture(async (name) => (name === method ? native : {}));
+            st.after(async () => {
+                acknowledge({});
+                await flush();
+                for (const pause of controller.pauses.values()) {
+                    clearTimeout(pause.timer);
+                }
+            });
+            const scope = { source: 'Server', origin: 'https://example.test', realm: 'managed' };
+            await controller.command('httpAuth', { op: 'set', scope, username: 'fixture', password: 'fixture' });
+            controller.handle(
+                'Fetch.authRequired',
+                {
+                    requestId: 'already-dispatched',
+                    request: { url: 'https://example.test/resource' },
+                    authChallenge: { ...scope, realm: 'other' },
+                },
+                'child-session'
+            );
+            const [pause] = (await read(controller, 'network', 'auth')).logs;
+            assert.equal(pause.state, 'resolving');
+            const abort = new AbortController();
+            let settled = false;
+            const clearing = controller.command('httpAuth', { op: 'clear' }, abort.signal).then(
+                (result) => {
+                    settled = true;
+                    return { result };
+                },
+                (error) => {
+                    settled = true;
+                    return { error };
+                }
+            );
+            await flush();
+            assert.equal((await read(controller, 'network')).authConfigured, false);
+            abort.abort();
+            await flush();
+            assert.equal(settled, false);
+            assert.deepEqual(calls[1], [
+                method,
+                { requestId: 'already-dispatched', authChallengeResponse: { response: 'CancelAuth' } },
+                'child-session',
+            ]);
+            assert.equal(calls.length, 2);
+            if (outcome === 'acknowledged') {
+                acknowledge({});
+            } else {
+                refuse(
+                    new CDPError(`${method}: ${outcome}`, {
+                        method,
+                        nativeCode: outcome === 'refused' ? -32602 : undefined,
+                    })
+                );
+            }
+            const { result, error } = await clearing;
+            const [final] = (await read(controller, 'network', 'auth', pause.ref)).logs;
+            if (outcome === 'acknowledged') {
+                assert.equal(result.authConfigured, false);
+                assert.equal(result.fetchEnabled, false);
+                assert.equal(final.state, 'resolved');
+                assert.equal(calls[2][0], 'Fetch.disable');
+                assert.equal(calls.length, 3);
+            } else {
+                const state = outcome === 'refused' ? 'pending' : 'unknown';
+                assert.equal(error.code, 'HTTP_AUTH_CLEAR_PARTIAL');
+                assert.equal(error.context.credentialsCleared, true);
+                assert.equal(error.context.actionStatus, 'partial');
+                assert.equal(error.context.fetchConfiguration, 'unchanged');
+                assert.deepEqual(
+                    error.context.unresolved.map(({ ref, state }) => ({ ref, state })),
+                    [{ ref: pause.ref, state }]
+                );
+                assert.equal(final.state, state);
+                assert.equal(final.error, `${method}: ${outcome}`);
+                assert.equal(calls.length, 2);
+            }
+        });
+    }
+});
+
+test('clearing managed credentials preserves raw authentication observed before and during cleanup', async (t) => {
+    let acknowledge;
+    const acknowledgement = new Promise((resolve) => {
+        acknowledge = resolve;
+    });
+    let releases = 0;
+    const { controller, calls } = fixture(async (method, params) => {
+        if (method !== 'Fetch.continueWithAuth' || params.requestId !== 'owned-auth') {
+            return {};
+        }
+        if (++releases === 1) {
+            throw new CDPError(`${method}: Synthetic native refusal`, { method, nativeCode: -32602 });
+        }
+        return acknowledgement;
+    });
+    t.after(() => {
+        acknowledge({});
+        for (const pause of controller.pauses.values()) {
+            clearTimeout(pause.timer);
+        }
+    });
+    await controller.rawFetch('Fetch.enable', { handleAuthRequests: true });
+    const scope = { source: 'Server', origin: 'https://example.test', realm: 'fixture' };
+    const challenge = (requestId) => ({
+        requestId,
+        frameId: 'frame',
+        request: { url: 'https://example.test/frame' },
+        authChallenge: scope,
+    });
+    controller.handle('Fetch.authRequired', challenge('existing-raw-auth'), 'original-child');
+    await controller.command('httpAuth', { op: 'set', scope, username: 'sample-user', password: 'sample-value' });
+    controller.handle('Fetch.authRequired', challenge('owned-auth'), 'child-session');
+    await flush();
+    const clearing = controller.command('httpAuth', { op: 'clear' });
+    await flush();
+    assert.equal(releases, 2);
+    controller.handle('Fetch.authRequired', challenge('new-auth'), 'child-session');
+    acknowledge({});
+    const result = await clearing;
+    assert.equal(result.authConfigured, false);
+    assert.equal(result.fetchEnabled, true);
+    assert.deepEqual(
+        [...controller.pauses.values()].map(({ requestId, state }) => [requestId, state]),
+        [
+            ['existing-raw-auth', 'pending'],
+            ['new-auth', 'pending'],
+        ]
+    );
+    for (const [requestId, sessionId] of [
+        ['existing-raw-auth', 'original-child'],
+        ['new-auth', 'child-session'],
+    ]) {
+        const native = { requestId, authChallengeResponse: { response: 'CancelAuth' } };
+        await controller.rawFetch('Fetch.continueWithAuth', native);
+        assert.deepEqual(calls.at(-1), ['Fetch.continueWithAuth', native, sessionId]);
+    }
 });
 
 test('Fetch disposal rejects queued configuration and retains idempotent cleanup', async () => {
@@ -1270,6 +1942,7 @@ test('stream URL filters preserve request session and hop ownership after parent
                 const streams = (await read(controller, 'network', 'stream')).logs;
                 const oldStreamA = streams.find((entry) => entry.sessionId === 'frame-a');
                 if (invalidation === 'clear') {
+                    controller.handle('Network.loadingFinished', { requestId: 'same-request-id' }, 'frame-a');
                     await read(controller, 'network', 'details', parentA.ref, true);
                 } else {
                     controller.entries.get(parentA.ref).timestamp = Date.now() - 300001;
@@ -1706,7 +2379,7 @@ test('download saves the intercepted original body and distinguishes native comp
     await controller.suspend('stop');
 });
 
-test('cancel during original body read waits for the read then aborts, without continuing', async () => {
+test('cancel during original body read discards capture and continues the native response', async () => {
     let finish;
     const { controller, calls } = fixture(async (method) =>
         method === 'Fetch.getResponseBody'
@@ -1724,8 +2397,276 @@ test('cancel during original body read waits for the read then aborts, without c
     const stop = controller.suspend('request cancelled');
     finish({ body: 'AAE=', base64Encoded: true });
     await stop;
-    assert.ok(calls.some((c) => c[0] === 'Fetch.failRequest'));
-    assert.ok(!calls.some((c) => c[0] === 'Fetch.continueResponse'));
+    assert.equal(calls.filter(([method]) => method === 'Fetch.continueResponse').length, 1);
+    assert.ok(!calls.some(([method]) => method === 'Fetch.failRequest'));
+});
+
+test('N156 capture limits and body read failure preserve the original download', async (t) => {
+    for (const outcome of ['declared-size', 'read-size', 'read-failure']) {
+        await t.test(outcome, async (st) => {
+            const { controller, calls } = fixture(async (method) => {
+                if (method === 'Fetch.getResponseBody') {
+                    if (outcome === 'read-failure') {
+                        throw new Error('Original body unavailable');
+                    }
+                    return { body: 'X'.repeat(16 * 1024 * 1024), base64Encoded: false };
+                }
+                return {};
+            });
+            st.after(() => controller.dispose('test finished'));
+            const { limits } = await controller.command('download', { op: 'watch' });
+            const responseHeaders = [{ name: 'Content-Disposition', value: 'attachment' }];
+            if (outcome === 'declared-size') {
+                responseHeaders.push({ name: 'Content-Length', value: String(limits.bodyBytes) });
+            }
+            paused(controller, 'large', { responseStatusCode: 200, responseHeaders });
+            await flush();
+            assert.deepEqual(
+                calls
+                    .filter(([method]) => method.startsWith('Fetch.') && method !== 'Fetch.enable')
+                    .map(([method]) => method),
+                outcome === 'declared-size'
+                    ? ['Fetch.continueResponse']
+                    : ['Fetch.getResponseBody', 'Fetch.continueResponse']
+            );
+            controller.handle(
+                'Page.downloadWillBegin',
+                { guid: 'large-guid', frameId: 'frame', url: 'https://example.com/api' },
+                'session'
+            );
+            controller.handle('Page.downloadProgress', { guid: 'large-guid', state: 'completed' }, 'session');
+            const {
+                logs: [download],
+                downloadCaptureFailures: [failure],
+            } = await read(controller, 'download');
+            assert.equal(download.state, 'completed');
+            assert.equal(download.artifact, 'unavailable');
+            assert.equal(download.artifactReason, failure.error);
+            assert.equal(failure.nativeState, 'completed');
+            await assert.rejects(
+                () => controller.command('download', { op: 'save', ref: download.ref }),
+                /budget|unavailable/
+            );
+        });
+    }
+});
+
+test('R-CH-01 same-URL passthrough cannot claim a response still being captured', async (t) => {
+    for (const overlap of [false, true]) {
+        await t.test(overlap ? 'both releases precede download events' : 'passthrough begins first', async (st) => {
+            let finishBody;
+            const { controller, calls } = fixture(async (method, params) => {
+                if (method === 'Fetch.getResponseBody' && params.requestId === 'captured') {
+                    return new Promise((resolve) => {
+                        finishBody = resolve;
+                    });
+                }
+                return {};
+            });
+            st.after(() => {
+                finishBody?.({ body: '', base64Encoded: false });
+                return controller.dispose('test finished');
+            });
+            const url = 'https://example.com/api';
+            const { limits } = await controller.command('download', { op: 'watch', urlPattern: url });
+            await controller.command('route', { op: 'add', urlPattern: '*/pending' });
+            for (let i = 1; i < limits.pending; i++) {
+                paused(controller, `route-${i}`, { request: { url: 'https://example.com/pending' } });
+            }
+            const attachment = {
+                responseStatusCode: 200,
+                responseHeaders: [{ name: 'Content-Disposition', value: 'attachment' }],
+            };
+            paused(controller, 'captured', attachment);
+            assert.equal(typeof finishBody, 'function');
+            paused(controller, 'passthrough', attachment);
+            const continued = () =>
+                calls.filter(([method]) => method === 'Fetch.continueResponse').map(([, params]) => params.requestId);
+            assert.deepEqual(continued(), ['passthrough']);
+            const finishNativeDownload = async (guid) => {
+                controller.handle('Page.downloadWillBegin', { guid, frameId: 'frame', url }, 'session');
+                controller.handle('Page.downloadProgress', { guid, state: 'completed' }, 'session');
+                return (await read(controller, 'download')).logs.find((log) => log.guid === guid);
+            };
+            if (overlap) {
+                finishBody({ body: 'OWNED CAPTURE', base64Encoded: false });
+                await flush();
+            }
+            const first = await finishNativeDownload('first');
+            assert.equal(first.state, 'completed');
+            assert.equal(first.artifact, 'unavailable');
+            assert.match(first.artifactReason, overlap ? /Multiple original/ : /pending response capture limit/);
+            await assert.rejects(controller.command('download', { op: 'save', ref: first.ref }), /Multiple|limit/);
+            if (!overlap) {
+                finishBody({ body: 'OWNED CAPTURE', base64Encoded: false });
+                await flush();
+            }
+            assert.deepEqual(continued(), ['passthrough', 'captured']);
+            const second = await finishNativeDownload('second');
+            assert.equal(second.state, 'completed');
+            if (overlap) {
+                assert.equal(second.artifact, 'unavailable');
+                await assert.rejects(controller.command('download', { op: 'save', ref: second.ref }), /Multiple/);
+            } else {
+                assert.equal(second.artifact, 'available');
+                assert.equal(
+                    (await controller.command('download', { op: 'save', ref: second.ref })).payload.data,
+                    'OWNED CAPTURE'
+                );
+            }
+            assert.ok(!calls.some(([method]) => method === 'Fetch.failRequest'));
+        });
+    }
+});
+
+test('M23-C02 uncaptured responses leave overlapping native downloads observable without an artifact', async (t) => {
+    for (const variant of ['passthrough', 'missing frame', 'routed response', 'request fulfillment', 'raw bypass']) {
+        await t.test(variant, async (st) => {
+            const { controller, calls } = fixture(async (method) =>
+                method === 'Fetch.getResponseBody' ? { body: 'sample attachment', base64Encoded: false } : {}
+            );
+            st.after(() => controller.dispose('test finished'));
+            const url = 'https://example.com/api';
+            const request = { url, method: 'GET' };
+            const document = { request, resourceType: 'Document' };
+            await controller.command('download', { op: 'watch', urlPattern: url });
+            if (variant === 'passthrough') {
+                paused(controller, 'uncaptured', { ...document, responseStatusCode: 200 });
+            }
+            paused(controller, 'attachment', {
+                ...document,
+                responseStatusCode: 200,
+                responseHeaders: [{ name: 'Content-Disposition', value: 'attachment' }],
+            });
+            await flush();
+            if (variant === 'missing frame') {
+                paused(controller, 'uncaptured', { ...document, frameId: undefined, responseStatusCode: 200 });
+            } else if (variant !== 'passthrough') {
+                const stage = variant === 'routed response' ? 'Response' : 'Request';
+                const routedUrl = variant === 'raw bypass' ? `${url}/route-source` : url;
+                await controller.command('route', { op: 'add', urlPattern: routedUrl, stage });
+                paused(controller, 'uncaptured', {
+                    ...document,
+                    request: { ...request, url: routedUrl },
+                    ...(stage === 'Response' ? { responseStatusCode: 200 } : {}),
+                });
+                const { ref } = (await read(controller, 'network', 'paused')).logs[0];
+                if (variant === 'raw bypass') {
+                    await controller.rawFetch('Fetch.continueRequest', {
+                        requestId: 'uncaptured',
+                        url,
+                        interceptResponse: false,
+                    });
+                } else if (variant === 'request fulfillment') {
+                    await controller.command('route', { op: 'fulfill', ref, response: { status: 200 } });
+                } else {
+                    await controller.command('route', { op: 'continue', ref });
+                }
+            }
+            const guid = 'native-file';
+            controller.handle('Page.downloadWillBegin', { guid, frameId: 'frame', url }, 'session');
+            const [download] = (await read(controller, 'download')).logs;
+            assert.equal(download.state, 'inProgress');
+            assert.equal(download.artifact, 'unavailable');
+            assert.equal(download.bodyRef, undefined);
+            const waited = controller.command('download', { op: 'wait', ref: download.ref });
+            controller.handle('Page.downloadProgress', { guid, state: 'completed', receivedBytes: 12 }, 'session');
+            const { download: completed } = await waited;
+            assert.equal(completed.state, 'completed');
+            assert.equal(completed.receivedBytes, 12);
+            assert.equal(completed.artifact, 'unavailable');
+            assert.match(completed.artifactReason, /Multiple original response candidates/);
+            await assert.rejects(
+                controller.command('download', { op: 'save', ref: completed.ref }),
+                /original file unavailable/
+            );
+            assert.deepEqual(
+                calls.filter(([method]) => method === 'Fetch.getResponseBody').map(([, params]) => params.requestId),
+                ['attachment']
+            );
+        });
+    }
+});
+
+test('M23-C02 an ordinary page load and subresource traffic leave the next single attachment saveable', async (t) => {
+    const { controller, calls } = fixture(async (method) =>
+        method === 'Fetch.getResponseBody' ? { body: 'sample attachment', base64Encoded: false } : {}
+    );
+    t.after(() => controller.dispose('test finished'));
+    const url = 'https://example.com/api';
+    const { limits } = await controller.command('download', { op: 'watch' });
+    for (let i = 0; i <= limits.entries; ++i) {
+        paused(controller, `image-${i}`, {
+            request: { url: `https://example.com/image/${i}` },
+            resourceType: 'Image',
+            responseStatusCode: 200,
+        });
+    }
+    paused(controller, 'page-load', { resourceType: 'Document', networkId: 'loader', responseStatusCode: 200 });
+    controller.handle('Page.frameNavigated', { frame: { id: 'frame', loaderId: 'loader' } }, 'session');
+    const routedUrl = `${url}/route-source`;
+    await controller.command('route', { op: 'add', urlPattern: routedUrl });
+    paused(controller, 'attachment', { resourceType: 'Document', request: { url: routedUrl } });
+    const { ref } = (await read(controller, 'network', 'paused')).logs[0];
+    await controller.command('route', { op: 'continue', ref, request: { url } });
+    paused(controller, 'attachment', {
+        resourceType: 'Document',
+        responseStatusCode: 200,
+        responseHeaders: [{ name: 'Content-Disposition', value: 'attachment' }],
+    });
+    await flush();
+    const guid = 'native-file';
+    controller.handle('Browser.downloadWillBegin', { guid, frameId: 'frame', url }, 'session');
+    controller.handle('Browser.downloadProgress', { guid, state: 'completed' }, 'session');
+    const {
+        logs: [download],
+        dropped,
+    } = await read(controller, 'download');
+    assert.equal(dropped, 0);
+    assert.equal(download.artifact, 'available');
+    assert.deepEqual((await controller.command('download', { op: 'save', ref: download.ref })).payload, {
+        encoding: 'utf8',
+        data: 'sample attachment',
+    });
+    assert.deepEqual(
+        calls.filter(([method]) => method === 'Fetch.getResponseBody').map(([, params]) => params.requestId),
+        ['attachment']
+    );
+});
+
+test('M23-C02 a refused release cannot make a download saveable after a later continuation', async (t) => {
+    const url = 'https://example.com/api';
+    const guid = 'native-file';
+    let refuse = true;
+    const { controller } = fixture(async (method) => {
+        if (method === 'Fetch.getResponseBody') {
+            return { body: 'sample attachment', base64Encoded: false };
+        }
+        if (method === 'Fetch.continueResponse' && refuse) {
+            controller.handle('Page.downloadWillBegin', { guid, frameId: 'frame', url }, 'session');
+            throw Error(JSON.stringify({ code: -32602, message: 'Invalid parameters' }));
+        }
+        return {};
+    });
+    t.after(() => controller.dispose('test finished'));
+    await controller.command('download', { op: 'watch', urlPattern: url });
+    paused(controller, 'attachment', {
+        resourceType: 'Document',
+        responseStatusCode: 200,
+        responseHeaders: [{ name: 'Content-Disposition', value: 'attachment' }],
+    });
+    await flush();
+    controller.handle('Page.downloadProgress', { guid, state: 'completed' }, 'session');
+    refuse = false;
+    await controller.rawFetch('Fetch.continueResponse', { requestId: 'attachment' });
+    const [download] = (await read(controller, 'download')).logs;
+    assert.equal(download.state, 'completed');
+    assert.equal(download.artifact, 'unavailable');
+    assert.equal(download.bodyRef, undefined);
+    await assert.rejects(
+        controller.command('download', { op: 'save', ref: download.ref }),
+        /release was not confirmed/
+    );
 });
 
 test('M16-C04 cancelled attachment bytes cannot become a later same-URL download', async (t) => {
@@ -1748,7 +2689,10 @@ test('M16-C04 cancelled attachment bytes cannot become a later same-URL download
     const stop = controller.command('download', { op: 'stop' });
     finishBody({ body: 'OLD cancelled file', base64Encoded: false });
     await stop;
-    assert.ok(calls.some(([method, params]) => method === 'Fetch.failRequest' && params.requestId === 'old-download'));
+    assert.ok(
+        calls.some(([method, params]) => method === 'Fetch.continueResponse' && params.requestId === 'old-download')
+    );
+    assert.ok(!calls.some(([method]) => method === 'Fetch.failRequest'));
     await controller.command('download', { op: 'watch', urlPattern: url });
     await controller.command('route', { op: 'add', stage: 'Response', urlPattern: url });
     paused(controller, 'new-download', {
@@ -1938,10 +2882,24 @@ test('large metadata and active pause admission remain bounded with explicit los
     assert.equal(details.logs[0].metadataTruncated, true);
     assert.ok(Buffer.byteLength(JSON.stringify(details.logs[0])) < 128 * 1024);
     await controller.command('route', { op: 'add', urlPattern: '*' });
+    await controller.command('download', { op: 'watch' });
     for (let index = 0; index < 65; ++index) {
         paused(controller, `bounded-${index}`);
     }
+    for (const [id, headers] of [
+        ['watch-attachment', [{ name: 'Content-Disposition', value: 'attachment' }]],
+        ['watch-ordinary', []],
+    ]) {
+        paused(controller, id, { responseStatusCode: 200, responseHeaders: headers });
+    }
     await flush();
+    assert.deepEqual(
+        calls.filter(([method]) => method === 'Fetch.continueResponse').map(([, params]) => params.requestId),
+        ['watch-attachment', 'watch-ordinary']
+    );
+    assert.ok(
+        !calls.some(([method, params]) => method === 'Fetch.failRequest' && params.requestId.startsWith('watch-'))
+    );
     const pauses = await read(controller, 'network', 'paused');
     assert.equal(pauses.logs.length, 64);
     assert.equal(pauses.limits.pending, 64);
@@ -1961,7 +2919,7 @@ test('expired native interception identities release every pause path and allow 
         auth: 'Fetch.continueWithAuth',
         'raw-auth': 'Fetch.continueWithAuth',
         'download-read': 'Fetch.getResponseBody',
-        'download-cleanup': 'Fetch.failRequest',
+        'download-cleanup': 'Fetch.continueResponse',
     };
     for (const backend of ['extension', 'cdp']) {
         for (const [operation, method] of Object.entries(operations)) {
@@ -2209,7 +3167,10 @@ test('native auth and download cleanup distinguish parameter refusals from lost 
                     if (operation === 'download' && method === 'Fetch.getResponseBody') {
                         throw Error('Owned body unavailable');
                     }
-                    if (reject && method === (operation === 'auth' ? 'Fetch.continueWithAuth' : 'Fetch.failRequest')) {
+                    if (
+                        reject &&
+                        method === (operation === 'auth' ? 'Fetch.continueWithAuth' : 'Fetch.continueResponse')
+                    ) {
                         throw failure;
                     }
                     return {};

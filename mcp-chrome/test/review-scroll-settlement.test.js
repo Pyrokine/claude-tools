@@ -150,6 +150,7 @@ function fixture(scene) {
     });
     const locate = vm.runInContext(code + '\ngetTargetPointExtension', host);
     const session = {
+        assertRequestActive: () => {},
         find: async () => [{ refId: 'pad' }],
         evaluate: (expression) => {
             session.pageExecution = vm.runInContext(expression, realm);

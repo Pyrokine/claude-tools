@@ -44,15 +44,15 @@ export function isExpectedOperationError(err: unknown, action?: string): boolean
 }
 
 // chrome.debugger 的预期拒绝保留失败响应，使用 warning 诊断
+const DEBUGGER_CONTEXT_LOST =
+    /^(?:Inspected target navigated or closed|Detached while handling command|Cannot find (?:context with specified id|default execution context|object with given id)|Could not find object with given id|Execution context was destroyed)\.?$/i
+
 const EXPECTED_DEBUGGER_PATTERNS = [
     /Cannot access a chrome:\/\//i,
     /Cannot access a chrome-extension:\/\//i,
     /Cannot attach to .* tab/i,
-    /Inspected target navigated or closed/i,
     /^No tab with (?:given )?id\b/i,
-    /Detached while handling command/i,
-    /Cannot find context with specified id/i,
-    /Execution context was destroyed/i,
+    DEBUGGER_CONTEXT_LOST,
 ]
 
 export function wrapDebuggerError(
@@ -129,6 +129,9 @@ export function wrapDebuggerError(
                 method: context.method,
                 phase: context.phase,
                 nativeMessage: message,
+                ...(context.phase === 'command' && DEBUGGER_CONTEXT_LOST.test(message)
+                    ? { errorSource: 'context' }
+                    : {}),
                 ...(nativeCode !== undefined ? { nativeCode } : {}),
                 reason,
                 ...(context.frameContext ? { frameContext: context.frameContext } : {}),

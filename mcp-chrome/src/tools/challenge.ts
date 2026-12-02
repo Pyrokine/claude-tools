@@ -5,6 +5,7 @@ import {
     getErrorSource,
     isNativeExecutionResultUnknown,
     OsMouseError,
+    setErrorSource,
     StructuredToolError,
     TimeoutError,
 } from '../core/errors.js'
@@ -532,9 +533,10 @@ export async function waitForChallenge(
     let observersSuspended = false
     let headerPendingObserved = false
     let inspectionError: unknown
+    const hasChallengeEvidence = () => clickedTurnstile || observedKind !== 'none' || headerPendingObserved
     const timeoutError = (cause: unknown = inspectionError): Error => {
         const waitedMs = Math.max(0, now() - startedAt)
-        if (clickedTurnstile || observedKind !== 'none' || headerPendingObserved) {
+        if (hasChallengeEvidence()) {
             return new ChallengeTimeoutError(
                 options.action,
                 actionStatus,
@@ -545,7 +547,8 @@ export async function waitForChallenge(
                 browserEvents
             )
         }
-        if (cause instanceof Error && isTerminalChallengeError(cause)) {
+        const source = getErrorSource(cause)
+        if (cause instanceof Error && source !== 'budget' && isTerminalChallengeError(cause)) {
             return cause
         }
         const nativeContext =
@@ -570,7 +573,7 @@ export async function waitForChallenge(
             }
         )
         const toJSON = error.toJSON.bind(error)
-        return Object.assign(error, {
+        const result = Object.assign(error, {
             cause,
             toJSON: () => ({
                 ...toJSON(),
@@ -580,6 +583,7 @@ export async function waitForChallenge(
                 autoRetry: false,
             }),
         })
+        return source === 'budget' ? setErrorSource(result, source) : result
     }
     const readWithinBudget = async <T>(operation: () => Promise<T>): Promise<T> => {
         let operationError: unknown
@@ -598,7 +602,7 @@ export async function waitForChallenge(
             )
         } catch (error) {
             if (error === operationError && isTerminalChallengeError(error)) {
-                throw error
+                throw getErrorSource(error) === 'budget' && !hasChallengeEvidence() ? timeoutError(error) : error
             }
             if (error instanceof TimeoutError || (error instanceof StructuredToolError && error.code === 'TIMEOUT')) {
                 throw timeoutError(error)

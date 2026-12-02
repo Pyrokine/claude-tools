@@ -1,5 +1,12 @@
 import type { UserActionKind } from '../core/browser-driver.js'
-import { formatErrorResponse, getErrorPageContext, getErrorSource, setErrorPageContext } from '../core/errors.js'
+import { sanitizeErrorMessage } from '../core/error-sanitizer.js'
+import {
+    formatErrorResponse,
+    getErrorPageContext,
+    getErrorSource,
+    getUnconfirmedAction,
+    setErrorPageContext,
+} from '../core/errors.js'
 import type { getUnifiedSession } from '../core/index.js'
 import { isControlledTempOutput, remainingNavigationTimeout, TEMP_OUTPUT_RETENTION } from '../core/utils.js'
 import { sanitizeUrlRecord } from './network-sanitizer.js'
@@ -64,6 +71,13 @@ export async function withPageResponse<T extends ToolResponse>(
                 : (targetId ?? targetIdBefore ?? defaultTargetIdAfter)
             let after: Snapshot | null = null
             let contextError: string | undefined
+            let contextFailure: ReturnType<typeof getUnconfirmedAction>
+            const recordContextFailure = (error: unknown, stage: string) => {
+                if (!contextFailure) {
+                    contextError = sanitizeErrorMessage(error)
+                    contextFailure = getUnconfirmedAction(error, stage)
+                }
+            }
             const requestActive = () => {
                 try {
                     signal?.throwIfAborted()
@@ -72,12 +86,12 @@ export async function withPageResponse<T extends ToolResponse>(
                         (failed && getErrorSource(failure) === 'budget') ||
                         (deadline !== undefined && Date.now() >= deadline)
                     ) {
-                        contextError = '请求已结束，未继续读取页面状态'
+                        contextError ??= '请求已结束，未继续读取页面状态'
                         return false
                     }
                     return true
                 } catch (error) {
-                    contextError = error instanceof Error ? error.message : String(error)
+                    contextError ??= sanitizeErrorMessage(error)
                     return false
                 }
             }
@@ -86,13 +100,15 @@ export async function withPageResponse<T extends ToolResponse>(
                 contextError = '操作前页面状态读取失败，未继续读取页面状态'
             }
             if (activeAfterAction && actualTargetId && (!failed || before || !targetIdBefore)) {
+                let stage = 'context_targets'
                 try {
                     const targets = await session.listTargets(remaining(), { preserveDefaultTarget: true })
                     if (requestActive() && targets.some((page) => page.targetId === actualTargetId)) {
+                        stage = 'context_snapshot'
                         after = await session.getPageSnapshot(actualTargetId, remaining())
                     }
                 } catch (error) {
-                    contextError = error instanceof Error ? error.message : String(error)
+                    recordContextFailure(error, stage)
                 }
             }
             let browserActiveTargetId: string | null = null
@@ -105,7 +121,7 @@ export async function withPageResponse<T extends ToolResponse>(
                         browserActiveTargetStatus = 'reported'
                     }
                 } catch (error) {
-                    contextError = error instanceof Error ? error.message : String(error)
+                    recordContextFailure(error, 'context_topology')
                 }
             }
             const targetRestoration = session.getTargetRestoration()
@@ -132,6 +148,7 @@ export async function withPageResponse<T extends ToolResponse>(
                 browserActiveTargetId,
                 browserActiveTargetStatus,
                 ...(contextError ? { contextError } : {}),
+                ...(contextFailure ? { contextFailure } : {}),
                 ...(failed
                     ? {
                           contextPhase: beforeReadFailed

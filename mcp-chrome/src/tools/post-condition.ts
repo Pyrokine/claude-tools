@@ -3,7 +3,9 @@ import { sanitizeErrorMessage } from '../core/error-sanitizer.js'
 import {
     CDPError,
     getErrorSource,
+    getUnconfirmedAction,
     isNativeExecutionResultUnknown,
+    setErrorSource,
     StructuredToolError,
     TimeoutError,
 } from '../core/errors.js'
@@ -97,6 +99,9 @@ function isTransientContextError(error: unknown): boolean {
     ) {
         return false
     }
+    if (error instanceof CDPError && source === 'context') {
+        return true
+    }
     const message = error instanceof Error ? error.message : String(error)
     return new RegExp(
         'FRAME_STALE_CONTEXT|execution ' +
@@ -158,6 +163,7 @@ async function checkPostCondition(
     unifiedSession: ReturnType<typeof getUnifiedSession>,
     condition: PostCondition,
     timeout: number,
+    allowFrameRefresh: boolean,
     mode?: InputMode
 ): Promise<CheckResult[]> {
     const checks: CheckResult[] = []
@@ -176,6 +182,12 @@ async function checkPostCondition(
             })
         } catch (error) {
             if (isTransientContextError(error)) {
+                if (unifiedSession.getMode() === 'cdp') {
+                    if (!allowFrameRefresh) {
+                        throw error
+                    }
+                    await unifiedSession.refreshPostConditionFrame(nextTimeout())
+                }
                 throw new PostConditionReadError(error instanceof Error ? error.message : String(error), {
                     cause: error,
                 })
@@ -263,7 +275,7 @@ async function checkPostCondition(
             [condition.script]
         )
         if (result.error !== undefined) {
-            throw new PostConditionScriptError(result.error)
+            throw setErrorSource(new PostConditionScriptError(result.error), 'page')
         }
         checks.push({ name: 'script', matched: result.matched, actual: result.matched })
     }
@@ -286,15 +298,26 @@ export async function waitForPostCondition(
     const interval = condition.interval ?? POST_CONDITION_DEFAULT_INTERVAL_MS
     let checks: CheckResult[] = []
     let readError: string | undefined
+    let readFailure: ReturnType<typeof getUnconfirmedAction>
 
     while (remainingMs(timeout, startedAt) > 0) {
         try {
+            // Keep a previously evaluated script bound to its original document across polls.
+            const allowFrameRefresh = !checks.some((check) => check.name === 'script')
             checks = await withNavigationBudget(
-                () => checkPostCondition(unifiedSession, condition, remainingMs(timeout, startedAt), mode),
+                () =>
+                    checkPostCondition(
+                        unifiedSession,
+                        condition,
+                        remainingMs(timeout, startedAt),
+                        allowFrameRefresh,
+                        mode
+                    ),
                 startedAt + timeout,
                 signal
             )
             readError = undefined
+            readFailure = undefined
             if (checks.every((check) => check.matched)) {
                 return {
                     matched: true,
@@ -306,6 +329,7 @@ export async function waitForPostCondition(
                 }
             }
         } catch (error) {
+            const failure = getUnconfirmedAction(error, 'verification')
             if (
                 error instanceof PostConditionReadError ||
                 (!(error instanceof PostConditionScriptError) &&
@@ -314,6 +338,7 @@ export async function waitForPostCondition(
                     remainingMs(timeout, startedAt) === 0)
             ) {
                 readError = boundedError(error)
+                readFailure = failure
             } else {
                 const unavailable = isUnavailableError(error)
                 return {
@@ -324,6 +349,7 @@ export async function waitForPostCondition(
                     checks,
                     retryable: unavailable,
                     error: boundedError(error),
+                    ...(failure ? { failure } : {}),
                 }
             }
         }
@@ -345,5 +371,6 @@ export async function waitForPostCondition(
         checks,
         retryable: true,
         ...(readError ? { error: readError } : timeout === 0 ? { error: '后置验证开始前 timeout 已用尽' } : {}),
+        ...(readFailure ? { failure: readFailure } : {}),
     }
 }

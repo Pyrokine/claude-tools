@@ -1,6 +1,12 @@
 import { ExpectedOperationError } from '../types/expected-errors.js'
-import { type ActionContext, assertActionActive } from './action-utils.js'
+import { type ActionContext, assertActionActive, assertActionConnection, waitForAction } from './action-utils.js'
 import type { LogManager } from './log-manager.js'
+
+interface PendingAttach {
+    operation: Promise<void>
+    waiters: Set<() => boolean>
+    mayOwnNative: boolean
+}
 
 interface KeyboardFocusLease {
     id: string
@@ -69,7 +75,7 @@ export class DebuggerManager {
         Array<{ id: number; frameId: string; isDefault: boolean; sessionId?: string }>
     >()
 
-    private pendingAttach = new Map<number, Promise<void>>()
+    private pendingAttach = new Map<number, PendingAttach>()
     /** 子会话记录父 session，父会话断开时移除整条后代链 */
     private frameSessions = new Map<number, Map<string, string | undefined>>()
     /** cleanup epoch per tab：每次 cleanupTab 自增,attach Promise 完成时比对,避免与并发 cleanup 之间的状态漂移 */
@@ -118,7 +124,7 @@ export class DebuggerManager {
         if (!owner) {
             throw keyboardFocusError('KEYBOARD_FOCUS_OWNER_REQUIRED', '原生按键准备缺少请求来源')
         }
-        await this.ensureAttached(tabId)
+        await this.ensureAttached(tabId, context)
         assertActionActive(context)
         const current = this.keyboardFocusLeases.get(tabId)
         if (current && current.state !== 'released') {
@@ -327,10 +333,11 @@ export class DebuggerManager {
         return this.executionContexts.get(tabId) ?? []
     }
 
-    async getFrameSessions(tabId: number): Promise<chrome.debugger.DebuggerSession[]> {
-        await this.ensureAttached(tabId)
+    async getFrameSessions(tabId: number, context?: ActionContext): Promise<chrome.debugger.DebuggerSession[]> {
+        await this.ensureAttached(tabId, context)
         const targets: chrome.debugger.DebuggerSession[] = [{ tabId }]
         for (let index = 0; index < targets.length; ++index) {
+            assertActionActive(context)
             await chrome.debugger.sendCommand(targets[index]!, 'Target.setAutoAttach', {
                 autoAttach: true,
                 waitForDebuggerOnStart: false,
@@ -367,7 +374,10 @@ export class DebuggerManager {
 
         // 监听 debugger 断开（仅处理本实例 attach 过的 tab,避免与其他扩展冲突）
         chrome.debugger.onDetach.addListener((source, reason) => {
-            if (!source.tabId || !this.attachedTabs.has(source.tabId)) {
+            if (
+                !source.tabId ||
+                (!this.attachedTabs.has(source.tabId) && !this.pendingAttach.get(source.tabId)?.mayOwnNative)
+            ) {
                 return
             }
             this.cleanupTab(source.tabId)
@@ -452,76 +462,53 @@ export class DebuggerManager {
         })
     }
 
-    async ensureAttached(tabId: number): Promise<void> {
-        if (this.attachedTabs.has(tabId)) {
-            return
+    async ensureAttached(tabId: number, context?: ActionContext): Promise<void> {
+        const isActive = () => {
+            try {
+                assertActionConnection(context)
+                return true
+            } catch {
+                return false
+            }
         }
-
-        // 已有正在进行的 attach，等待它完成
-        const pending = this.pendingAttach.get(tabId)
-        if (pending) {
-            await pending
-            // 重新检查：pending 完成后 attach 可能已被 detach
-            if (!this.attachedTabs.has(tabId)) {
-                // fall through，重新尝试 attach
-            } else {
+        for (;;) {
+            assertActionConnection(context)
+            if (this.attachedTabs.has(tabId)) {
                 return
             }
-        }
-
-        if (this.debuggerBlocked.has(tabId)) {
-            const retryAfter = this.debuggerBlockedRetryAfter.get(tabId) ?? 0
-            if (Date.now() < retryAfter) {
-                throw new DebuggerBlockedError(tabId)
+            let pending = this.pendingAttach.get(tabId)
+            const joining = pending !== undefined
+            if (!pending) {
+                if (this.debuggerBlocked.has(tabId) && Date.now() < (this.debuggerBlockedRetryAfter.get(tabId) ?? 0)) {
+                    throw new DebuggerBlockedError(tabId)
+                }
+                const epoch = this.cleanupEpoch.get(tabId) ?? 0
+                const started: PendingAttach = {
+                    waiters: new Set(),
+                    mayOwnNative: true,
+                    operation: Promise.resolve()
+                        .then(() => this.attach(tabId, started, epoch))
+                        .finally(() => {
+                            if (this.pendingAttach.get(tabId) === started) {
+                                this.pendingAttach.delete(tabId)
+                            }
+                        }),
+                }
+                this.pendingAttach.set(tabId, started)
+                pending = started
             }
-        }
-
-        // 错误转换嵌入到 promise chain 中，确保所有 awaiter（包括并发场景下走 line 104
-        // `await pending` 路径的第二个 caller）拿到的都是 DebuggerBlockedError 类型
-        const myEpoch = this.cleanupEpoch.get(tabId) ?? 0
-        let freshSession = true
-        const attachPromise = chrome.debugger
-            .attach({ tabId }, '1.3')
-            .catch(async (err: unknown) => {
-                const msg = err instanceof Error ? err.message : String(err)
-                if (!msg.includes('Another debugger') && !msg.includes('already attached')) {
-                    throw err
+            pending.waiters.add(isActive)
+            try {
+                await waitForAction(pending.operation, context)
+                assertActionConnection(context)
+            } finally {
+                pending.waiters.delete(isActive)
+            }
+            if (!joining) {
+                if (context && !this.attachedTabs.has(tabId)) {
+                    throw new ExpectedOperationError('Debugger session changed during attachment', false)
                 }
-                freshSession = false
-                // 外部会话拒绝此只读命令，继续返回占用错误，不 detach 或接管
-                const proof = (await chrome.debugger
-                    .sendCommand({ tabId }, 'Runtime.getIsolateId')
-                    .catch(() => null)) as { id?: unknown } | null | undefined
-                if ((this.cleanupEpoch.get(tabId) ?? 0) !== myEpoch) {
-                    return
-                }
-                if (typeof proof?.id === 'string' && proof.id.trim().length > 0) {
-                    return
-                }
-                this.debuggerBlocked.add(tabId)
-                this.debuggerBlockedRetryAfter.set(tabId, Date.now() + 2000)
-                throw new DebuggerBlockedError(tabId)
-            })
-            .then(async () => {
-                // attach 成功但期间发生了 cleanup,丢弃成功结果（避免 onDetach 漏触发后 attachedTabs 漂移）
-                if ((this.cleanupEpoch.get(tabId) ?? 0) !== myEpoch) {
-                    return
-                }
-                this.attachedTabs.add(tabId)
-                this.debuggerBlocked.delete(tabId)
-                this.debuggerBlockedRetryAfter.delete(tabId)
-                await chrome.debugger.sendCommand({ tabId }, 'Page.enable')
-                if (freshSession && (this.cleanupEpoch.get(tabId) ?? 0) === myEpoch) {
-                    this.focusStates.set(tabId, false)
-                }
-            })
-
-        this.pendingAttach.set(tabId, attachPromise)
-        try {
-            await attachPromise
-        } finally {
-            if (this.pendingAttach.get(tabId) === attachPromise) {
-                this.pendingAttach.delete(tabId)
+                return
             }
         }
     }
@@ -539,7 +526,67 @@ export class DebuggerManager {
         this.debuggerBlockedRetryAfter.delete(tabId)
         this.executionContexts.delete(tabId)
         this.frameSessions.delete(tabId)
-        this.pendingAttach.delete(tabId)
+        if (!this.pendingAttach.get(tabId)?.mayOwnNative) {
+            this.pendingAttach.delete(tabId)
+        }
+    }
+
+    private async attach(tabId: number, pending: PendingAttach, epoch: number): Promise<void> {
+        const active = () =>
+            (this.cleanupEpoch.get(tabId) ?? 0) === epoch && [...pending.waiters].some((isActive) => isActive())
+        if (!active()) {
+            return
+        }
+        let freshSession = false
+        try {
+            try {
+                await chrome.debugger.attach({ tabId }, '1.3')
+                freshSession = true
+            } catch (error) {
+                pending.mayOwnNative = false
+                const message = error instanceof Error ? error.message : String(error)
+                if (!message.includes('Another debugger') && !message.includes('already attached')) {
+                    throw error
+                }
+                if (!active()) {
+                    return
+                }
+                // Chrome 只向本 Extension 已有的会话发送此只读查询
+                const proof = (await chrome.debugger.sendCommand({ tabId }, 'Page.getFrameTree').catch(() => null)) as
+                    { frameTree?: { frame?: { id?: unknown } } } | null | undefined
+                if (!active()) {
+                    return
+                }
+                const frameId = proof?.frameTree?.frame?.id
+                if (typeof frameId !== 'string' || frameId.trim().length === 0) {
+                    this.debuggerBlocked.add(tabId)
+                    this.debuggerBlockedRetryAfter.set(tabId, Date.now() + 2000)
+                    throw new DebuggerBlockedError(tabId)
+                }
+            }
+            if (!active()) {
+                return
+            }
+            await chrome.debugger.sendCommand({ tabId }, 'Page.enable')
+            if (!active()) {
+                return
+            }
+            this.attachedTabs.add(tabId)
+            this.debuggerBlocked.delete(tabId)
+            this.debuggerBlockedRetryAfter.delete(tabId)
+            if (freshSession) {
+                this.focusStates.set(tabId, false)
+            }
+        } finally {
+            if (freshSession && !this.attachedTabs.has(tabId)) {
+                // 待完成的 attach 仍占用本页，清理结束后才允许新 attach
+                try {
+                    await chrome.debugger.detach({ tabId })
+                } catch (error) {
+                    console.warn('[MCP] Debugger attachment cleanup failed:', tabId, error)
+                }
+            }
+        }
     }
 
     private async waitForKeyboardCleanup<T>(operation: Promise<T>): Promise<T> {

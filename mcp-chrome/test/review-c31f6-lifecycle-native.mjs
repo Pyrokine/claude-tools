@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { AsyncLocalStorage, createHook } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
-import { getEventListeners, once } from 'node:events'
+import { getEventListeners } from 'node:events'
 import fs from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -75,8 +76,25 @@ const chrome = spawn(
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] }
 )
+let chromeClosed = false
+let chromeError
+const chromeDone = new Promise((resolve) =>
+    chrome.once('close', () => {
+        chromeClosed = true
+        resolve(undefined)
+    })
+)
+chrome.once('error', (error) => {
+    chromeError = error
+})
 const log = fs.createWriteStream(path.join(work, 'chrome.log'), { mode: 0o600 })
-chrome.stderr.pipe(log)
+const logDone = finished(log)
+void logDone.catch(() => {})
+if (chrome.stderr) {
+    chrome.stderr.pipe(log)
+} else {
+    log.end()
+}
 const unified = getUnifiedSession()
 const session = getSession()
 const requestObservations = new AsyncLocalStorage()
@@ -282,6 +300,12 @@ function instrument() {
 try {
     let port
     await until(() => {
+        if (chromeError) {
+            throw chromeError
+        }
+        if (chrome.exitCode !== null || chrome.signalCode !== null) {
+            throw new Error(`Chrome exited before startup: code=${chrome.exitCode}, signal=${chrome.signalCode}`)
+        }
         try {
             port = Number(
                 fs.readFileSync(path.join(work, 'profile/DevToolsActivePort'), { encoding: 'utf8' }).split('\n')[0]
@@ -1113,6 +1137,10 @@ try {
         completed(entry.body, 'unavailable')
         assert.ok(!active.isConnected)
     })
+    assert.ok(
+        result.checks.length > 0,
+        `No lifecycle cases matched C31F6_LIFECYCLE_FILTER=${process.env.C31F6_LIFECYCLE_FILTER ?? ''}`
+    )
     result.status = result.checks.every((check) => check.status === 'PASS') ? 'PASS' : 'FAIL'
 } catch (error) {
     result.status = 'FAIL'
@@ -1120,20 +1148,69 @@ try {
     result.stack = error.stack
 } finally {
     restoreNow?.()
-    await client?.close()
-    await server?.close()
-    observer?.close()
-    await session.close()
-    const exited = once(chrome, 'exit')
-    chrome.kill('SIGTERM')
-    await exited
-    http.closeAllConnections()
-    await new Promise((resolve) => http.close(resolve))
+    const bounded = async (resource, operation, timeout = 3000) => {
+        let timer
+        try {
+            return await Promise.race([
+                Promise.resolve().then(operation),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`${resource} cleanup timed out`)), timeout)
+                }),
+            ])
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+    result.cleanupErrors = []
+    const cleanup = async (resource, operation) => {
+        try {
+            await bounded(resource, operation)
+        } catch (error) {
+            result.cleanupErrors.push({ resource, error: String(error) })
+        }
+    }
+    await cleanup('client', () => client?.close())
+    await cleanup('server', () => server?.close())
+    await cleanup('observer', () => observer?.close())
+    await cleanup('session', () => session.close())
+    await cleanup('chrome', async () => {
+        if (!chromeClosed && chrome.pid && chrome.exitCode === null && chrome.signalCode === null) {
+            chrome.kill('SIGTERM')
+        }
+        if (!chromeClosed) {
+            await bounded('Chrome SIGTERM', () => chromeDone, 1000).catch(() => {})
+        }
+        if (!chromeClosed && chrome.pid && chrome.exitCode === null && chrome.signalCode === null) {
+            chrome.kill('SIGKILL')
+        }
+        if (!chromeClosed) {
+            await bounded('Chrome close', () => chromeDone, 1500)
+        }
+    })
+    await cleanup('http', () => {
+        http.closeAllConnections()
+        return new Promise((resolve, reject) => http.close((error) => (error ? reject(error) : resolve(undefined))))
+    })
+    await cleanup('log', () => logDone)
+    const profile = path.join(work, 'profile')
+    await cleanup('profile', () => {
+        if (!chromeClosed) {
+            throw new Error('Chrome is still open; its profile was retained')
+        }
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
     timerHook.disable()
     result.resources = {
         chromeExited: chrome.exitCode !== null || chrome.signalCode !== null,
+        chromeClosed,
+        httpListening: http.listening,
+        logClosed: log.closed,
+        profileExists: fs.existsSync(profile),
         observerCallbacks: observer?.callbacks.size,
         serverCallbacks: active?.callbacks.size,
+    }
+    if (result.cleanupErrors.length) {
+        result.status = 'FAIL'
     }
     fs.writeFileSync(
         output,

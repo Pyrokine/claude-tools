@@ -10,20 +10,18 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { stat } from 'fs/promises'
 import { z } from 'zod'
 import {
-    CWD_PATH_PREFIX,
     DEFAULT_TIMEOUT,
     formatErrorResponse,
     formatResponse,
     getSession,
     getUnifiedSession,
     resolveScopedOutputPath,
-    TMP_PATH_PREFIX,
     writePrivateFile,
 } from '../core/index.js'
 import { browserEventResponse } from './browser-event-output.js'
-import { sanitizeUrlRecord, sanitizeUrlRecords } from './network-sanitizer.js'
+import { sanitizeUrlRecord, sanitizeUrlRecords, sanitizeUrlsInText } from './network-sanitizer.js'
 import { withPageContext } from './page-context.js'
-import { pageTargetIdSchema, resolvePageTargetId } from './schema.js'
+import { pageTargetIdSchema, resolvePageTargetId, scopedPathDescription } from './schema.js'
 
 /**
  * logs 参数 schema
@@ -36,10 +34,7 @@ const logsSchema = z.object({
     urlPattern: z.string().optional().describe('URL 模式过滤（network），支持通配符'),
     limit: z.number().int().positive().max(1000).optional().describe('最大返回条数，1 至 1000'),
     clear: z.boolean().optional().describe('获取后清除日志'),
-    output: z
-        .string()
-        .optional()
-        .describe(`输出文件路径，相对路径默认写入 ${TMP_PATH_PREFIX}，持久化到仓库请显式写 ${CWD_PATH_PREFIX}`),
+    output: z.string().optional().describe(`输出文件路径；${scopedPathDescription}，以响应返回的路径为准`),
     targetId: pageTargetIdSchema.describe('目标页面 ID（Extension 或 CDP），优先于默认操作目标'),
     tabId: pageTargetIdSchema.describe('旧版目标 Tab ID，与 targetId 相同语义，保留兼容'),
 })
@@ -87,9 +82,15 @@ export function boundInlineNetworkRequest<T extends { url: string }>(
     return {
         ...sanitized,
         url: sanitized.url.slice(0, INLINE_NETWORK_URL_MAX_LENGTH),
-        urlLength: request.url.length,
+        urlLength: sanitized.urlOriginalLength ?? request.url.length,
         urlTruncated: true,
     }
+}
+
+function boundInlineNetworkSummary(logs: unknown): unknown {
+    return Array.isArray(logs)
+        ? logs.map((entry) => (typeof entry?.url === 'string' ? boundInlineNetworkRequest(entry) : entry))
+        : logs
 }
 
 function latestItems<T>(items: T[], limit: number): T[] {
@@ -177,7 +178,11 @@ async function handleLogs(
                 signal,
                 deadline
             )
-            return await browserEventResponse(result, args.output, assertActive)
+            const networkSummary = args.type === 'network' && (args.view ?? 'summary') === 'summary'
+            if (networkSummary && !args.output) {
+                result.logs = boundInlineNetworkSummary(result.logs)
+            }
+            return await browserEventResponse(result, args.output, assertActive, networkSummary)
         }
 
         return await withPageContext(
@@ -279,7 +284,6 @@ async function handleLogs(
                             })
                         }
 
-                        requests = sanitizeUrlRecords(requests)
                         const events = unifiedSession.hasBrowserEventObservation()
                             ? await unifiedSession.browserEvents('read', {
                                   type: 'network',
@@ -297,12 +301,13 @@ async function handleLogs(
                             const written = await writeLogsOutput(
                                 args.output,
                                 'network',
-                                selectedRequests,
+                                sanitizeUrlRecords(selectedRequests),
                                 {
                                     sample_kind: kind,
                                     limit_applied: hasExplicitLimit ? responseLimit : null,
                                     total_buffered: requests.length,
-                                    urlPattern: args.urlPattern,
+                                    urlPattern:
+                                        args.urlPattern === undefined ? undefined : sanitizeUrlsInText(args.urlPattern),
                                     mode,
                                 },
                                 assertActive
@@ -324,7 +329,7 @@ async function handleLogs(
                             success: true,
                             type: 'network',
                             requests: selectedRequests.map(boundInlineNetworkRequest),
-                            eventReferences: events.logs,
+                            eventReferences: boundInlineNetworkSummary(events.logs),
                             dropped: events.dropped,
                             evicted: events.evicted,
                             count: selectedRequests.length,

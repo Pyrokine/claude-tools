@@ -56,8 +56,8 @@ const browseSchema = z.object({
         .string()
         .optional()
         .describe(
-            '目标 ID（attach/close），从 list 结果中获取。close 必填，只关闭该页面。' +
-                'Extension 模式为数字 Tab ID，CDP 模式为 WebSocket target ID，仅在当前 mode 下有效'
+            '目标 ID（attach/open/back/forward/refresh/close），从 list 结果中获取。attach 和 close 必填；' +
+                '导航动作省略时使用默认目标。Extension 使用数字 Tab ID，CDP 使用 CDP target ID，仅在当前模式下有效'
         ),
     details: z
         .enum(['summary', 'full'])
@@ -291,14 +291,8 @@ async function handleBrowse(
                 const selectedIds = new Set(selected.map((tab) => tab.targetId))
                 const detail = args.details ?? 'summary'
                 const targets = selected.map((tab) => {
-                    const { favIconUrl, ...native } = tab
-                    const favicon = favIconUrl?.startsWith('data:')
-                        ? { favIconInline: true }
-                        : favIconUrl !== undefined
-                          ? { favIconUrl }
-                          : {}
                     if (detail === 'full') {
-                        return { ...native, ...favicon }
+                        return tab
                     }
                     return {
                         targetId: tab.targetId,

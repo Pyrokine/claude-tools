@@ -22,6 +22,9 @@ interface ManagedTabSnapshot {
     tabs: ManagedTabRecord[]
 }
 
+type WaitForRead = <T>(operation: Promise<T>) => Promise<T>
+const waitWithoutDeadline: WaitForRead = (operation) => operation
+
 let mcpTabGroupId: number | null = null
 let mcpWindowId: number | null = null
 let storageUpdate: Promise<void> = Promise.resolve()
@@ -82,22 +85,26 @@ async function commitManagedTabs(
 
 async function updateManagedTabs(
     update: (tabs: Map<number, ManagedTabRecord>) => Promise<boolean> | boolean,
-    assertActive?: () => void
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline,
+    beforeCommit?: () => Promise<void>
 ): Promise<void> {
-    const operation = storageUpdate
-        .catch(() => {})
-        .then(async () => {
-            assertActive?.()
-            await restoreManagedTabs()
-            assertActive?.()
-            const next = new Map(
-                [...managedTabs].map(([id, record]) => [id, { ...record, metadata: { ...record.metadata } }])
-            )
-            if (await update(next)) {
-                await commitManagedTabs(next, generation, assertActive)
+    const previous = storageUpdate
+    const operation = waitForRead(previous).then(async () => {
+        assertActive?.()
+        await restoreManagedTabs()
+        assertActive?.()
+        const next = new Map(
+            [...managedTabs].map(([id, record]) => [id, { ...record, metadata: { ...record.metadata } }])
+        )
+        if (await update(next)) {
+            if (beforeCommit) {
+                await beforeCommit()
             }
-        })
-    storageUpdate = operation
+            await commitManagedTabs(next, generation, assertActive)
+        }
+    })
+    storageUpdate = Promise.allSettled([previous, operation]).then(() => {})
     await operation
 }
 
@@ -139,29 +146,36 @@ export async function markManagedTab(
 export async function updateManagedTabMetadata(
     tabId: number,
     updates: { taskHint?: string | null; note?: string | null },
-    assertActive?: () => void
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline,
+    beforeCommit?: () => Promise<void>
 ): Promise<PageMetadata> {
-    await updateManagedTabs(async (tabs) => {
-        const previous = tabs.get(tabId)
-        const { origin, ...metadata } = getManagedTabMetadata(tabId)
-        for (const field of ['taskHint', 'note'] as const) {
-            if (updates[field] === null) {
-                delete metadata[field]
-            } else if (updates[field] !== undefined) {
-                metadata[field] = updates[field]
+    await updateManagedTabs(
+        async (tabs) => {
+            const previous = tabs.get(tabId)
+            const { origin, ...metadata } = getManagedTabMetadata(tabId)
+            for (const field of ['taskHint', 'note'] as const) {
+                if (updates[field] === null) {
+                    delete metadata[field]
+                } else if (updates[field] !== undefined) {
+                    metadata[field] = updates[field]
+                }
             }
-        }
-        metadata.lastUsedAt = new Date().toISOString()
-        tabs.set(tabId, {
-            ...previous,
-            tabId,
-            documentId: previous?.documentId ?? (await documentIdForTab(tabId)),
-            managed: previous?.managed ?? false,
-            origin,
-            metadata,
-        })
-        return true
-    }, assertActive)
+            metadata.lastUsedAt = new Date().toISOString()
+            tabs.set(tabId, {
+                ...previous,
+                tabId,
+                documentId: previous?.documentId ?? (await waitForRead(documentIdForTab(tabId))),
+                managed: previous?.managed ?? false,
+                origin,
+                metadata,
+            })
+            return true
+        },
+        assertActive,
+        waitForRead,
+        beforeCommit
+    )
     return getManagedTabMetadata(tabId)
 }
 
@@ -170,94 +184,117 @@ export async function setManagedTabGroup(
     groupId: number,
     windowId: number,
     serverInstanceId?: string | null,
-    previousOwnerId?: string | null
+    previousOwnerId?: string | null,
+    assertActive?: () => void,
+    isOwnerConnected?: (ownerId: string) => boolean,
+    waitForRead?: WaitForRead
 ): Promise<boolean> {
     let assigned = false
-    await updateManagedTabs((tabs) => {
-        const record = tabs.get(tabId)
-        if (!record?.managed || record.origin !== 'created') {
-            return false
-        }
-        if (
-            previousOwnerId !== undefined &&
-            (record.trustedGroupId !== groupId ||
-                record.trustedWindowId !== windowId ||
-                (record.groupOwnerId ?? null) !== previousOwnerId)
-        ) {
-            return false
-        }
-        const member = [...tabs.values()].find(
-            (owner) => owner.tabId !== tabId && owner.trustedGroupId === groupId && owner.trustedWindowId === windowId
-        )
-        const groupOwnerId = serverInstanceId ?? member?.groupOwnerId
-        record.trustedGroupId = groupId
-        record.trustedWindowId = windowId
-        for (const owner of tabs.values()) {
-            if (owner.trustedGroupId === groupId && owner.trustedWindowId === windowId) {
-                if (groupOwnerId === undefined) {
-                    delete owner.groupOwnerId
-                } else {
-                    owner.groupOwnerId = groupOwnerId
+    await updateManagedTabs(
+        (tabs) => {
+            const record = tabs.get(tabId)
+            if (!record?.managed || record.origin !== 'created') {
+                return false
+            }
+            if (
+                previousOwnerId !== undefined &&
+                (record.trustedGroupId !== groupId ||
+                    record.trustedWindowId !== windowId ||
+                    (record.groupOwnerId ?? null) !== previousOwnerId)
+            ) {
+                return false
+            }
+            const members = [...tabs.values()].filter(
+                (owner) => owner.trustedGroupId === groupId && owner.trustedWindowId === windowId
+            )
+            const liveOwner = members.find(
+                (owner) =>
+                    owner.groupOwnerId &&
+                    owner.groupOwnerId !== serverInstanceId &&
+                    isOwnerConnected?.(owner.groupOwnerId)
+            )?.groupOwnerId
+            if (liveOwner && previousOwnerId !== undefined) {
+                return false
+            }
+            const groupOwnerId = liveOwner ?? serverInstanceId ?? members[0]?.groupOwnerId
+            record.trustedGroupId = groupId
+            record.trustedWindowId = windowId
+            for (const owner of tabs.values()) {
+                if (owner.trustedGroupId === groupId && owner.trustedWindowId === windowId) {
+                    if (groupOwnerId === undefined) {
+                        delete owner.groupOwnerId
+                    } else {
+                        owner.groupOwnerId = groupOwnerId
+                    }
                 }
             }
-        }
-        assigned = true
-        return true
-    })
+            assigned = true
+            return true
+        },
+        assertActive,
+        waitForRead
+    )
     return assigned
 }
 
 /** Native membership, never a group title, establishes reusable automatic groups */
-export async function refreshManagedTabRelations(assertActive?: () => void): Promise<void> {
-    await updateManagedTabs(async (records) => {
-        const tabs = await chrome.tabs.query({})
-        const byId = new Map(tabs.map((tab) => [tab.id, tab]))
-        let changed = false
-        const invalidGroups = new Set<number>()
-        for (const record of records.values()) {
-            if (record.trustedGroupId === undefined) {
-                continue
+export async function refreshManagedTabRelations(
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline
+): Promise<void> {
+    await updateManagedTabs(
+        async (records) => {
+            const tabs = await waitForRead(chrome.tabs.query({}))
+            const byId = new Map(tabs.map((tab) => [tab.id, tab]))
+            let changed = false
+            const invalidGroups = new Set<number>()
+            for (const record of records.values()) {
+                if (record.trustedGroupId === undefined) {
+                    continue
+                }
+                const tab = byId.get(record.tabId)
+                if (!tab || tab.groupId !== record.trustedGroupId || tab.windowId !== record.trustedWindowId) {
+                    delete record.trustedGroupId
+                    delete record.trustedWindowId
+                    delete record.groupOwnerId
+                    changed = true
+                }
             }
-            const tab = byId.get(record.tabId)
-            if (!tab || tab.groupId !== record.trustedGroupId || tab.windowId !== record.trustedWindowId) {
-                delete record.trustedGroupId
-                delete record.trustedWindowId
-                delete record.groupOwnerId
-                changed = true
+            for (const record of records.values()) {
+                if (record.trustedGroupId === undefined) {
+                    continue
+                }
+                const members = tabs.filter((member) => member.groupId === record.trustedGroupId)
+                if (
+                    members.some((member) => {
+                        const owner = member.id === undefined ? undefined : records.get(member.id)
+                        return (
+                            !owner?.managed ||
+                            owner.origin !== 'created' ||
+                            owner.trustedGroupId !== record.trustedGroupId ||
+                            owner.trustedWindowId !== member.windowId
+                        )
+                    })
+                ) {
+                    invalidGroups.add(record.trustedGroupId)
+                }
             }
-        }
-        for (const record of records.values()) {
-            if (record.trustedGroupId === undefined) {
-                continue
+            for (const [id, record] of records) {
+                if (!byId.has(id)) {
+                    records.delete(id)
+                    changed = true
+                } else if (record.trustedGroupId !== undefined && invalidGroups.has(record.trustedGroupId)) {
+                    delete record.trustedGroupId
+                    delete record.trustedWindowId
+                    delete record.groupOwnerId
+                    changed = true
+                }
             }
-            const members = tabs.filter((member) => member.groupId === record.trustedGroupId)
-            if (
-                members.some((member) => {
-                    const owner = member.id === undefined ? undefined : records.get(member.id)
-                    return (
-                        !owner?.managed ||
-                        owner.origin !== 'created' ||
-                        owner.trustedGroupId !== record.trustedGroupId ||
-                        owner.trustedWindowId !== member.windowId
-                    )
-                })
-            ) {
-                invalidGroups.add(record.trustedGroupId)
-            }
-        }
-        for (const [id, record] of records) {
-            if (!byId.has(id)) {
-                records.delete(id)
-                changed = true
-            } else if (record.trustedGroupId !== undefined && invalidGroups.has(record.trustedGroupId)) {
-                delete record.trustedGroupId
-                delete record.trustedWindowId
-                delete record.groupOwnerId
-                changed = true
-            }
-        }
-        return changed
-    }, assertActive)
+            return changed
+        },
+        assertActive,
+        waitForRead
+    )
 }
 
 export async function unmarkManagedTab(tabId: number, assertActive?: () => void): Promise<void> {

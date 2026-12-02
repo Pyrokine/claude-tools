@@ -1,3 +1,4 @@
+import type { ScreenshotDocument } from '../../../src/core/browser-driver.js'
 import { installDomHelpers } from '../../../src/core/dom-helpers.js'
 import type { ElementInfo, ReadPageResult, ScreenshotResult } from '../types'
 import { ExpectedOperationError } from '../types/expected-errors'
@@ -26,6 +27,7 @@ import {
 import {
     type ActionContext,
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     assertReadableTab,
     assertScriptable,
@@ -59,7 +61,12 @@ import {
     performType,
 } from './page-scripts'
 import { readGrantDocumentId } from './read-grants'
-import { assertScreenshotBase64Budget, assertScreenshotBudget } from './screenshot-budget'
+import {
+    assertScreenshotBase64Budget,
+    assertScreenshotBudget,
+    assertScreenshotEncodedBudget,
+    maxPngTileHeight,
+} from './screenshot-budget'
 
 // 注入函数类型：chrome.scripting 在运行时通过 JSON 序列化传参，类型层用 unknown 兜底
 type InjectableFunc<R> = (...args: never[]) => R | Promise<R>
@@ -149,98 +156,138 @@ export class ContentHandler {
         return result
     }
 
+    async screenshotDocument(params: unknown, context: ActionContext): Promise<ScreenshotDocument> {
+        const p = ScreenshotSchema.parse(params) ?? {}
+        const tabId = await this.getManagedScriptableTabId(p.tabId, context, 'screenshot')
+        const document = await this.readScreenshotDocument(tabId, p.frameId, context)
+        if (p.frameDocumentId !== undefined && p.frameDocumentId !== document.frame) {
+            throw this.screenshotDocumentChanged(tabId)
+        }
+        return document
+    }
+
     async screenshot(params: unknown, context: ActionContext): Promise<ScreenshotResult> {
         const p = ScreenshotSchema.parse(params) ?? {}
         const tabId = await this.getManagedScriptableTabId(p.tabId, context, 'screenshot')
-        if (p.clip) {
-            assertScreenshotBudget(p.clip.width, p.clip.height, p.scale ?? 1)
-        } else {
+        const expectedDocument = p.document ?? (await this.readScreenshotDocument(tabId, p.frameId, context))
+        const assertDocument = async () => {
+            const current = await this.readScreenshotDocument(tabId, p.frameId, context)
+            if (current.root !== expectedDocument.root || current.frame !== expectedDocument.frame) {
+                throw this.screenshotDocumentChanged(tabId)
+            }
+        }
+        if (p.document) {
+            await assertDocument()
+        }
+        let clip = p.clip ? { ...p.clip, scale: p.scale ?? 1 } : undefined
+        if (clip) {
+            assertScreenshotBudget(clip.width, clip.height, clip.scale)
+        }
+        if (!clip || p.fullPage) {
             const dimensions = await chrome.scripting
                 .executeScript({
-                    target: { tabId, frameIds: [0] },
-                    func: (fullPage: boolean) => ({
-                        width: fullPage ? document.documentElement.scrollWidth : window.innerWidth,
-                        height: fullPage ? document.documentElement.scrollHeight : window.innerHeight,
-                    }),
+                    target: { tabId, documentIds: [expectedDocument.root] },
+                    func: (fullPage: boolean) => {
+                        const view = window.visualViewport
+                        const scaled = view && view.scale !== 1
+                        const viewportWidth = scaled ? view.width * view.scale : window.innerWidth
+                        const viewportHeight = scaled ? view.height * view.scale : window.innerHeight
+                        return {
+                            width: fullPage ? document.documentElement.scrollWidth : viewportWidth,
+                            height: fullPage ? document.documentElement.scrollHeight : viewportHeight,
+                            devicePixelRatio: window.devicePixelRatio,
+                        }
+                    },
                     args: [p.fullPage ?? false],
                 })
                 .catch((error: unknown) => {
+                    assertActionActive(context)
                     throw wrapInjectionError(error)
                 })
+            assertActionActive(context)
             const size = dimensions[0]?.result
             if (!size) {
                 throw new Error('screenshot: 无法读取页面尺寸，未执行截图')
             }
-            assertScreenshotBudget(size.width, size.height, p.fullPage ? (p.scale ?? 1) : 1)
+            const scale = p.fullPage ? (p.scale ?? 1) : 1
+            assertScreenshotBudget(size.width, size.height, scale * size.devicePixelRatio)
+            if (p.fullPage) {
+                clip = { x: 0, y: 0, width: size.width, height: size.height, scale }
+            }
+            await assertDocument()
         }
 
+        assertActionActive(context)
         try {
-            // 使用 debugger API 截图（不需要 tab 在前台）
-            await this.debuggerManager.ensureAttached(tabId)
+            await this.debuggerManager.ensureAttached(tabId, context)
         } catch (err) {
+            assertActionActive(context)
             if (err instanceof DebuggerBlockedError) {
-                return this.screenshotFallback(tabId, p)
+                return this.screenshotFallback(tabId, p, context, assertDocument)
             }
             throw err
         }
+        await assertDocument()
 
-        // hidden tab 下 Page.captureScreenshot 因 renderer pipeline 暂停会挂起超时
-        // 明确报错，不静默 timeout
-        const { result: visibility } = (await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
-            expression: 'document.visibilityState',
+        // Hidden tabs may not have a compositor frame for Page.captureScreenshot.
+        const { result } = (await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+            expression: `(() => {
+                const view = window.visualViewport;
+                const scaled = view && view.scale !== 1;
+                return { visibility: document.visibilityState, devicePixelRatio,
+                    viewportWidth: document.documentElement?.clientWidth || innerWidth,
+                    viewportHeight: document.documentElement?.clientHeight || innerHeight,
+                    captureWidth: scaled ? view.width * view.scale : innerWidth,
+                    captureHeight: scaled ? view.height * view.scale : innerHeight };
+            })()`,
             returnByValue: true,
-        })) as { result: { value: string } }
-        if (visibility?.value === 'hidden') {
+        })) as {
+            result?: {
+                value?: {
+                    visibility: string
+                    devicePixelRatio: number
+                    viewportWidth: number
+                    viewportHeight: number
+                    captureWidth: number
+                    captureHeight: number
+                }
+            }
+        }
+        await assertDocument()
+        const viewport = result?.value
+        if (!viewport) {
+            throw new Error('screenshot: 无法读取浏览器视口，未执行截图')
+        }
+        if (viewport.visibility === 'hidden') {
             throw structuredOperationError(
                 'HIDDEN_TAB_SCREENSHOT',
                 'screenshot 需要 tab 可见，当前 tab 处于 hidden 状态',
                 'Extension 截图依赖可见 renderer，请用 manage 的 activatePage 或 focusWindow 动作，' +
                     '也可在 CDP/headless 测试浏览器中截图',
-                { tabId, visibilityState: visibility.value }
+                { tabId, visibilityState: viewport.visibility }
             )
         }
 
-        if (p.fullPage) {
-            // 获取页面完整尺寸
-            const sizeExpr =
-                'JSON.stringify({' +
-                'width: document.documentElement.scrollWidth, ' +
-                'height: document.documentElement.scrollHeight, devicePixelRatio: window.devicePixelRatio})'
-            const { result: sizeResult } = (await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
-                expression: sizeExpr,
-                returnByValue: true,
-            })) as { result: { value: string } }
-            let width: number, height: number, devicePixelRatio: number
-            try {
-                ;({ width, height, devicePixelRatio } = JSON.parse(sizeResult.value))
-            } catch {
-                throw new Error('无法获取页面尺寸，document.documentElement 可能不可用')
+        const format = p.format ?? 'png'
+        if (clip) {
+            assertScreenshotBudget(clip.width, clip.height, clip.scale * viewport.devicePixelRatio)
+            if (clip.width > viewport.viewportWidth || clip.height > viewport.viewportHeight) {
+                const data = await this.captureScreenshotTiles(tabId, clip, viewport, p, context, assertDocument)
+                return { data, format }
             }
-
-            assertScreenshotBudget(width, height, (p.scale ?? 1) * devicePixelRatio)
-            const effectiveFormat = p.format || 'png'
-            const result = (await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
-                format: effectiveFormat,
-                ...(p.quality !== undefined && effectiveFormat !== 'png' ? { quality: p.quality } : {}),
-                clip: { x: 0, y: 0, width, height, scale: p.scale ?? 1 },
-                captureBeyondViewport: true,
-            })) as { data: string }
-            assertScreenshotBase64Budget(result.data)
-            return { data: result.data, format: effectiveFormat }
+        } else {
+            assertScreenshotBudget(viewport.captureWidth, viewport.captureHeight, viewport.devicePixelRatio)
         }
 
-        const effectiveFormat = p.format || 'png'
-        const result = (await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
-            format: effectiveFormat,
-            ...(p.quality !== undefined && effectiveFormat !== 'png' ? { quality: p.quality } : {}),
-            ...(p.clip ? { clip: { ...p.clip, scale: p.scale ?? 1 }, captureBeyondViewport: true } : {}),
+        assertActionActive(context)
+        const { data } = (await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
+            format,
+            ...(p.quality !== undefined && format !== 'png' ? { quality: p.quality } : {}),
+            ...(clip ? { clip, captureBeyondViewport: true } : {}),
         })) as { data: string }
-
-        assertScreenshotBase64Budget(result.data)
-        return {
-            data: result.data,
-            format: p.format || 'png',
-        }
+        await assertDocument()
+        assertScreenshotBase64Budget(data)
+        return { data, format }
     }
 
     async click(params: unknown, context: ActionContext): Promise<{ success: boolean }> {
@@ -808,6 +855,31 @@ export class ContentHandler {
         return data
     }
 
+    private async readScreenshotDocument(
+        tabId: number,
+        frameId: number | undefined,
+        context: ActionContext
+    ): Promise<ScreenshotDocument> {
+        assertActionActive(context)
+        const root = (await chrome.webNavigation.getFrame({ tabId, frameId: 0 }))?.documentId
+        assertActionActive(context)
+        const frame = frameId ? (await chrome.webNavigation.getFrame({ tabId, frameId }))?.documentId : undefined
+        assertActionActive(context)
+        if (!root || (frameId && !frame)) {
+            throw this.screenshotDocumentChanged(tabId)
+        }
+        return { root, ...(frame ? { frame } : {}) }
+    }
+
+    private screenshotDocumentChanged(tabId: number): ExpectedOperationError {
+        return structuredOperationError(
+            'SCREENSHOT_DOCUMENT_CHANGED',
+            '截图文档已变化或无法确认，未返回图像',
+            '重新读取页面和目标位置后再截图',
+            { tabId, retryable: false }
+        )
+    }
+
     private async assertReadableDocumentUnchanged(
         tabId: number,
         frameId: number | undefined,
@@ -891,8 +963,21 @@ export class ContentHandler {
         documentId?: string,
         requireResult: boolean | 'action' = false
     ): Promise<R> {
-        const context = { tabId, frameId: frameId ?? 0, documentId, phase: 'injection' }
-        const target = documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId ?? 0] }
+        await assertActionPage(actionContext, tabId)
+        let targetDocumentId = documentId
+        if (!targetDocumentId && actionContext.pageCondition) {
+            targetDocumentId = frameId
+                ? (await chrome.webNavigation.getFrame({ tabId, frameId }))?.documentId
+                : actionContext.pageCondition.documentId
+            await assertActionPage(actionContext, tabId)
+            if (!targetDocumentId) {
+                throw new ExpectedOperationError('ACTION_PRECONDITION_FAILED: 无法确认目标文档，未执行动作', false)
+            }
+        }
+        const context = { tabId, frameId: frameId ?? 0, documentId: targetDocumentId, phase: 'injection' }
+        const target = targetDocumentId
+            ? { tabId, documentIds: [targetDocumentId] }
+            : { tabId, frameIds: [frameId ?? 0] }
         const world = documentId ? 'ISOLATED' : 'MAIN'
         const setup = await chrome.scripting
             .executeScript({ target, world, func: installDomHelpers })
@@ -904,6 +989,7 @@ export class ContentHandler {
             throw wrapInjectionError(setupError?.message ?? 'DOM helper installation returned no result', context)
         }
         assertActionActive(actionContext)
+        await assertActionPage(actionContext, tabId)
         const results = await chrome.scripting
             .executeScript({
                 target,
@@ -963,8 +1049,88 @@ export class ContentHandler {
         return data as R
     }
 
+    private async captureScreenshotTiles(
+        tabId: number,
+        clip: { x: number; y: number; width: number; height: number; scale: number },
+        viewport: { viewportWidth: number; viewportHeight: number; devicePixelRatio: number },
+        { format = 'png', quality }: NonNullable<ScreenshotInput>,
+        context: ActionContext,
+        assertDocument: () => Promise<void>
+    ): Promise<string> {
+        const pixelScale = viewport.devicePixelRatio * clip.scale
+        const width = Math.max(1, Math.round(clip.width * pixelScale))
+        const height = Math.max(1, Math.round(clip.height * pixelScale))
+        // Stay within both the rendered viewport and the encoded byte limit for each temporary PNG.
+        const tileWidth = Math.min(width, Math.max(1, Math.floor(viewport.viewportWidth * pixelScale)))
+        const tileHeight = Math.min(
+            Math.max(1, Math.floor(viewport.viewportHeight * pixelScale)),
+            maxPngTileHeight(tileWidth)
+        )
+        const canvas = new OffscreenCanvas(width, height)
+        const draw = canvas.getContext('2d')
+        if (!draw) {
+            throw new ExpectedOperationError('screenshot: 无法创建图像合成画布')
+        }
+        for (let y = 0; y < height; y += tileHeight) {
+            for (let x = 0; x < width; x += tileWidth) {
+                assertActionActive(context)
+                const w = Math.min(tileWidth, width - x)
+                const h = Math.min(tileHeight, height - y)
+                const { data } = (await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
+                    format: 'png',
+                    clip: {
+                        x: clip.x + x / pixelScale,
+                        y: clip.y + y / pixelScale,
+                        width: w / pixelScale,
+                        height: h / pixelScale,
+                        scale: clip.scale,
+                    },
+                    captureBeyondViewport: true,
+                })) as { data: string }
+                await assertDocument()
+                assertScreenshotBase64Budget(data)
+                const binary = atob(data)
+                const bytes = new Uint8Array(binary.length)
+                for (let i = 0; i < binary.length; ++i) {
+                    bytes[i] = binary.charCodeAt(i)
+                }
+                const tile = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+                try {
+                    await assertDocument()
+                    if (tile.width !== w || tile.height !== h) {
+                        throw new ExpectedOperationError('screenshot: Chrome 返回的分区尺寸与请求不一致')
+                    }
+                    draw.drawImage(tile, x, y)
+                } finally {
+                    tile.close()
+                }
+            }
+        }
+        assertActionActive(context)
+        const type = `image/${format}`
+        const image = await canvas.convertToBlob({ type, quality: quality === undefined ? undefined : quality / 100 })
+        await assertDocument()
+        if (image.type !== type) {
+            throw new ExpectedOperationError(`screenshot: 浏览器无法编码 ${format} 图像`)
+        }
+        assertScreenshotEncodedBudget(image.size)
+        const buffer = await image.arrayBuffer()
+        await assertDocument()
+        const pixels = new Uint8Array(buffer)
+        const chunks = []
+        for (let i = 0; i < pixels.length; i += 8192) {
+            chunks.push(String.fromCharCode(...pixels.subarray(i, i + 8192)))
+        }
+        return btoa(chunks.join(''))
+    }
+
     /** debugger 被占用时通过 captureVisibleTab 截图（仅可视区域） */
-    private async screenshotFallback(tabId: number, p: ScreenshotInput): Promise<ScreenshotResult> {
+    private async screenshotFallback(
+        tabId: number,
+        p: NonNullable<ScreenshotInput>,
+        context: ActionContext,
+        assertDocument: () => Promise<void>
+    ): Promise<ScreenshotResult> {
         let changed = false
         let windowId: number | undefined
         const onActivated = (info: chrome.tabs.OnActivatedInfo) => {
@@ -975,6 +1141,7 @@ export class ContentHandler {
         chrome.tabs.onActivated.addListener(onActivated)
         try {
             const tab = await getExistingTab(tabId)
+            assertActionActive(context)
             windowId = tab.windowId
             if (!tab.active) {
                 throw structuredOperationError(
@@ -1018,13 +1185,18 @@ export class ContentHandler {
                     { tabId, fallback: 'captureVisibleTab', unsupported: 'format', format: p.format }
                 )
             }
-            const format = p?.format === 'jpeg' ? 'jpeg' : 'png'
+            const format = p.format === 'jpeg' ? 'jpeg' : 'png'
+            await assertDocument()
             const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
                 format,
-                quality: p?.quality,
+                quality: p.quality,
             })
+            assertActionActive(context)
             const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId })
-            if (changed || active?.id !== tabId || (await getExistingTab(tabId)).windowId !== tab.windowId) {
+            assertActionActive(context)
+            const currentTab = await getExistingTab(tabId)
+            await assertDocument()
+            if (changed || active?.id !== tabId || currentTab.windowId !== tab.windowId || !currentTab.active) {
                 throw structuredOperationError(
                     'SCREENSHOT_TARGET_CHANGED',
                     '活动页面在截图期间发生变化，已丢弃图像',

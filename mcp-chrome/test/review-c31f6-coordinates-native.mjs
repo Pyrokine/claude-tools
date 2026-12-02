@@ -3908,6 +3908,7 @@ try {
                             action === 'down-up'
                                 ? [{ type: 'mousedown', target: { css: '#pad' } }, { type: 'mouseup' }]
                                 : [{ type: 'mousemove', target: { css: '#pad' } }]
+                        entry.scrollBefore = await fixtureScript('window.scrollY')
                         const first = (await worker('coordinates.nativeInputs()')).length
                         entry.body = await call(sequence, { timeout: 1200 })
                         entry.inputs = (await worker('coordinates.nativeInputs()')).slice(first)
@@ -3915,9 +3916,10 @@ try {
                         entry.layout = await fixtureScript(
                             "(() => {const r=document.querySelector('#pad')" +
                                 '.getBoundingClientRect();return {rect:{x:r.x,' +
-                                'y:r.y,width:r.width,height:r.height},' +
+                                'y:r.y,width:r.width,height:r.height},scrollY:window.scrollY,' +
                                 'visibility:document.visibilityState}})()'
                         )
+                        assert.ok(entry.layout.scrollY > entry.scrollBefore)
                         await clear()
                         entry.oracle = await oracle({
                             x: entry.layout.rect.x + entry.layout.rect.width / 2,
@@ -3932,19 +3934,12 @@ try {
                             JSON.stringify(entry)
                         )
                         assert.equal(entry.layout.visibility, 'hidden')
-                        entry.scrollAtReturn = await fixtureScript('window.__c31f8Scroll')
-                        await until(async () => {
-                            const observation = await fixtureScript(
-                                '({scroll:window.__c31f8Scroll,raf:window.__c31f8RAF,visibility:document.visibilityState})'
-                            )
-                            entry.scrollObserved = observation.scroll
-                            entry.rafObserved = observation.raf
-                            entry.observedVisibility = observation.visibility
-                            return entry.scrollObserved.length > 0
-                        })
-                        assert.ok(entry.scrollObserved.every((event) => event.visibility === 'hidden'))
-                        assert.equal(entry.observedVisibility, 'hidden')
-                        assert.equal(entry.rafObserved, 0)
+                        // Hidden documents can defer native scroll callbacks until they become visible.
+                        entry.afterReference = await fixtureScript(
+                            '({scroll:window.__c31f8Scroll,raf:window.__c31f8RAF,visibility:document.visibilityState})'
+                        )
+                        assert.equal(entry.afterReference.visibility, 'hidden')
+                        assert.equal(entry.afterReference.raf, 0)
                         if (inputMode === 'precise') {
                             assert.equal(entry.body.error.code, 'NATIVE_INPUT_UNAVAILABLE')
                             assert.equal(entry.body.actionExecuted, false)
@@ -3976,6 +3971,7 @@ try {
             }
         }
     }
+    assert.ok(result.checks.length > 0, `No coordinate cases matched COORD_FILTER=${process.env.COORD_FILTER ?? ''}`)
     result.status = result.checks.every((c) => c.status === 'PASS') ? 'PASS' : 'FAIL'
 } catch (error) {
     result.status = 'ERROR'

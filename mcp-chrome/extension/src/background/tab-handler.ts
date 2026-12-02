@@ -30,7 +30,15 @@ import {
     WindowFocusSchema,
     WindowUpdateSchema,
 } from '../types/schemas'
-import { ActionContext, assertActionActive, assertManagedTab, tabToInfo } from './action-utils'
+import {
+    type ActionContext,
+    assertActionActive,
+    assertActionPage,
+    assertManagedTab,
+    tabToInfo,
+    waitForAction,
+    withActionLocks,
+} from './action-utils'
 import { NavigationHandler } from './navigation-handler'
 import { getExistingTab } from './page-revision'
 import {
@@ -119,10 +127,11 @@ function structuredOperationError(
     )
 }
 
-async function operationPreflight<T>(action: string, validate: () => Promise<T>): Promise<T> {
+async function operationPreflight<T>(action: string, validate: () => Promise<T>, context?: ActionContext): Promise<T> {
     try {
         return await validate()
     } catch (error) {
+        assertActionActive(context)
         throw structuredOperationError(
             error instanceof ExpectedOperationError ? 'INVALID_ARGUMENT' : 'PREFLIGHT_FAILED',
             error instanceof Error ? error.message : String(error),
@@ -130,6 +139,10 @@ async function operationPreflight<T>(action: string, validate: () => Promise<T>)
             { action, actionExecuted: false, actionStatus: 'not_started', failureStage: 'preflight' }
         )
     }
+}
+
+function isOwnerConnected(ownerId: string, context: ActionContext): boolean {
+    return context.isServerConnected?.(ownerId) ?? context.connectedServerInstanceIds?.includes(ownerId) ?? true
 }
 
 function isWorkGroupMember(tab: chrome.tabs.Tab, context: ActionContext): boolean {
@@ -142,7 +155,7 @@ function isWorkGroupMember(tab: chrome.tabs.Tab, context: ActionContext): boolea
         record.trustedWindowId === tab.windowId &&
         (!record.groupOwnerId ||
             record.groupOwnerId === context.serverInstanceId ||
-            context.connectedServerInstanceIds?.includes(record.groupOwnerId) === false)
+            !isOwnerConnected(record.groupOwnerId, context))
     )
 }
 
@@ -200,6 +213,8 @@ async function waitForWindowGeometry(
 }
 
 export class TabHandler {
+    private readonly workGroupLocks = new Map<number, Promise<void>>()
+
     constructor(private navigationHandler: NavigationHandler) {}
 
     async tabsList(params: unknown): Promise<TabInfo[]> {
@@ -240,23 +255,33 @@ export class TabHandler {
     }
 
     async tabsCreate(params: unknown, context: ActionContext): Promise<TabInfo> {
-        const { p, explicitGroup, windowId } = await operationPreflight('tabs_create', async () => {
-            const p = TabsCreateSchema.parse(params) ?? {}
-            if (p.groupId !== undefined && p.groupId < -1) {
-                throw new ExpectedOperationError('groupId 必须是 -1 或现有分组 ID，未创建页面')
-            }
-            if (p.pinned === true && p.groupId !== undefined && p.groupId >= 0) {
-                throw new ExpectedOperationError('pinned=true 与标签分组不兼容，未创建页面')
-            }
-            const explicitGroup =
-                p.groupId !== undefined && p.groupId >= 0 ? await chrome.tabGroups.get(p.groupId) : null
-            const opener = p.openerTabId !== undefined ? await getExistingTab(p.openerTabId) : null
-            const windowId = p.windowId ?? explicitGroup?.windowId ?? opener?.windowId
-            if ((explicitGroup && explicitGroup.windowId !== windowId) || (opener && opener.windowId !== windowId)) {
-                throw new ExpectedOperationError('windowId、groupId 或 openerTabId 不属于同一窗口，未创建页面')
-            }
-            return { p, explicitGroup, windowId }
-        })
+        const { p, explicitGroup, windowId } = await operationPreflight(
+            'tabs_create',
+            async () => {
+                const p = TabsCreateSchema.parse(params) ?? {}
+                if (p.groupId !== undefined && p.groupId < -1) {
+                    throw new ExpectedOperationError('groupId 必须是 -1 或现有分组 ID，未创建页面')
+                }
+                if (p.pinned === true && p.groupId !== undefined && p.groupId >= 0) {
+                    throw new ExpectedOperationError('pinned=true 与标签分组不兼容，未创建页面')
+                }
+                const explicitGroup =
+                    p.groupId !== undefined && p.groupId >= 0
+                        ? await waitForAction(chrome.tabGroups.get(p.groupId), context)
+                        : null
+                const opener =
+                    p.openerTabId !== undefined ? await waitForAction(getExistingTab(p.openerTabId), context) : null
+                const windowId = p.windowId ?? explicitGroup?.windowId ?? opener?.windowId
+                if (
+                    (explicitGroup && explicitGroup.windowId !== windowId) ||
+                    (opener && opener.windowId !== windowId)
+                ) {
+                    throw new ExpectedOperationError('windowId、groupId 或 openerTabId 不属于同一窗口，未创建页面')
+                }
+                return { p, explicitGroup, windowId }
+            },
+            context
+        )
         const createProps: chrome.tabs.CreateProperties = {
             url: p.waitUntil === 'networkidle' && p.url ? 'about:blank' : (p.url ?? 'about:blank'),
             active: p.active ?? false,
@@ -271,47 +296,62 @@ export class TabHandler {
             p.openerTabId === undefined &&
             p.index === undefined &&
             p.pinned !== true
-        await refreshManagedTabRelations(() => assertActionActive(context))
-        if (windowId !== undefined) {
-            createProps.windowId = windowId
-        } else {
-            const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] })
-            const normal = windows.filter((window) => window.type === 'normal' && window.id !== undefined)
-            const tabs = normal.flatMap((window) => window.tabs ?? [])
-            const groups = new Map<number, chrome.tabs.Tab[]>()
-            if (autoGroup) {
-                for (const tab of tabs) {
-                    if (tab.groupId >= 0) {
-                        const members = groups.get(tab.groupId) ?? []
-                        members.push(tab)
-                        groups.set(tab.groupId, members)
+        await operationPreflight(
+            'tabs_create',
+            async () => {
+                await refreshManagedTabRelations(
+                    () => assertActionActive(context),
+                    (read) => waitForAction(read, context)
+                )
+                if (windowId !== undefined) {
+                    createProps.windowId = windowId
+                    return
+                }
+                const windows = await waitForAction(
+                    chrome.windows.getAll({ populate: true, windowTypes: ['normal'] }),
+                    context
+                )
+                const normal = windows.filter((window) => window.type === 'normal' && window.id !== undefined)
+                const tabs = normal.flatMap((window) => window.tabs ?? [])
+                const groups = new Map<number, chrome.tabs.Tab[]>()
+                if (autoGroup) {
+                    for (const tab of tabs) {
+                        if (tab.groupId >= 0) {
+                            const members = groups.get(tab.groupId) ?? []
+                            members.push(tab)
+                            groups.set(tab.groupId, members)
+                        }
+                    }
+                    for (const [groupId, members] of groups) {
+                        if (members.some((tab) => !isWorkGroupMember(tab, context))) {
+                            groups.delete(groupId)
+                        }
                     }
                 }
-                for (const [groupId, members] of groups) {
-                    if (members.some((tab) => !isWorkGroupMember(tab, context))) {
-                        groups.delete(groupId)
-                    }
+                const source = tabs.find((tab) => tab.id === p.sourceTabId)
+                const preferredWindow = normal.find((window) => window.id === (source?.windowId ?? getMcpWindowId()))
+                const sourceGroup = source && groups.has(source.groupId) ? source.groupId : undefined
+                const ownedGroup = context.serverInstanceId
+                    ? [...groups].find(
+                          ([, members]) =>
+                              (!preferredWindow || members[0]?.windowId === preferredWindow.id) &&
+                              members.some(
+                                  (tab) => getManagedTabRecord(tab.id!)?.groupOwnerId === context.serverInstanceId
+                              )
+                      )?.[0]
+                    : undefined
+                effectiveGroupId = sourceGroup ?? ownedGroup ?? null
+                const groupedWindow =
+                    effectiveGroupId === null ? undefined : groups.get(effectiveGroupId)?.[0]?.windowId
+                const selected = normal.find((window) => window.id === groupedWindow) ?? preferredWindow ?? normal[0]
+                if (!selected) {
+                    throw new ExpectedOperationError('没有可用的普通 Chrome 窗口，未创建页面', false)
                 }
-            }
-            const source = tabs.find((tab) => tab.id === p.sourceTabId)
-            const preferredWindow = normal.find((window) => window.id === (source?.windowId ?? getMcpWindowId()))
-            const sourceGroup = source && groups.has(source.groupId) ? source.groupId : undefined
-            const ownedGroup = context.serverInstanceId
-                ? [...groups].find(
-                      ([, members]) =>
-                          (!preferredWindow || members[0]?.windowId === preferredWindow.id) &&
-                          members.some((tab) => getManagedTabRecord(tab.id!)?.groupOwnerId === context.serverInstanceId)
-                  )?.[0]
-                : undefined
-            effectiveGroupId = sourceGroup ?? ownedGroup ?? null
-            const groupedWindow = effectiveGroupId === null ? undefined : groups.get(effectiveGroupId)?.[0]?.windowId
-            const selected = normal.find((window) => window.id === groupedWindow) ?? preferredWindow ?? normal[0]
-            if (!selected) {
-                throw new ExpectedOperationError('没有可用的普通 Chrome 窗口，未创建页面', false)
-            }
-            createProps.windowId = selected.id
-            setMcpWindowId(selected.id!)
-        }
+                createProps.windowId = selected.id
+                setMcpWindowId(selected.id!)
+            },
+            context
+        )
         assertActionActive(context)
         const tab = await chrome.tabs.create(createProps).catch((error: unknown) => {
             throw structuredOperationError(
@@ -365,50 +405,88 @@ export class TabHandler {
             } else if (p.groupId === -1 && tab.groupId >= 0) {
                 await chrome.tabs.ungroup(tab.id)
             } else if (autoGroup) {
-                let assignedGroupId: number | undefined
-                // 默认分组仅用于显示，失败时页面仍受控，返回实际状态与提示
-                try {
-                    const groupId = await chrome.tabs.group({
-                        tabIds: [tab.id],
-                        ...(effectiveGroupId !== null
-                            ? { groupId: effectiveGroupId }
-                            : { createProperties: { windowId: tab.windowId } }),
-                    })
-                    assignedGroupId = groupId
-                    if (effectiveGroupId === null) {
-                        let purpose = p.taskHint?.trim()
-                        if (!purpose && p.url && URL.canParse(p.url)) {
-                            purpose = new URL(p.url).hostname
+                const assignGroup = async () => {
+                    if (effectiveGroupId !== null) {
+                        const members = await waitForAction(chrome.tabs.query({ groupId: effectiveGroupId }), context)
+                        if (
+                            !members.length ||
+                            members.some(
+                                (member) => member.windowId !== tab.windowId || !isWorkGroupMember(member, context)
+                            )
+                        ) {
+                            effectiveGroupId = null
                         }
-                        const characters = Array.from(purpose || '浏览')
-                        const shortPurpose =
-                            characters.slice(0, 12).join('').trimEnd() + (characters.length > 12 ? '…' : '')
-                        const baseTitle = `MCP · ${shortPurpose}`
-                        const titles = new Set(
-                            (await chrome.tabGroups.query({ windowId: tab.windowId })).map((group) => group.title)
-                        )
-                        let title = baseTitle
-                        for (let number = 2; titles.has(title); ++number) {
-                            title = `${baseTitle} ${number}`
-                        }
-                        assertActionActive(context, { ...progress, groupId })
-                        await chrome.tabGroups.update(groupId, {
-                            title,
-                            color: 'cyan',
-                            collapsed: false,
-                        })
                     }
-                    setMcpTabGroupId(groupId)
-                } catch (error) {
                     assertActionActive(context, progress)
-                    const message = `默认分组未完成：${error instanceof Error ? error.message : String(error)}`
-                    warnings.push(message)
-                    console.warn('[MCP]', message)
-                }
-                if (assignedGroupId !== undefined) {
+                    let groupId: number
+                    try {
+                        groupId = await chrome.tabs.group({
+                            tabIds: [tab.id!],
+                            ...(effectiveGroupId !== null
+                                ? { groupId: effectiveGroupId }
+                                : { createProperties: { windowId: tab.windowId } }),
+                        })
+                    } catch (error) {
+                        assertActionActive(context, progress)
+                        const message = `默认分组未完成：${error instanceof Error ? error.message : String(error)}`
+                        warnings.push(message)
+                        console.warn('[MCP]', message)
+                        return
+                    }
                     // noinspection JSUnusedAssignment -- Read by catch after the awaited operation fails
                     failureStage = 'storage'
-                    await setManagedTabGroup(tab.id, assignedGroupId, tab.windowId, context.serverInstanceId)
+                    await setManagedTabGroup(
+                        tab.id!,
+                        groupId,
+                        tab.windowId,
+                        context.serverInstanceId,
+                        undefined,
+                        undefined,
+                        (ownerId) => isOwnerConnected(ownerId, context)
+                    )
+                    const owner = getManagedTabRecord(tab.id!)?.groupOwnerId
+                    if (
+                        context.serverInstanceId &&
+                        owner &&
+                        owner !== context.serverInstanceId &&
+                        isOwnerConnected(owner, context)
+                    ) {
+                        throw new ExpectedOperationError('分组归属已变化，页面已创建并记录实际归属', false)
+                    }
+                    setMcpTabGroupId(groupId)
+                    if (effectiveGroupId === null) {
+                        try {
+                            let purpose = p.taskHint?.trim()
+                            if (!purpose && p.url && URL.canParse(p.url)) {
+                                purpose = new URL(p.url).hostname
+                            }
+                            const characters = Array.from(purpose || '浏览')
+                            const shortPurpose =
+                                characters.slice(0, 12).join('').trimEnd() + (characters.length > 12 ? '…' : '')
+                            const baseTitle = `MCP · ${shortPurpose}`
+                            const groups = await waitForAction(
+                                chrome.tabGroups.query({ windowId: tab.windowId }),
+                                context
+                            )
+                            const titles = new Set(groups.map((group) => group.title))
+                            let title = baseTitle
+                            for (let number = 2; titles.has(title); ++number) {
+                                title = `${baseTitle} ${number}`
+                            }
+                            assertActionActive(context, { ...progress, groupId })
+                            await chrome.tabGroups.update(groupId, { title, color: 'cyan', collapsed: false })
+                        } catch (error) {
+                            assertActionActive(context, { ...progress, groupId })
+                            const message = `默认分组未完成：${error instanceof Error ? error.message : String(error)}`
+                            warnings.push(message)
+                            console.warn('[MCP]', message)
+                        }
+                    }
+                }
+                if (effectiveGroupId === null) {
+                    await assignGroup()
+                } else {
+                    await this.withWorkGroup(effectiveGroupId, context, assignGroup)
                 }
             }
             // 等待页面加载
@@ -451,52 +529,67 @@ export class TabHandler {
         }
     }
 
-    async prepareWorkGroup(tabId: number, context: ActionContext, nativeTab?: chrome.tabs.Tab): Promise<void> {
-        const record = getManagedTabRecord(tabId)
-        if (!record?.managed || record.origin !== 'created' || record.trustedGroupId === undefined) {
+    async prepareWorkGroup(tabId: number, context: ActionContext): Promise<void> {
+        const groupId = getManagedTabRecord(tabId)?.trustedGroupId
+        if (groupId === undefined) {
             return
         }
-        const tab = nativeTab ?? (await getExistingTab(tabId))
-        if (!isWorkGroupMember(tab, context)) {
-            return
-        }
-        const bindOwner = context.serverInstanceId && record.groupOwnerId !== context.serverInstanceId
-        const frozen = 'frozen' in tab && tab.frozen === true
-        if (!bindOwner && !frozen) {
-            return
-        }
-        const members = await chrome.tabs.query({ groupId: tab.groupId })
-        if (!members.length || members.some((member) => !isWorkGroupMember(member, context))) {
-            return
-        }
-        assertActionActive(context)
-        if (
-            bindOwner &&
-            !(await setManagedTabGroup(
-                tabId,
-                tab.groupId,
-                tab.windowId,
-                context.serverInstanceId,
-                record.groupOwnerId ?? null
-            ))
-        ) {
-            return
-        }
-        if (frozen) {
-            const group = await chrome.tabGroups.get(tab.groupId)
-            if (group.collapsed) {
-                assertActionActive(context)
-                await chrome.tabGroups.update(tab.groupId, { collapsed: false })
+        await this.withWorkGroup(groupId, context, async () => {
+            const record = getManagedTabRecord(tabId)
+            const tab = await waitForAction(getExistingTab(tabId), context)
+            if (!record?.managed || record.trustedGroupId !== groupId || !isWorkGroupMember(tab, context)) {
+                return
             }
-        }
+            const bindOwner = context.serverInstanceId && record.groupOwnerId !== context.serverInstanceId
+            const frozen = 'frozen' in tab && tab.frozen === true
+            if (!bindOwner && !frozen) {
+                return
+            }
+            const members = await waitForAction(chrome.tabs.query({ groupId }), context)
+            if (!members.length || members.some((member) => !isWorkGroupMember(member, context))) {
+                return
+            }
+            assertActionActive(context)
+            if (
+                bindOwner &&
+                !(await setManagedTabGroup(
+                    tabId,
+                    groupId,
+                    tab.windowId,
+                    context.serverInstanceId,
+                    record.groupOwnerId ?? null,
+                    () => assertActionActive(context),
+                    (ownerId) => isOwnerConnected(ownerId, context),
+                    (read) => waitForAction(read, context)
+                ))
+            ) {
+                return
+            }
+            if (frozen) {
+                assertActionActive(context)
+                const group = await waitForAction(chrome.tabGroups.get(groupId), context)
+                if (group.collapsed) {
+                    assertActionActive(context)
+                    await chrome.tabGroups.update(groupId, { collapsed: false })
+                }
+            }
+        })
     }
 
     async tabsMetadata(params: unknown, context?: ActionContext): Promise<ReturnType<typeof getManagedTabMetadata>> {
         const { tabId, ...updates } = TabsMetadataSchema.parse(params)
-        await getExistingTab(tabId)
-        await refreshManagedTabRelations(() => assertActionActive(context))
-        assertActionActive(context)
-        return updateManagedTabMetadata(tabId, updates, () => assertActionActive(context))
+        const assertActive = () => assertActionActive(context)
+        const waitForRead = <T>(read: Promise<T>) => waitForAction(read, context)
+        await waitForRead(getExistingTab(tabId))
+        await refreshManagedTabRelations(assertActive, waitForRead)
+        assertActive()
+        return updateManagedTabMetadata(
+            tabId,
+            updates,
+            assertActive,
+            waitForRead,
+            context?.pageCondition ? () => assertActionPage(context, tabId) : undefined
+        )
     }
 
     async tabsUpdate(params: unknown, context: ActionContext): Promise<ManagedTabChangeResult> {
@@ -867,12 +960,12 @@ export class TabHandler {
                 groupId = TabGroupMoveSchema.parse(params).groupId
                 break
         }
-        const requested = await Promise.all(tabIds.map((id) => getExistingTab(id)))
+        const requested = await waitForAction(Promise.all(tabIds.map((id) => getExistingTab(id))), context)
         const groups = new Set(requested.map((tab) => tab.groupId).filter((id) => id >= 0))
         if (groupId !== undefined) {
             groups.add(groupId)
         }
-        const tabs = await chrome.tabs.query({})
+        const tabs = await waitForAction(chrome.tabs.query({}), context)
         const all = new Map(requested.map((tab) => [tab.id!, tab]))
         for (const tab of tabs) {
             if (groups.has(tab.groupId)) {
@@ -915,7 +1008,7 @@ export class TabHandler {
             throw new ExpectedOperationError('tabId 与 tabIds 必须提供且只能提供一个，未执行')
         }
         const tabIds = p.tabIds ?? [p.tabId!]
-        await chrome.tabGroups.get(groupId)
+        await waitForAction(chrome.tabGroups.get(groupId), context)
         return this.changeGroups(
             tabIds,
             context,
@@ -940,8 +1033,8 @@ export class TabHandler {
         if (Object.values(properties).every((value) => value === undefined)) {
             throw new ExpectedOperationError('updateGroup 需要 title、color 或 collapsed，未执行')
         }
-        const before = await chrome.tabGroups.get(groupId)
-        const tabsBefore = await chrome.tabs.query({ groupId })
+        const before = await waitForAction(chrome.tabGroups.get(groupId), context)
+        const tabsBefore = await waitForAction(chrome.tabs.query({ groupId }), context)
         assertActionActive(context)
         await chrome.tabGroups.update(groupId, properties)
         const after = await chrome.tabGroups.get(groupId)
@@ -958,8 +1051,8 @@ export class TabHandler {
 
     async tabGroupMove(params: unknown, context: ActionContext): Promise<ManagedGroupChangeResult> {
         const { groupId, ...properties } = TabGroupMoveSchema.parse(params)
-        await chrome.tabGroups.get(groupId)
-        const tabs = await chrome.tabs.query({ groupId })
+        await waitForAction(chrome.tabGroups.get(groupId), context)
+        const tabs = await waitForAction(chrome.tabs.query({ groupId }), context)
         return this.changeGroups(
             tabs.map((tab) => tab.id!),
             context,
@@ -970,6 +1063,10 @@ export class TabHandler {
             },
             groupId
         )
+    }
+
+    private withWorkGroup<T>(groupId: number, context: ActionContext, action: () => Promise<T>): Promise<T> {
+        return withActionLocks(this.workGroupLocks, [groupId], action, context)
     }
 
     private async changeGroups(
@@ -983,14 +1080,16 @@ export class TabHandler {
         if (!ids.length) {
             throw new ExpectedOperationError('分组没有可操作的页面，未执行')
         }
-        const tabs = await Promise.all(ids.map((id) => assertManagedTab(id, context, action)))
+        const readMembers = () =>
+            waitForAction(Promise.all(ids.map((id) => assertManagedTab(id, context, action))), context)
+        const tabs = await readMembers()
         const groupIds = new Set(tabs.map((tab) => tab.groupId).filter((id) => id >= 0))
         if (destinationGroupId !== undefined) {
             groupIds.add(destinationGroupId)
         }
-        const before = await this.groupInfos(groupIds)
+        const before = await waitForAction(this.groupInfos(groupIds), context)
         const tabsBefore = tabs.map((tab) => tabToInfo(tab))
-        const current = await Promise.all(ids.map((id) => assertManagedTab(id, context, action)))
+        const current = await readMembers()
         if (
             current.some((tab, index) => tab.groupId !== tabs[index]!.groupId || tab.windowId !== tabs[index]!.windowId)
         ) {

@@ -173,6 +173,7 @@ async function targetPointFixture(visibility = 'hidden') {
     });
     const findCalls = [];
     const session = {
+        assertRequestActive: () => {},
         find: async (...args) => {
             findCalls.push(args);
             return [{ refId: 'pad' }];
@@ -1340,7 +1341,10 @@ test('CDP console reads enable the Runtime domain before collecting events', asy
         readFile(new URL('../src/core/session.ts', import.meta.url), { encoding: 'utf8' }),
     ]);
     assert.match(logsSource, /await unifiedSession\.enableConsole\(\)\s*if \(mode === 'extension'\)/);
-    assert.match(sessionSource, /async consoleEnable\(\): Promise<void> \{\s*await this\.ensureRuntimeEnabled\(\)/);
+    assert.match(
+        sessionSource,
+        /async consoleEnable\(\): Promise<void> \{\s*this\.assertLogSessionReady\(this\.sessionId\)\s*await this\.ensureRuntimeEnabled\(\)/
+    );
     assert.match(sessionSource, /if \(!this\.isCurrentSessionEvent\(eventSessionId\)\) \{\s*return\s*}/);
 });
 
@@ -1607,7 +1611,7 @@ test('CH-06 DOM iframe identity does not depend on webNavigation frame ordering'
     assert.match(contentSource, /import \{ installFrameProbeListener } from '\.\.\/background\/page-scripts'/);
     assert.match(contentSource, /installFrameProbeListener\(\)/);
     assert.match(actionUtilsSource, /documentIds: \[frame\.documentId]/);
-    assert.match(actionUtilsSource, /verifiedFrameIds\.has/);
+    assert.match(actionUtilsSource, /sender\.documentId !== pending\.childDocuments\.get\(sender\.frameId\)/);
     assert.match(actionUtilsSource, /func: installFrameProbeListener/);
     assert.match(pageScriptsSource, /MCP_FRAME_PROBE/);
     assert.match(resolverSource, /selected\.frameId === null/);

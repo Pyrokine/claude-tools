@@ -18,24 +18,23 @@ import { z } from 'zod'
 import { installDomHelpers } from '../core/dom-helpers.js'
 import { ElementNotFoundError } from '../core/errors.js'
 import {
-    CWD_PATH_PREFIX,
     formatErrorResponse,
     formatResponse,
     getSession,
     getUnifiedSession,
     resolveScopedOutputPath,
     StructuredToolError,
-    TMP_PATH_PREFIX,
     writePrivateFile,
 } from '../core/index.js'
 import { DEFAULT_TIMEOUT, type Target } from '../core/types.js'
-import { remainingNavigationTimeout } from '../core/utils.js'
+import { remainingNavigationTimeout, writePrivateFiles } from '../core/utils.js'
 import { sanitizePageUrls, sanitizeUrlRecord, sanitizeUrlRecords } from './network-sanitizer.js'
 import { withPageContext } from './page-context.js'
 import {
     assertPngFileBudget,
     assertScreenshotBase64Budget,
     assertScreenshotBudget,
+    assertScreenshotDocument,
     comparePngImages,
     MAX_COMPARE_PIXELS,
     MAX_COMPARE_PNG_BYTES,
@@ -45,6 +44,7 @@ import {
     frameZodSchema,
     pageTargetIdSchema,
     resolvePageTargetId,
+    scopedPathDescription,
     targetToFindParams,
     targetZodSchema,
 } from './schema.js'
@@ -92,7 +92,7 @@ const extractSchema = z
             .optional()
             .describe(
                 '目标元素（attribute 必填；text/html 可选，省略则提取整个页面；text 对 HTML 使用 innerText，SVG/XML 使用 textContent；' +
-                    'screenshot 可选用于元素截图；state 可选用于返回目标子树；metadata 不需要）'
+                    'screenshot 可选，用于截取元素在容器和 frame 内的可见区域；state 可选用于返回目标子树；metadata 不需要）'
             ),
         maxChars: z.number().int().positive().optional().describe('text：最多返回的 UTF-16 字符数，省略时保留完整文本'),
         offset: z
@@ -130,13 +130,17 @@ const extractSchema = z
             })
             .optional()
             .describe('坐标区域截图（screenshot），单位为 CSS 像素'),
-        compareWith: z.string().optional().describe('截图对比基准 PNG 路径，遵循 output 相同的 tmp:/cwd: 路径规则'),
-        diffOutput: z.string().optional().describe('截图对比差异图输出路径，遵循 output 相同的 tmp:/cwd: 路径规则'),
+        compareWith: z.string().optional().describe(`截图对比基准 PNG 路径；${scopedPathDescription}`),
+        diffOutput: z
+            .string()
+            .optional()
+            .describe(`截图对比差异图输出路径；${scopedPathDescription}，以响应返回的路径为准`),
         output: z
             .string()
             .optional()
             .describe(
-                `输出文件路径（可选），相对路径默认写入 ${TMP_PATH_PREFIX}，持久化到仓库请显式写 ${CWD_PATH_PREFIX}，images=data 时作为输出目录路径`
+                `输出文件路径（可选）；${scopedPathDescription}，以响应返回的路径为准；` +
+                    '大型 state 或 domsnapshot 使用 output 保存完整提取结果，避免宿主截断内联响应；images=data 时作为输出目录路径'
             ),
         targetId: pageTargetIdSchema.describe('目标页面 ID（Extension 或 CDP），优先于默认操作目标'),
         tabId: pageTargetIdSchema.describe('旧版目标 Tab ID，与 targetId 相同语义，保留兼容'),
@@ -226,7 +230,15 @@ async function handleExtract(args: ExtractArgs, signal?: AbortSignal): Promise<E
                         }
                         const session = getSession()
 
-                        if (args.target && args.timeout !== undefined && (useExtension || args.type === 'screenshot')) {
+                        if (
+                            args.target &&
+                            args.timeout !== undefined &&
+                            (useExtension ||
+                                args.type === 'screenshot' ||
+                                (args.type === 'html' &&
+                                    args.images !== undefined &&
+                                    !('x' in args.target && 'y' in args.target)))
+                        ) {
                             await waitForTarget(
                                 unifiedSession,
                                 args.target,
@@ -397,6 +409,13 @@ async function handleScreenshotExtract(
     args: ExtractArgs
 ): Promise<ExtractToolResponse> {
     const remaining = (): number => remainingNavigationTimeout(deadline)
+    const document = await unifiedSession.getScreenshotDocument(remaining())
+    const assertDocument = async () => {
+        const current = await unifiedSession.getScreenshotDocument(remaining())
+        unifiedSession.assertRequestActive()
+        assertScreenshotDocument(document, current)
+    }
+    unifiedSession.assertRequestActive()
     let clip: { x: number; y: number; width: number; height: number } | undefined
     let clippedToVisibleArea = false
     if (args.target && !args.clip) {
@@ -459,26 +478,42 @@ async function handleScreenshotExtract(
                 const original = element.getBoundingClientRect();
                 let left = original.left, top = original.top, right = original.right, bottom = original.bottom;
                 const parentOf = (node) => node.assignedSlot || node.parentElement || node.getRootNode().host || null;
+                const hasRotation = (value) => {
+                    if (!value || value === 'none') return false;
+                    const parts = value.split(/\\s+/);
+                    return Number.parseFloat(parts.at(-1)) !== 0 &&
+                        !(parts.length === 4 && parts.slice(0, 3).every(part => Number(part) === 0));
+                };
                 let position = getComputedStyle(element).position;
                 let escaping = position === 'absolute' || position === 'fixed';
                 for (let parent = parentOf(element); parent; parent = parentOf(parent)) {
                     const style = getComputedStyle(parent);
                     if (escaping) {
                         const containing = style.transform !== 'none' || style.perspective !== 'none' ||
-                            style.filter !== 'none' || /(?:paint|layout|strict|content)/.test(style.contain) ||
+                            (([style.translate, style.rotate, style.scale].some(value => value && value !== 'none') ||
+                                /(?:^|,\\s*)(?:rotate|translate|scale)\\s*(?:,|$)/i.test(style.willChange)) &&
+                                !/^(?:inline(?: flow)?(?: list-item)?|contents|ruby(?:-[a-z-]+)?|table-column(?:-group)?)$/.test(style.display)) ||
+                            style.filter !== 'none' || /(?:^|,\\s*)transform\\s*(?:,|$)/.test(style.willChange) ||
+                            /(?:paint|layout|strict|content)/.test(style.contain) ||
                             (position === 'absolute' && style.position !== 'static');
                         if (!containing) continue;
                         escaping = false;
                     }
-                    const clipsHorizontally = /^(?:hidden|clip|scroll|auto)$/.test(style.overflowX);
-                    const clipsVertically = /^(?:hidden|clip|scroll|auto)$/.test(style.overflowY);
+                    const overflowApplies = !/^table-(?!(?:cell|caption)$)/.test(style.display);
+                    const clipsHorizontally = overflowApplies && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowX);
+                    const clipsVertically = overflowApplies && /^(?:hidden|clip|scroll|auto)$/.test(style.overflowY);
                     if (clipsHorizontally || clipsVertically) {
+                        if ((style.overflowX === 'clip' || style.overflowY === 'clip') && style.overflowClipMargin &&
+                            !/^(?:padding-box(?: 0px)?|0px)$/.test(style.overflowClipMargin)) {
+                            return { rect: { x: 0, y: 0, width: 0, height: 0 }, clipped: false,
+                                error: 'Overflow clip geometry is unavailable for this overflow clip margin' };
+                        }
                         for (let owner = parent; owner; owner = parentOf(owner)) {
                             const css = getComputedStyle(owner);
                             const matrix = new DOMMatrix(css.transform === 'none' ? undefined : css.transform);
                             if (!matrix.is2D || Math.abs(matrix.a - 1) > 1e-12 || Math.abs(matrix.d - 1) > 1e-12 ||
                                 Math.abs(matrix.b) > 1e-12 || Math.abs(matrix.c) > 1e-12 ||
-                                (css.rotate && css.rotate !== 'none' && Number.parseFloat(css.rotate) !== 0) ||
+                                hasRotation(css.rotate) ||
                                 (css.scale && css.scale !== 'none' &&
                                     css.scale.split(/\\s+/).some(value => Number(value) !== 1)) ||
                                 (Number.parseFloat(css.zoom) || 1) !== 1) {
@@ -533,34 +568,37 @@ async function handleScreenshotExtract(
         }
         clippedToVisibleArea = visible.clipped
         let rect = visible.rect
-        if (useExtension && args.frame !== undefined) {
-            const offset = unifiedSession.getFrameOffset()
-            if (!offset) {
+        if (args.frame !== undefined) {
+            const geometry = await unifiedSession.getFrameScreenshotGeometry(remaining(), rect)
+            if (!geometry) {
                 throw new StructuredToolError(
                     'FRAME_GEOMETRY_UNAVAILABLE',
-                    '无法将 frame 截图区域映射到根页面',
+                    '无法读取 frame 及其父容器的可见区域',
                     '重新读取 frame 文档和布局',
                     { actionExecuted: false, actionStatus: 'not_started' }
                 )
             }
-            rect = { ...rect, x: rect.x + offset.x, y: rect.y + offset.y }
-        }
-        if (!useExtension && args.frame !== undefined) {
-            const session = getSession()
-            const points = []
-            for (const x of [rect.x, rect.x + rect.width]) {
-                for (const y of [rect.y, rect.y + rect.height]) {
-                    points.push(await session.mapFramePoint({ x, y }, remainingNavigationTimeout(deadline)))
-                }
+            const { visibleClip: frameClip, offset, mappedRect } = geometry
+            if (mappedRect) {
+                rect = mappedRect
+            } else if (offset) {
+                rect = { ...rect, x: rect.x + offset.x, y: rect.y + offset.y }
             }
-            const left = Math.min(...points.map((point) => point.x))
-            const top = Math.min(...points.map((point) => point.y))
-            rect = {
-                x: left,
-                y: top,
-                width: Math.max(...points.map((point) => point.x)) - left,
-                height: Math.max(...points.map((point) => point.y)) - top,
+            const left = Math.max(rect.x, frameClip.x)
+            const top = Math.max(rect.y, frameClip.y)
+            const right = Math.min(rect.x + rect.width, frameClip.x + frameClip.width)
+            const bottom = Math.min(rect.y + rect.height, frameClip.y + frameClip.height)
+            if (right <= left || bottom <= top) {
+                throw new StructuredToolError(
+                    'ELEMENT_NOT_VISIBLE',
+                    '目标元素位于 frame 父容器的可见区域之外',
+                    '滚动目标容器使元素可见后再截图',
+                    { actionExecuted: false, actionStatus: 'not_started' }
+                )
             }
+            clippedToVisibleArea ||=
+                left !== rect.x || top !== rect.y || right !== rect.x + rect.width || bottom !== rect.y + rect.height
+            rect = { x: left, y: top, width: right - left, height: bottom - top }
         }
         const scrollOffset = await getPageScrollOffset(unifiedSession, remaining())
         clip = { x: rect.x + scrollOffset.x, y: rect.y + scrollOffset.y, width: rect.width, height: rect.height }
@@ -572,28 +610,31 @@ async function handleScreenshotExtract(
     if (clip) {
         assertScreenshotBudget(clip.width, clip.height, scale)
     }
-    const screenshot = await unifiedSession.screenshot({
-        fullPage,
-        scale: args.scale,
-        format: args.format,
-        quality: args.quality,
-        clip,
-    })
+    const screenshot = await unifiedSession.screenshot(
+        { fullPage, scale: args.scale, format: args.format, quality: args.quality, clip, document },
+        remaining()
+    )
+    unifiedSession.assertRequestActive()
     assertScreenshotBase64Budget(screenshot.data)
     const screenshotBuffer = Buffer.from(screenshot.data, 'base64')
-    const encodedDimensions = readImageDimensions(screenshotBuffer, screenshot.format)
-    const fallbackDimensions = encodedDimensions
-        ? undefined
-        : await getScreenshotFallbackDimensions(unifiedSession, clip, fullPage, scale, remaining())
-    const dimensions = encodedDimensions ?? fallbackDimensions
+    const dimensions = readImageDimensions(screenshotBuffer, screenshot.format)
+    if (!dimensions) {
+        throw new StructuredToolError(
+            'SCREENSHOT_DIMENSIONS_UNAVAILABLE',
+            '截图已采集，但无法读取图像的实际尺寸，未发布图像',
+            '确认浏览器支持所选截图格式后重新截图',
+            { actionExecuted: true, actionStatus: 'completed', failureStage: 'output' }
+        )
+    }
+    assertScreenshotBudget(dimensions.width, dimensions.height, 1, 'output')
     const metadata: Record<string, unknown> = {
         format: screenshot.format,
         ...(screenshot.degraded !== undefined ? { degraded: screenshot.degraded } : {}),
         ...(screenshot.fallback !== undefined ? { fallback: screenshot.fallback } : {}),
         ...(screenshot.limitations !== undefined ? { limitations: screenshot.limitations } : {}),
-        width: dimensions?.width,
-        height: dimensions?.height,
-        dimensionSource: dimensions?.source,
+        width: dimensions.width,
+        height: dimensions.height,
+        dimensionSource: 'encoded',
         scale,
         fullPage,
         clip,
@@ -602,13 +643,17 @@ async function handleScreenshotExtract(
         byteSize: screenshotBuffer.length,
         capabilities: screenshotCapabilities(),
     }
+    let diffBuffer: Buffer | undefined
     if (args.compareWith) {
         if (screenshot.format !== 'png') {
             throw new Error('screenshot compare 仅支持 png 格式')
         }
         const baselinePath = await resolveScopedOutputPath(args.compareWith, 'mcp-chrome')
+        unifiedSession.assertRequestActive()
         assertPngFileBudget((await stat(baselinePath.absolutePath)).size)
+        unifiedSession.assertRequestActive()
         const baseline = await readFile(baselinePath.absolutePath)
+        unifiedSession.assertRequestActive()
         assertPngFileBudget(baseline.length)
         const comparison = comparePngImages(baseline, screenshotBuffer)
         metadata.comparison = {
@@ -619,12 +664,55 @@ async function handleScreenshotExtract(
             height: comparison.height,
         }
         if (args.diffOutput) {
-            const diffPath = await writeOutputFile(args.diffOutput, comparison.diffPng)
-            metadata.comparison = { ...(metadata.comparison as Record<string, unknown>), diffOutput: diffPath }
+            diffBuffer = comparison.diffPng
         }
     }
+    const files: Array<{ path: string; data: Buffer }> = []
+    let diffPath: string | undefined
+    let outputPath: string | undefined
+    if (args.diffOutput && diffBuffer) {
+        diffPath = (await resolveScopedOutputPath(args.diffOutput, 'mcp-chrome')).absolutePath
+        files.push({ path: diffPath, data: diffBuffer })
+    }
     if (args.output) {
-        const outputPath = await writeOutputFile(args.output, screenshotBuffer)
+        outputPath = (await resolveScopedOutputPath(args.output, 'mcp-chrome')).absolutePath
+        files.push({ path: outputPath, data: screenshotBuffer })
+    }
+    const publishedOutputs: string[] = []
+    try {
+        if (files.length) {
+            await writePrivateFiles(
+                files,
+                () => unifiedSession.assertRequestActive(),
+                assertDocument,
+                (path) => publishedOutputs.push(path)
+            )
+        }
+        if (!outputPath) {
+            await assertDocument()
+        }
+    } catch (error) {
+        if (!publishedOutputs.length) {
+            throw error
+        }
+        const detail = JSON.parse(formatErrorResponse(error).content[0]!.text).error as {
+            code: string
+            message: string
+            suggestion?: string
+            context?: Record<string, unknown>
+        }
+        throw new StructuredToolError(detail.code, detail.message, detail.suggestion ?? '检查已发布的文件后重新截图', {
+            ...detail.context,
+            actionExecuted: true,
+            actionStatus: 'partial',
+            failureStage: 'output',
+            publishedOutputs,
+        })
+    }
+    if (diffPath) {
+        metadata.comparison = { ...(metadata.comparison as Record<string, unknown>), diffOutput: diffPath }
+    }
+    if (outputPath) {
         return formatResponse({ success: true, type: 'screenshot', output: outputPath, metadata })
     }
     return {
@@ -803,11 +891,22 @@ function invalidExtractTypeResponse(args: ExtractArgs): ExtractToolResponse {
 // ==================== HTML + 图片提取 ====================
 
 /** 写入文件前自动创建父目录，并收敛到受控范围 */
-async function writeOutputFile(path: string, data: string | Buffer, encoding?: BufferEncoding): Promise<string> {
+async function writeOutputFile(
+    path: string,
+    data: string | Buffer,
+    encoding?: BufferEncoding,
+    beforePublish?: () => Promise<void>
+): Promise<string> {
     const session = getUnifiedSession()
     session.assertRequestActive()
     const resolvedPath = await resolveScopedOutputPath(path, 'mcp-chrome')
-    await writePrivateFile(resolvedPath.absolutePath, data, encoding, () => session.assertRequestActive())
+    await writePrivateFile(
+        resolvedPath.absolutePath,
+        data,
+        encoding,
+        () => session.assertRequestActive(),
+        beforePublish
+    )
     return resolvedPath.absolutePath
 }
 
@@ -821,47 +920,6 @@ async function getPageScrollOffset(
     timeout: number | undefined
 ): Promise<PageScrollOffset> {
     return unifiedSession.getPageScrollOffset(timeout)
-}
-
-interface ImageDimensions {
-    width: number
-    height: number
-    source: 'encoded' | 'captureArea'
-}
-
-async function getScreenshotFallbackDimensions(
-    unifiedSession: ReturnType<typeof getUnifiedSession>,
-    clip: { x: number; y: number; width: number; height: number } | undefined,
-    fullPage: boolean,
-    scale: number,
-    timeout: number | undefined
-): Promise<ImageDimensions | undefined> {
-    if (clip) {
-        return {
-            width: Math.round(clip.width * scale),
-            height: Math.round(clip.height * scale),
-            source: 'captureArea',
-        }
-    }
-    try {
-        const size = await unifiedSession.evaluate<{ width: number; height: number }>(
-            fullPage
-                ? `(() => ({
-                      width: document.documentElement.scrollWidth,
-                      height: document.documentElement.scrollHeight,
-                  }))()`
-                : '(() => ({ width: window.innerWidth, height: window.innerHeight }))()',
-            undefined,
-            timeout
-        )
-        return {
-            width: Math.round(size.width * scale),
-            height: Math.round(size.height * scale),
-            source: 'captureArea',
-        }
-    } catch {
-        return undefined
-    }
 }
 
 function screenshotCapabilities(): Record<string, unknown> {
@@ -879,23 +937,21 @@ function screenshotCapabilities(): Record<string, unknown> {
     }
 }
 
-function readImageDimensions(buffer: Buffer, format: string, fallback?: ImageDimensions): ImageDimensions | undefined {
+function readImageDimensions(buffer: Buffer, format: string): { width: number; height: number } | undefined {
     try {
         if (format === 'png') {
-            return { ...readPngHeader(buffer), source: 'encoded' }
+            return readPngHeader(buffer)
         }
         if (format === 'jpeg') {
-            const size = readJpegDimensions(buffer)
-            return size ? { ...size, source: 'encoded' } : fallback
+            return readJpegDimensions(buffer)
         }
         if (format === 'webp') {
-            const size = readWebpDimensions(buffer)
-            return size ? { ...size, source: 'encoded' } : fallback
+            return readWebpDimensions(buffer)
         }
     } catch {
-        return fallback
+        return undefined
     }
-    return fallback
+    return undefined
 }
 
 function readJpegDimensions(buffer: Buffer): { width: number; height: number } | undefined {
@@ -936,7 +992,7 @@ function readJpegDimensions(buffer: Buffer): { width: number; height: number } |
 }
 
 function readWebpDimensions(buffer: Buffer): { width: number; height: number } | undefined {
-    if (buffer.length < 30 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WEBP') {
+    if (buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WEBP') {
         return undefined
     }
     let offset = 12
@@ -1018,6 +1074,8 @@ async function handleHtmlWithImages(
                 )
             }
             result = await unifiedSession.getHtmlWithImagesByRef(refId)
+        } else if ('x' in args.target && 'y' in args.target) {
+            result = await extractHtmlWithImagesCdp(session, args.target, args.timeout)
         } else {
             const matches = await unifiedSession.find(selector, text, xpath, args.timeout, semantic, nth, 'frame')
             if (matches.length === 0) {
@@ -1145,11 +1203,11 @@ async function extractHtmlWithImagesByTarget(
  */
 async function extractHtmlWithImagesCdp(
     session: ReturnType<typeof getSession>,
-    selector?: string,
+    target?: Target,
     timeout?: number
 ): Promise<{ html: string; images: ImageInfo[] }> {
-    if (selector) {
-        const locator = session.createLocator({ css: selector }, timeout !== undefined ? { timeout } : undefined)
+    if (target) {
+        const locator = session.createLocator(target, timeout !== undefined ? { timeout } : undefined)
         return locator.evaluateOn<{ html: string; images: ImageInfo[] }>(`function() {
             var html = this.outerHTML;
             var imgList = [];
@@ -1497,7 +1555,7 @@ async function extractText(session: ReturnType<typeof getSession>, target?: Targ
         return text ?? ''
     }
 
-    return session.evaluate<string>('document.body.innerText')
+    return session.getPageText()
 }
 
 /**
@@ -1716,7 +1774,9 @@ export function registerExtractTool(server: McpServer): void {
     server.registerTool(
         'extract',
         {
-            description: `提取页面内容：文本、HTML（可附带图片）、iframe HTML、属性、截图、状态、页面元信息`,
+            description:
+                '提取页面内容：文本、HTML（可附带图片）、iframe HTML、属性、截图、状态、页面元信息；' +
+                'Extension 截图要求页面可见，工具不会自动激活标签页',
             inputSchema: extractSchema,
         },
         (args, extra) => handleExtract(args, extra?.signal)

@@ -5,6 +5,11 @@ const MAX_PIXELS = 12_000_000
 const MAX_ESTIMATED_BYTES = 48 * 1024 * 1024
 const MAX_ENCODED_BYTES = 25 * 1024 * 1024
 
+export function maxPngTileHeight(width: number): number {
+    // Reserve space for PNG framing and deflate overhead above the RGBA scanlines and filter bytes.
+    return Math.floor((MAX_ENCODED_BYTES - 1024 * 1024) / (4 * width + 1))
+}
+
 export function assertScreenshotBudget(width: number, height: number, scale = 1): void {
     const w = Math.ceil(width * scale)
     const h = Math.ceil(height * scale)
@@ -40,7 +45,12 @@ export function assertScreenshotBudget(width: number, height: number, scale = 1)
 }
 
 export function assertScreenshotBase64Budget(data: string): void {
-    if (Math.floor((data.length * 3) / 4) > MAX_ENCODED_BYTES) {
+    const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+    assertScreenshotEncodedBudget(Math.floor((data.length * 3) / 4) - padding)
+}
+
+export function assertScreenshotEncodedBudget(size: number): void {
+    if (size > MAX_ENCODED_BYTES) {
         throw new ExpectedOperationError(
             JSON.stringify({
                 error: {

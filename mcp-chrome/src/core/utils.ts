@@ -213,7 +213,12 @@ foreach ($sid in @($current, $system, $admins)) {
         [System.Security.AccessControl.AccessControlType]::Allow)
     [void]$acl.AddAccessRule($rule)
 }
-Set-Acl -LiteralPath $p -AclObject $acl
+# Persist the modified DACL without requesting permission to write audit rules.
+if (${directory ? '$true' : '$false'}) {
+    [IO.Directory]::SetAccessControl($p, $acl)
+} else {
+    [IO.File]::SetAccessControl($p, $acl)
+}
 $actual = Get-Acl -LiteralPath $p
 if (-not $actual.AreAccessRulesProtected -or
     $actual.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $current.Value) {
@@ -524,57 +529,95 @@ export async function writePrivateFile(
     path: string,
     data: string | Buffer,
     encoding?: BufferEncoding,
-    assertActive?: () => void
+    assertActive?: () => void,
+    beforePublish?: () => Promise<void>
 ): Promise<void> {
-    const root = [...activeTempRoots].find((item) => isWithinRoot(resolve(path), item))
+    return writePrivateFiles([{ path, data, encoding }], assertActive, beforePublish)
+}
+
+export async function writePrivateFiles(
+    files: Array<{ path: string; data: string | Buffer; encoding?: BufferEncoding }>,
+    assertActive?: () => void,
+    beforePublish?: () => Promise<void>,
+    onPublished?: (path: string) => void
+): Promise<void> {
+    const entries = files.map((file) => ({
+        ...file,
+        root: [...activeTempRoots].find((item) => isWithinRoot(resolve(file.path), item)),
+    }))
+    if (new Set(entries.map(({ path }) => resolve(path))).size !== entries.length) {
+        throw new Error('输出文件路径重复')
+    }
+    const roots = [...new Set(entries.flatMap(({ root }) => (root ? [root] : [])))].sort()
     const write = async (): Promise<void> => {
-        assertActive?.()
-        if (root) {
-            const missing = await countMissingDirectories(root, dirname(path))
-            await checkTempQuota(
-                root,
-                path,
-                Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data, encoding),
-                missing
-            )
-        }
-        assertActive?.()
-        await ensureParentDir(path)
-        assertActive?.()
-        const tempPath = join(dirname(path), `.${basename(path)}.tmp-${randomUUID()}`)
-        const handle = await open(tempPath, 'wx', 0o600)
-        let closed = false
+        const staged: Array<{ path: string; tempPath: string }> = []
         try {
-            await restrictPrivatePath(tempPath, false)
-            assertActive?.()
-            await handle.writeFile(data, encoding)
-            await handle.close()
-            closed = true
-            assertActive?.()
-            await rename(tempPath, path)
-        } catch (error) {
-            if (!closed) {
-                await handle.close().catch(() => undefined)
+            for (const { path, data, encoding, root } of entries) {
+                assertActive?.()
+                if (root) {
+                    const missing = await countMissingDirectories(root, dirname(path))
+                    await checkTempQuota(
+                        root,
+                        path,
+                        Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data, encoding),
+                        missing
+                    )
+                }
+                assertActive?.()
+                await ensureParentDir(path)
+                assertActive?.()
+                const tempPath = join(dirname(path), `.${basename(path)}.tmp-${randomUUID()}`)
+                const handle = await open(tempPath, 'wx', 0o600)
+                staged.push({ path, tempPath })
+                let closed = false
+                try {
+                    await restrictPrivatePath(tempPath, false)
+                    assertActive?.()
+                    await handle.writeFile(data, encoding)
+                    await handle.close()
+                    closed = true
+                } finally {
+                    if (!closed) {
+                        await handle.close().catch(() => undefined)
+                    }
+                }
+                assertActive?.()
             }
-            await rm(tempPath, { force: true }).catch(() => undefined)
-            throw error
+            for (const entry of staged) {
+                assertActive?.()
+                if (beforePublish) {
+                    await beforePublish()
+                    assertActive?.()
+                }
+                await rename(entry.tempPath, entry.path)
+                entry.tempPath = ''
+                onPublished?.(entry.path)
+            }
+        } finally {
+            for (const { tempPath } of staged) {
+                if (tempPath) {
+                    await rm(tempPath, { force: true }).catch(() => undefined)
+                }
+            }
         }
     }
-    if (!root) {
-        return write()
-    }
-    // 先同步登记写入队列，再由 next 等待前序请求
-    // noinspection ES6MissingAwait
-    const previous = writeLocks.get(root) ?? Promise.resolve()
-    const next = previous.catch(() => undefined).then(write)
-    writeLocks.set(root, next)
-    try {
-        await next
-    } finally {
-        if (writeLocks.get(root) === next) {
-            writeLocks.delete(root)
+    const lock = async (index: number): Promise<void> => {
+        if (index === roots.length) {
+            return write()
+        }
+        const root = roots[index]!
+        const previous = writeLocks.get(root) ?? Promise.resolve()
+        const next = previous.catch(() => undefined).then(() => lock(index + 1))
+        writeLocks.set(root, next)
+        try {
+            await next
+        } finally {
+            if (writeLocks.get(root) === next) {
+                writeLocks.delete(root)
+            }
         }
     }
+    return lock(0)
 }
 
 function pathArgumentError(rawPath: string, message: string): StructuredToolError {

@@ -96,6 +96,13 @@ FAIL 时只需报 ID + 失败断言即可
 
 ### 0.7 隔离自动回归
 
+仓库根目录的共用入口见 [自动验收指导](../.github/scripts/README_zh.md)，Linux 常规、最低工具链和 Windows 原生使用 `.github/validation.json` 的对应 profile，记录实际工具版本、候选源码和步骤结果
+先准备依赖，再在相同源码副本执行 `--phase verify`；未提交候选显式使用 `--allow-dirty`，正式 CI 使用完整 SHA 和 clean 源码
+
+本地 Linux 和 Windows 隔离环境设置独立 `CHROME_PATH`，执行 `test/global-feedback.test.js` 的原生 CDP 用例；浏览器使用本次自建 profile 和 loopback 页面
+测试为 Chrome 启动单独预留 30 s，取得 `DevToolsActivePort` 后才执行页面和截图断言，各项行为检查继续使用原有期限
+自动入口完成后，继续按本清单执行 agent 驱动的 MCP 回归，并核对实际加载的 Server 与 Extension 构建身份
+
 无需连接真实浏览器的行为回归在独立候选目录中构建并执行：
 
 ```bash
@@ -407,8 +414,8 @@ npm run test:extension
       unknown 保留；真实动作 unknown、completed 后元信息失败和后继请求保持原语义
 
 - `C31F8-BG`
-    - 条件与入口：自有后台主文档／iframe，precise／stealth 的 mousemove 与 down-up，滚动监听器阻断传播，另有独立原生参照
-    - 验收：页面始终 hidden，取点按当前布局完成，不等待暂停的动画帧；precise 返回 NATIVE_INPUT_UNAVAILABLE、false/not_started、retryable=false，
+    - 条件与入口：自有后台主文档／iframe，precise／stealth 的 mousemove 与 down-up，另有独立原生参照；后台滚动回调的限制见附录 A
+    - 验收：页面保持 hidden，滚动位置变化后按当前布局取点，不等待暂停的动画帧；precise 返回 NATIVE_INPUT_UNAVAILABLE、false/not_started、retryable=false，
       eventsExecuted=0，原生派发及工具 DOM 事件均为 0；stealth 完成且命中当前目标中心
 
 - `C31F9-01`
@@ -794,6 +801,7 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
   ADS、保留设备名、非法字符及组件末尾空格/点号必须在创建目录前被拒绝；Windows 上文件内容写入前必须验证私有 DACL，缺少
   PowerShell 或校验失败时返回
   `privacy_not_enforced_on_windows`
+- Windows 标准账户：从默认由当前用户持有文件所有权的非管理员进程调用 `extract`，将合成截图保存到 `tmp:`。读取保存的图像，并检查文件和会话目录的所有者、显式访问规则、继承保护
 - Windows 模块环境回归：用自有 `Microsoft.PowerShell.Security` 模块覆盖 `Get-Acl` 并令其明确报错，先验证直接继承该模块路径的权限查询失败，再验证实际 `writePrivateFile` 完成私有输出；父环境保持原值
 - Windows 系统鼠标回归：move/down/up 的内部 PowerShell 命令均隔离继承的模块路径，按下后取消仍发送释放命令，保留其他环境变量
 
@@ -840,7 +848,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
     - CDP 中分别创建 Blob 和 HTTP Worker，确认收到消息并结束 Worker 后，独立 idle 和同文档 `networkidle`
       成功；覆盖等待前和等待期间的
       Worker 请求，保留原生 `requestWillBeSent` 的 `loaderId` 与终态事件记录
-    - 使用普通页面 Fetch 和外部 Script 对照，覆盖等待前和等待期间发起请求；请求结束加静默期后才成功，超时、取消和断连清理等待器；清除日志后完成的有效请求仍可读取
+    - 使用普通页面 Fetch 和外部 Script，分别在独立 idle 等待前和等待期间发起请求；请求仍在传输时，对同一 `targetId` 调用 `logs` 的
+      `view: "summary", clear: true`，清除对应的旧记录。独立释放 HTTP 响应后，等待经过静默期才成功，原 `ref` 恰好返回一条终态；超时、取消和断连清理等待器
     - 空 `loaderId` 标识 Worker 请求，其缺失终态不阻止页面静默；普通页面 Script 仍参与等待，判定保持网络静默合同
 - `CH-11/18`：展开 length=3、仅索引 0 有值的数组和自有 **proto**
   数据键，分别保留尾部空槽与自有键；超预算 length 拒绝；定位、双采样、滚动和异常路径的句柄在最后消费者之后释放
@@ -1162,8 +1171,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 
 - 前置：独立测试页和其 iframe，Extension precise/stealth 与独立 CDP 模式可用
 - 操作：对返回可序列化值的零参函数显式传 `args=[]`；对普通表达式省略 args；iframe 使用相同输入
-- 断言：空数组调用函数一次并返回结果，省略 args 不调用裸函数；CDP 和 Extension 主 frame
-  precise 使用 callFunctionOn，stealth 与 iframe 的表达式为零参调用，非空参数继续传递
+- 断言：空数组调用函数一次并返回结果，省略 args 时直接计算普通表达式，裸函数不执行；显式传 args 时，CDP 的主文档和 iframe、Extension 的主 frame precise 使用
+  `Runtime.callFunctionOn`；Extension 的 iframe precise 和 stealth 使用函数调用表达式，非空参数保持原值
 
 ### evaluate-precise-04-args
 
@@ -1267,8 +1276,9 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
     ```
 
 - 断言：返回
-  `FRAME_STALE_CONTEXT`，`staleContextRetry === "never"`，`retryAttempted === false`、`actionExecuted === true`、
+  `FRAME_STALE_CONTEXT`，`staleContextRetry === "never"`，`retryAttempted === false`、`actionExecuted === "unknown"`、
   `actionStatus === "unknown"`；在主框架读取 `window.__mcp_stale_side_effect === 1`，证明有副作用脚本没有自动重放
+- 主文档对照：用私有页面脚本发起一次同目标导航并等待 Promise，导航期间收到 `CDP_ERROR` 时保留 `actionExecuted="unknown"`、`actionStatus="unknown"`、`retryable=false`，独立读取已到目标路径且只请求一次；脚本有返回回执而属性展开失败时，返回 `actionExecuted=true`、`actionStatus="completed"`、`failureStage="output"`
 - 断言：主框架的 `__mcp_stale_fixture.startedAt` 与 `reloadedAt`
   均非空，`0 < reloadedAt - startedAt < 1000`，重载发生在目标脚本等待期间
 - 载体：独立 managed test-page
@@ -1604,6 +1614,9 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - 状态：条件，与 `extract-screenshot-01-viewport` 复用同一独立测试环境
 - 操作：`extract { type: "screenshot", target: { css: "#btn-id" }, output: "cwd:test-output/mcp-el.png" }`
 - 断言：文件存在，尺寸 < 全页截图（仅包含按钮）；目标元素滚动后仍应截到元素本身，不应返回空白区域
+- 超视口对照：在独立 Extension 环境用 900 CSS px 视口显示 1,700 CSS px 宽的固定尺寸行，左右两栏分别填充不同纯色，且无 overflow 祖先裁剪；截取整行并核对每栏中央及视口边缘两侧像素，截取前后回读实际宽高、滚动和活动 tab
+- 编码预算对照：用面积在像素预算内、尺寸超出视口的随机色块图，确认各临时 PNG 低于编码上限，预算内的 JPEG 和 WebP 保留完整尺寸，最终 PNG 超限时独立报错
+- 生命周期对照：受控回执分别在定位后、分区采集、位图解码、编码和文件发布前发生导航、取消或超时；断言未开始的阶段不继续，已取得的位图释放，文档变化时无内联图像或新文件，已有输出保持原内容
 - 清理：`rm ./test-output/mcp-el.png`
 
 ### extract-screenshot-05-scale
@@ -1678,8 +1691,10 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - 普通值对照：同页无 aria-label、label、placeholder 或 title 的普通 text
   input 使用非空短 value，`interactiveElements[].value` 与 `pageContent` 保留当前值，`name` 不以 value 代替；submit
   input 的长标签保留
-- 显式脚本、HTML、属性和普通 `extract(type=text)` 保持各自原有合同
-- 载体：test-page
+- 可见控件对照：在 `display:none` 或 `opacity:0` 的祖先下放置超过 100 个控件，再放一个可见按钮；两种后端的 `interactiveElements` 优先保留可见按钮，仍满足 100 条上限，Extension 树文本保留未列出的隐藏元素
+- 独立 SVG 对照：使用 `image/svg+xml` 页面，包含 `<text>` 和带可访问名称的 `role=button`，核对全页和定向 `text`，以及 `state` 中的角色、可见性和 Extension 树文本
+- 显式脚本、HTML、属性和普通 HTML 页的 `extract(type=text)` 保持各自原有合同
+- 载体：test-page 或独立浏览器中的本地 SVG
 
 ### extract-state-02-target
 
@@ -2206,10 +2221,11 @@ Extension precise 在自有后台测试页执行以下用例，监听器同时�
 
 ### input-stealth-click-03-middle-buttons
 
-- 前置：在自有测试页监听 mousedown、mouseup、click、auxclick、dblclick 与 contextmenu，测试函数分别使用坐标和 refId
-- 操作：`button:"middle"`，分别使用 `clickCount:1`、`2` 和 `3`，另执行独立的 middle mousedown/mouseup
+- 前置：在自有测试页监听 mousedown、mouseup、click、auxclick、dblclick 与 contextmenu，记录目标中心坐标
+- 操作：用公开 `input` 的坐标目标发送 `button:"middle"`，分别使用 `clickCount:1`、`2` 和 `3`，另执行独立的中键 mousedown/mouseup
 - 断言：每次按下 `button=1`、`buttons=4`，每次释放 `buttons=0`，随后派发
   `auxclick`；多击 detail 依次递增，不派发 click、dblclick 或 contextmenu，独立 mouseup 同样使用 auxclick
+- 内部 refId 入口使用 Extension 的 `C-V11` 回归，公开 `input` 仍使用坐标或定位器
 
 ### input-stealth-click-04-doubleclick-detail
 
@@ -2259,8 +2275,8 @@ Extension precise 在自有后台测试页执行以下用例，监听器同时�
 - 两种 backend 验证 `nth=0/49/50/60/79` 命中指定元素，`nth=80`
   越界；CSS、XPath、CSS+text、纯文本超过 200 的索引和坐标目标分别验证，默认
   find 候选仍最多 50 条
-- Extension 验证命令聚焦、select/replace 聚焦、wheel、drag 两端、controlled 输入、非左键/多击坐标和滚动后重新定位；extract
-  验证截图、HTML+images 及定向读取前的等待
+- Extension 验证命令聚焦、select/replace 聚焦、wheel、drag 两端、controlled 输入、非左键/多击坐标和滚动后重新定位
+- 两种 backend 的 `extract` 均验证截图及 HTML+images，显式设置 `timeout` 时，等待延迟出现的目标并在同一请求期限内返回指定元素；CDP 定向 HTML+images 省略 `timeout` 时保留单次目标查询
 - 对存在的高索引元素，`attached`、`visible` 成功，`hidden`、`detached` 持续等待；隐藏后仅 `hidden` 成功，移除后
   `hidden`、
   `detached` 成功；协议错误和断连均保持失败或等待
@@ -2433,7 +2449,9 @@ bundle 身份，确认响应中的实际 backend
 - 两种 backend 的 summary／details／stream／paused／auth 分别覆盖匹配与不匹配的请求 URL，暂停事件按嵌套 `request.url`
   选择，认证事件保留可过滤的请求 URL
 - 同时匹配两项且 `limit=1` 时，`count=1`、`totalBuffered=2`；指定 ref 后仍应用 URL 条件，输出中的合成凭证保持脱敏
-- `clear:true` 清除匹配的普通记录，保留仍需显式处理的暂停请求和认证事件；读取操作不发送继续、拒绝或认证命令
+- 两种 backend 分别使用不传 `view` 的普通读取和 `view:"summary"`，以 `clear:true` 和 `limit:1` 清除匹配的普通记录；匹配的重复请求都清除，未匹配的请求保留原顺序及序列号，之后完成的同 URL 请求仍可读取，省略 URL 条件的清空行为保持
+- Extension performance 对照使用 `C10`：同一文档的已清除记录保持不可见，未匹配的记录及网页 performance 数据保留；debugger 采集转为 performance 时再次读取验证
+- 清除日志后，仍需显式处理的暂停请求和认证事件继续可用；读取操作不发送继续、拒绝或认证命令
 
 ### logs-network-03-failed-request
 
@@ -2623,7 +2641,8 @@ bundle 身份，确认响应中的实际 backend
   `actionExecuted=false`、`actionStatus="not_started"`、`failureStage="preflight"`，独立 list 确认没有新增页
 - 默认创建对照：省略原生位置参数，使用不同 taskHint 连续创建自有页，复用同一可信工具组，实际窗口与创建窗口一致，不移入其他窗口；显式指定窗口、位置或来源时保持原有位置合同
 - 混合缓存窗口：在默认 MCP 窗口中解除一个自有页的托管，再不带位置参数创建页面，新页仍位于原窗口，窗口数量不增加，新页受控，非托管成员权限不变
-- 错误对照：缓存窗口关闭后使用现有普通窗口；没有普通窗口或原生查询失败时明确报错，窗口数量不增加
+- 错误对照：缓存窗口关闭后使用其他现有普通窗口；没有普通窗口或原生查询失败时，返回 `actionExecuted=false`、`actionStatus="not_started"` 和 `failureStage="preflight"`，原有页与窗口保持，未派发 `tabs.create`
+- 派发对照：用受控测试让 `tabs.create` 拒绝，返回 `CREATE_RESULT_UNKNOWN` 并保留 `actionStatus="unknown"`
 - 清理：关闭新建测试页
 
 ### manage-updatePage-01-native-state
@@ -3148,7 +3167,8 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 
 - `capability-cookie-01`
     - 操作：在两个测试 CookieStore／partition 中设置同名 Cookie，按 target/store/partition 执行 get、set、delete、clear
-    - 验收结果：范围完整传播，其他测试范围保留；后端不支持的字段和 store 冲突在操作前拒绝；部分 clear 失败报告实际数量
+    - 同一 store 对照：设置两个分区及未分区的同名测试 Cookie；对指定分区执行 delete、clear，并尝试删除空分区，再独立读取三处状态
+    - 验收结果：仅删除指定范围内的 Cookie，空分区保持数据且 clear 返回 `count=0`；后端不支持的字段和 store 冲突在操作前拒绝；部分 clear 失败报告实际数量
 
 - `capability-cf-01`
     - 操作：内嵌控件完成后保留容器，随后 reset／过期；增加第二控件、其他表单 response、隐藏模板和残留 iframe
@@ -3184,8 +3204,10 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 
 - `capability-download-01`
     - 操作：watch 后下载合成附件，观察 GUID 与终态，wait 后 save 到私有 output
-    - 验收结果：原始一次请求，原响应与原生下载及保存产物逐字节一致；completed 与 artifact availability 分开，正文小于 16
-      MiB；不可用或超额不重新请求
+    - 验收结果：原始一次请求，原响应与原生下载及保存产物逐字节一致；`completed` 与 `artifact` 分开，捕获正文小于 16 MiB
+    - 超限对照：在独立浏览器和本地服务分别用无 watch 和有 watch 下载带 `Content-Length` 的 16 MiB 附件；两份原生文件保持字节一致，watch 回执报告 `completed` 与 `artifact="unavailable"`，原始请求各发送一次
+    - 协议对照：正文读取失败、读后超限、达到暂停上限或停止观察时，原始响应继续；显式 route 的处理不变
+    - 同 URL 对照：以受控回执占满暂停上限，并保持一条同 URL 响应正在读取；超限直通先触发 GUID 时，直通文件不可用，后续捕获仍绑定自己的 GUID。已交还的候选包含未捕获正文的响应，归属不明时保留原生进度和终态，`save` 拒绝写入
 
 - `capability-event-cancel-01`
     - 操作：通过公开 MCP 入口取消下载等待、正文读取及原始 Fetch 操作；另在派发前取消
@@ -3195,6 +3217,7 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 `test/browser-events.test.js`、`test/browser-native-transitions.test.js`、`test/capability-regressions.test.js`
 以及 Extension 标准回归入口导入的 `extension/test/browser-events.test.js`
 协议替身检查身份、清理与错误合同，原生验收分别检查真实事件、文件和页面效果
+网络 summary 的文件保留完整摘要，回执省略重复条目；暂停请求和下载的文件回执保留原引用，分别用于 continue 和 wait
 
 ## CH 专项回归
 
@@ -3216,8 +3239,9 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
   `actionExecuted=true`、`actionStatus=unknown`、`retryable=false`，保留原错误码且不重放；两种 backend 的 evaluate
   分别使用有界执行超时，记录真实原生终止、
   `Runtime` 脚本命令的 `Internal error` 或执行中 RPC timeout；这些结果未知的错误均不可直接重试，不把 RPC
-  timeout 改称原生终止，调用前超时仍保留未执行及可重试状态；页面主动抛出的同名异常仍为动作失败；本地注册 callback 回归须用
-  CDPClient 实际消息转换覆盖
+  timeout 改称原生终止。脚本派发前超时保留 `actionExecuted=false` 和原错误的重试标志；排队阶段到期返回
+  `actionStatus=failed`、`failureStage=queue`、`retryable=false`，脚本计数为零。页面主动抛出的同名异常仍为动作失败；本地注册
+  callback 回归须用 CDPClient 实际消息转换覆盖
   `Runtime.evaluate`、`Runtime.callFunctionOn`、`Runtime.runScript`，同时保留普通参数错误和非脚本命令的负例
 - `ch-target-01`: 两种 backend 的 input、extract、wait 定位失败返回 locator、targetType、nth、currentUrl、tabId、managed、frame、
   matchCount、最多 10 个候选和 lastLocatorState；15 个匹配元素、`nth=30`、`timeout=500ms`
@@ -3225,7 +3249,7 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
   及原 URL/logs，wait 保留
   `TIMEOUT`，不附与定位无关的焦点提示；诊断与动作共用原 deadline，失败目标/frame 作用域退出前读取，不重新派发动作；故障注入验证未知匹配数或
   managed 为 null，诊断失败有
-  diagnosticError，不覆盖主错误或探测恢复后的默认页；沿用
+  diagnosticError，不覆盖主错误或探测恢复后的默认页；受控时间覆盖两种 backend 在轮询条件检查与请求有效性检查之间到达 deadline，保留已取得的匹配数、nth、frame 和候选摘要，期限后不新增读取；提前预算错误与取消保留原错误，并恢复原目标；沿用
   `ch-password-01` 的完整响应脱敏断言
 - `ch-port-01`: 无 server 时 Extension 的聚合扫描摘要与重连消息均为 debug，不为每个候选端口输出 warning/error
 - `ch-port-02`: 已识别 MCP
@@ -3421,9 +3445,8 @@ runner/主机实际执行后才算完成
   仍被拒绝；JS/debugger、截图、输入及写动作不因授权开放；
   同一连接和文档保持不变时 Service
   Worker 重启仍可读取，导航和关闭后权限失效；显式 adopt
-  U 后无需 popup 只读授权即可进行完整受控操作，release 后完整权限停止；T 的自有 debugger 连接在 Worker 重启后继续可用，原生轨迹须证明
-  attach 冲突、有效
-  `Runtime.getIsolateId`、后续成功动作且未 detach T 的既有连接
+  U 后无需 popup 只读授权即可进行完整受控操作，release 后完整权限停止；T 的自有 debugger 连接在 Worker 重启后继续可用。原生轨迹须证明
+  attach 冲突、`Page.getFrameTree` 返回非空主 frame ID、后续动作成功且未 detach T 的既有连接
 - 恢复竞态：Worker 停止后，通过关闭非受控唤醒页使其重新启动，并在初始化尚未完成时触发关闭事件，原有多个存活受控页全部保留；原生记录分别证明
   Worker-only
   restart 和 Extension reload，不用后者代替前者，初始化完成后的关闭作为对照
@@ -3473,16 +3496,20 @@ runner/主机实际执行后才算完成
 - 操作：分别核查 App Paths、PATH、已安装 Chrome channels、Chrome for
   Testing 与受控便携目录的可执行文件发现；在 PowerShell 使用
   `scripts/start-chrome.ps1 -Port 9222 -ProfileDir <独立目录>`，随后对受控 CDP 端口调用 `browse connect`
-- 断言：找到正确可执行文件；带空格路径可启动并连接；Chrome 收到 signal 而提前退出时立即报告信号及 stderr，不等待通用超时；清理独立测试进程和
-  profile
+- 断言：找到正确可执行文件；带空格路径可启动并连接，PowerShell 脚本保持运行直到 Chrome 退出；`browse launch` 的 Chrome
+  进程收到 signal 而提前退出时立即报告信号及 stderr，不等待通用超时；清理独立测试进程和 profile
+- 退出码：将 `-ExecutablePath` 指向短时运行的合成 Windows GUI 程序，分别返回 0 和非零值。脚本在进程退出前保持运行，正常退出时返回成功，非零时报告实际退出码
 
 ### win-screenshot-budget-01（C7）
 
 - 前置：独立受控测试页，准备超过 25 MiB 的测试 PNG 基准文件与可截取的安全小区域
 - 操作：分别请求超过单边 16,384、总计 12,000,000 像素或 48
   MiB 估算内存的截图；传入超大 PNG 基准；最后对小区域执行截图和比较
-- 断言：尺寸超预算在 capture 前拒绝，超大基准在读取和解码前返回
-  `baseline PNG 超过 26214400 字节`；普通截图与对比使用同一预算；小区域截图及 PNG 对比正常
+- 断言：CDP 的视口、裁剪与整页，以及 Extension 的视口与可见页截图，按设备像素比检查采集尺寸；超预算时报告
+  `SCREENSHOT_BUDGET_EXCEEDED` 和 `actionExecuted=false`
+- 输出校验：用受控图像应答验证实际尺寸超预算或无法读取时，返回 `actionExecuted=true`、`actionStatus=completed` 与
+  `failureStage=output`，不返回图像，不替换目标文件。有效 PNG、JPEG、WebP 返回编码宽高
+- 对比：超大基准在读取和解码前返回 `baseline PNG 超过 26214400 字节`；小区域截图及 PNG 对比正常
 
 ### task-pages-01-persistence-and-native-groups
 
@@ -3526,6 +3553,7 @@ runner/主机实际执行后才算完成
 
 在独立候选目录编译并执行 `node --test test/global-feedback.test.js`，设置 `CHROME_PATH` 后启用自有 headless
 profile 的原生用例
+`incremental-session-regressions.test.js` 与默认测试入口均从当前候选的 `dist` 加载；对照验证使用各自的独立候选目录，并记录实际加载的 `dist` 路径
 
 - `CSR-20-01`
     - 操作：临时选择 B 期间为默认 A 配置观察
@@ -3535,9 +3563,9 @@ profile 的原生用例
     - 操作：Delete、Save 按钮按语义名称提取 HTML＋images
     - 断言：HTML 和图片均属于 Save，exact/nth 条件保留
 
-- `CSR-20-03`
-    - 操作：CDP iframe 动作后执行内置 selector 验证
-    - 断言：动作单次执行，验证 matched；CDP 使用 never，Extension 使用 readOnly
+- `CSR-20-03` / `CH-06`
+    - 操作：输入后验证 selector，覆盖 CDP iframe 上下文失效与 OOPIF 会话替换；分别只用内置条件、混合脚本条件和脚本已派发三种情况
+    - 断言：保留原 iframe owner，内置读取可恢复；脚本首次派发前允许恢复，派发后保持原文档，回执未知不重放；输入只执行一次
 
 - `CSR-20-04`
     - 操作：根页 (500,200) 的无边框 iframe 内截取 (20,30,40,30) 元素
@@ -3560,8 +3588,8 @@ profile 的原生用例
     - 断言：恢复 A 后保留 HTTP status、终态与耗时，B 日志独立
 
 - `F127`
-    - 操作：显式输出超过 2000 节点的 JSON 对象
-    - 断言：在文件预算内完整保存，内联仍受原上限约束，主动作不重放
+    - 操作：通过 MCP SDK 调用已注册的 `evaluate`，分别内联返回和显式保存一个超过 2000 节点的合成 JSON 对象
+    - 断言：内联返回 `EVALUATE_RESULT_TOO_LARGE`，从 `output` 读回完整对象；每次调用仅派发一次主脚本，并释放其原生结果句柄
 
 - `F392`
     - 操作：普通文件差异页包含 spinner 或通用 h2
@@ -3577,8 +3605,8 @@ profile 的原生用例
     - 操作：设置合成 UA，再传空字符串
     - 断言：navigator.userAgent 恢复原值
 
-- `F257/F258`
-    - 操作：控制台文本与错误堆栈含合成 token URL
+- `F257/F258` / `I-01`
+    - 操作：日志 URL、文本和错误堆栈包含合成 `token` 与百分号编码的 `jwt` 参数
     - 断言：敏感参数遮蔽，普通参数保留，正文文件不改变
 
 - `F392`
@@ -3644,15 +3672,21 @@ Extension 发现与自动连接仍按原有连接用例验收，几何结果分�
     - 断言：迟到正文不绑定新 GUID，身份或候选不唯一时 artifact 不可用；已绑定历史引用在缓存保留期间仍可读取，原请求不重放
 
 - `M16-C05`
-    - 条件与入口：原生几何入口中根 scrollY=800、无边框 iframe 的根视口位置为 (500,200)，目标局部矩形为 (20,30,40,30)
-    - 断言：Extension／CDP 的 clip 均为 (520,1030,40,30)，PNG 对应目标；根滚动与原 frame scope 保留，Extension
-      documentId 恢复
+    - 条件与入口：原生几何入口中根 scrollY=800、无边框 iframe 的根视口位置为 (500,200)，目标局部矩形为 (20,30,40,30)；Extension 预先选择另一个 iframe
+    - 断言：Extension／CDP 的 clip 均为 (520,1030,40,30)，将返回 PNG 的目标像素与独立原生截图对照；根滚动量保持，Extension 恢复原 iframe ID 和文档 ID
 
 - `M16-C06`
     - 条件与入口：普通标题和普通 headers 下检查持续失败；对照原期限内后续只读检查成功，以及导航已完成
     - 断言：持续失败保留 unverified，到期为 TIMEOUT／unavailable／autoRetry=false；后续读取成功可解除等待，导航与业务动作不重放，原完成事实保留
 
 - `O-C01`
-    - 条件与入口：原生几何入口中 direct absolute、absolute 祖先中的 static 后代、positioned
-      overflow 和 translation-transform overflow 对照
-    - 断言：前两组原生像素为红色且允许截图；后两组完全被裁剪，原生像素为白色并返回 ELEMENT_NOT_VISIBLE；Extension／CDP 一致
+    - 条件与入口：比较能越过 overflow 容器的 absolute 元素、被定位或 transform 容器限制的后代，以及被独立 `translate` 容器限制的 fixed 元素
+    - 断言：能越过容器时原生像素为红色，截图成功；被容器完全裁剪时原生像素为白色，截图返回 `ELEMENT_NOT_VISIBLE`；Extension 和 CDP 结果相同
+
+- `R03/R04`
+    - 条件与入口：原生几何入口在读取 CDP iframe 内容四边形后移动同一 iframe，保持父容器的可见区域不变；在两种后端分别截取带边框和 padding 的 iframe 中被视口部分裁剪的目标
+    - 断言：移动期间返回 `FRAME_GEOMETRY_UNAVAILABLE`，未派发截图；布局稳定后按当前位置截图；带 padding 的 iframe 按内容盒映射，PNG 与独立原生截图的像素一致
+
+- `EX02/R05/W12`
+    - 条件与入口：合成回归中分别替换选定子文档、在同一文档内修改 URL、延迟帧列表或探测准备回执、取消正在执行的输入准备
+    - 断言：选定文档改变时不派发；脚本启动前 URL 改变或期限耗尽时不触发输入；准备被取消或到期后同页后续请求可继续，迟到探测按原文档与探测标识清理；取消输入后，调用与页面脚本均在测试期限内结束

@@ -219,6 +219,8 @@ export const ScreenshotSchema = z
     .object({
         tabId: tabIdOpt,
         frameId: frameIdOpt,
+        frameDocumentId: z.string().optional(),
+        document: z.object({ root: z.string().min(1), frame: z.string().min(1).optional() }).optional(),
         format: z.enum(['png', 'jpeg', 'webp']).optional(),
         quality: z.number().min(0).max(100).optional(),
         fullPage: z.boolean().optional(),
@@ -618,10 +620,14 @@ export const NetworkGetSchema = z
 
 // ==================== Stealth ====================
 
-export const StealthClickSchema = z.object({
+const StealthTargetSchema = z.object({
     tabId: tabIdOpt,
     frameId: frameIdOpt,
+    documentId: z.string().min(1).optional(),
     deadline: z.number().nonnegative().optional(),
+})
+
+export const StealthClickSchema = StealthTargetSchema.extend({
     x: z.number(),
     y: z.number(),
     button: z.string().optional(),
@@ -630,27 +636,18 @@ export const StealthClickSchema = z.object({
     modifiers: z.number().int().min(0).max(15).optional(),
 })
 
-export const StealthTypeSchema = z.object({
-    tabId: tabIdOpt,
-    frameId: frameIdOpt,
+export const StealthTypeSchema = StealthTargetSchema.extend({
     text: z.string(),
     delay: z.number().nonnegative().optional(),
-    deadline: z.number().nonnegative().optional(),
 })
 
-export const StealthKeySchema = z.object({
-    tabId: tabIdOpt,
-    deadline: z.number().nonnegative().optional(),
-    frameId: frameIdOpt,
+export const StealthKeySchema = StealthTargetSchema.extend({
     key: z.string().min(1),
     type: z.enum(['down', 'up', 'press']).optional(),
     modifiers: z.array(z.string()).optional(),
 })
 
-export const StealthMouseSchema = z.object({
-    tabId: tabIdOpt,
-    frameId: frameIdOpt,
-    deadline: z.number().nonnegative().optional(),
+export const StealthMouseSchema = StealthTargetSchema.extend({
     type: z.string(),
     x: z.number(),
     y: z.number(),
@@ -658,13 +655,7 @@ export const StealthMouseSchema = z.object({
     modifiers: z.number().int().min(0).max(15).optional(),
 })
 
-export const StealthInjectSchema = z
-    .object({
-        tabId: tabIdOpt,
-        frameId: frameIdOpt,
-    })
-    .partial()
-    .optional()
+export const StealthInjectSchema = StealthTargetSchema.optional()
 
 // ==================== Frame ====================
 
@@ -675,6 +666,26 @@ export const ResolveFrameSchema = z.object({
         z.number().int().nonnegative(),
         z.array(z.union([z.string().min(1), z.number().int().nonnegative()])).min(1),
     ]),
+})
+
+export const FrameVisibleClipSchema = z.object({
+    tabId: z.number().int().nonnegative(),
+    frameId: z.number().int().nonnegative(),
+    documentId: z.string().min(1),
+    frameContext: z.object({
+        rootDocumentId: z.string().min(1),
+        path: z
+            .array(
+                z.object({
+                    extensionFrameId: z.number().int().nonnegative(),
+                    documentId: z.string().min(1),
+                    parentFrameId: z.number().int(),
+                    parentDocumentId: z.string().nullable(),
+                })
+            )
+            .min(1),
+    }),
+    deadline: z.number().nonnegative().optional(),
 })
 
 export const GetAllFramesSchema = TabIdOnly

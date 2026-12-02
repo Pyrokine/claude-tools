@@ -13,6 +13,7 @@ import { z } from 'zod'
 import {
     ElementNotFoundError,
     formatErrorResponse,
+    getErrorSource,
     getSession,
     getUnifiedSession,
     StructuredToolError,
@@ -536,7 +537,14 @@ async function waitForElementExtension(
             )
         }
 
-        unifiedSession.assertRequestActive()
+        try {
+            unifiedSession.assertRequestActive()
+        } catch (error) {
+            if (getErrorSource(error) === 'budget' && Date.now() >= deadline) {
+                continue
+            }
+            throw error
+        }
         // 未连接时跳过 find()，避免阻塞超出用户 timeout
         if (!unifiedSession.isExtensionConnected()) {
             lastError = new Error('Extension 未连接')
@@ -648,7 +656,14 @@ async function waitForElement(
     let lastLocator: ReturnType<typeof session.createLocator> | undefined
     let lastError: ElementNotFoundError | undefined
     while (Date.now() - startTime < lookupTimeout) {
-        unifiedSession.assertRequestActive()
+        try {
+            unifiedSession.assertRequestActive()
+        } catch (error) {
+            if (getErrorSource(error) === 'budget' && Date.now() >= deadline) {
+                break
+            }
+            throw error
+        }
         try {
             const remaining = lookupTimeout - (Date.now() - startTime)
             const locator = session.createLocator(target, { timeout: remaining })

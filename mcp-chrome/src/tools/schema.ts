@@ -7,6 +7,9 @@
 import { z } from 'zod'
 import type { SemanticTarget } from '../core/dom-helpers.js'
 import type { Target } from '../core/types.js'
+import { CWD_PATH_PREFIX, TMP_PATH_PREFIX } from '../core/utils.js'
+
+export const scopedPathDescription = `普通相对路径以 ${TMP_PATH_PREFIX} 为基准，${CWD_PATH_PREFIX} 相对于 MCP 服务进程的工作目录`
 
 export const pageTargetIdSchema = z.string().min(1).optional()
 const frameStepSchema = z.union([z.string().min(1), z.number().int().nonnegative()])

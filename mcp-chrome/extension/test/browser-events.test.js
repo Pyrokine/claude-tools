@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DEFAULT_TIMEOUT } from '../../src/core/types.ts';
 import { ActionHandler } from '../src/background/actions.ts';
 import { BrowserEventHandler } from '../src/background/browser-event-handler.ts';
 import { markManagedTab, restoreManagedTabs, unmarkManagedTab } from '../src/background/tab-state.ts';
@@ -380,6 +381,126 @@ test.describe('owned browser event protocols', () => {
             );
         } finally {
             chromeFixture.debugger.sendCommand = originalSend;
+        }
+    });
+
+    test(
+        'Extension Fetch cleanup has a native deadline independent of caller cancellation',
+        { timeout: 5000 },
+        async (t) => {
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+            const events = new BrowserEventHandler({ addEventConsumer: () => {}, ensureAttached: async () => {} });
+            const run = (owner, command, signal) =>
+                events.execute({ tabId: page.id, action: 'download', command }, { ...context(owner), signal });
+            const original = chromeFixture.debugger.sendCommand;
+            let acknowledge;
+            const native = new Promise((resolve) => {
+                acknowledge = resolve;
+            });
+            let disables = 0;
+            t.mock.method(chromeFixture.debugger, 'sendCommand', (target, method, params) =>
+                method === 'Fetch.disable' && ++disables === 1 ? native : original(target, method, params)
+            );
+            let next;
+            try {
+                await run('owner-a', { op: 'watch' });
+                const abort = new AbortController();
+                const stopped = assert.rejects(run('owner-a', { op: 'stop' }, abort.signal), (error) => {
+                    assert.equal(error.code, 'DOWNLOAD_STOP_PARTIAL');
+                    assert.equal(error.context.downloadObservationStopped, true);
+                    assert.equal(error.context.downloadWatching, false);
+                    assert.equal(error.context.fetchEnabled, true);
+                    assert.equal(error.context.fetchConfiguration, 'unknown');
+                    assert.equal(error.context.retryable, false);
+                    return true;
+                });
+                // Register the assertions before advancing native acknowledgement time.
+                void stopped.catch(() => {});
+                await flush();
+                assert.equal(disables, 1);
+                abort.abort();
+                const before = calls.length;
+                next = run('owner-a', { op: 'watch' });
+                void next.catch(() => {});
+                await flush();
+                assert.equal(calls.length, before);
+                t.mock.timers.tick(DEFAULT_TIMEOUT);
+                await stopped;
+                assert.equal((await next).downloadWatching, true);
+                assert.equal(disables, 1);
+
+                acknowledge({});
+                await flush();
+                await assert.rejects(run('owner-b', { op: 'watch' }), /another server instance/);
+            } finally {
+                acknowledge({});
+                await next?.catch(() => {});
+                await events.releaseOwner('owner-a');
+                await events.releaseOwner('owner-b');
+            }
+        }
+    );
+
+    test('Extension stop settles an unconfirmed download setup without assuming Fetch was disabled', async (t) => {
+        for (const heldMethod of ['Page.enable', 'Fetch.enable']) {
+            await t.test(heldMethod, { timeout: 5000 }, async (st) => {
+                st.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+                const events = new BrowserEventHandler({ addEventConsumer: () => {}, ensureAttached: async () => {} });
+                const run = (owner, command, signal) =>
+                    events.execute({ tabId: page.id, action: 'download', command }, { ...context(owner), signal });
+                const original = chromeFixture.debugger.sendCommand;
+                let acknowledge;
+                const native = new Promise((resolve) => {
+                    acknowledge = resolve;
+                });
+                const sent = [];
+                st.mock.method(chromeFixture.debugger, 'sendCommand', (target, method, params) => {
+                    sent.push({ target, method });
+                    return method === heldMethod ? native : original(target, method, params);
+                });
+                let stop;
+                try {
+                    const abort = new AbortController();
+                    const watch = assert.rejects(run('owner-a', { op: 'watch' }, abort.signal), (error) => {
+                        assert.equal(error.code, 'EXECUTION_RESULT_UNKNOWN');
+                        assert.equal(error.context.method, heldMethod);
+                        assert.equal(error.context.actionStatus, 'unknown');
+                        return true;
+                    });
+                    void watch.catch(() => {});
+                    await flush();
+                    assert.equal(sent.at(-1).method, heldMethod);
+                    abort.abort();
+                    stop = run('owner-a', { op: 'stop' });
+                    void stop.catch(() => {});
+                    await flush();
+                    assert.equal(sent.at(-1).method, heldMethod);
+                    await assert.rejects(run('owner-b', { op: 'watch' }), /another server instance/);
+                    st.mock.timers.tick(DEFAULT_TIMEOUT);
+                    await watch;
+                    const stopped = await stop;
+                    assert.equal(stopped.downloadWatching, false);
+                    assert.equal(stopped.fetchEnabled, false);
+                    assert.equal(stopped.fetchConfiguration, undefined);
+                    assert.deepEqual(
+                        sent.filter(({ method }) => method.startsWith('Fetch.')),
+                        heldMethod === 'Fetch.enable'
+                            ? [
+                                  { target: { tabId: page.id }, method: 'Fetch.enable' },
+                                  { target: { tabId: page.id }, method: 'Fetch.disable' },
+                              ]
+                            : []
+                    );
+                    acknowledge({});
+                    await flush();
+                    assert.equal((await run('owner-b', { op: 'stop' })).fetchEnabled, false);
+                } finally {
+                    acknowledge({});
+                    await stop?.catch(() => {});
+                    await events.releaseOwner('owner-a');
+                    await events.releaseOwner('owner-b');
+                }
+            });
         }
     });
 

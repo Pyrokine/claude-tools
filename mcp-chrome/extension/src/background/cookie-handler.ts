@@ -68,12 +68,19 @@ export class CookieHandler {
         if (context) {
             assertActionActive(context)
         }
-        await chrome.cookies.remove({
-            url: p.url,
-            name: p.name,
-            ...(storeId !== undefined ? { storeId } : {}),
-            ...(p.partitionKey !== undefined ? { partitionKey: p.partitionKey } : {}),
-        })
+        const details = { url: p.url, name: p.name, ...(storeId !== undefined ? { storeId } : {}) }
+        if (p.partitionKey === undefined) {
+            await chrome.cookies.remove(details)
+        } else {
+            const cookie = await chrome.cookies.get({ ...details, partitionKey: p.partitionKey })
+            if (context) {
+                assertActionActive(context)
+            }
+            if (cookie) {
+                this.assertCookieRemovalScope(cookie, storeId, true)
+                await this.expirePartitionedCookie(cookie, p.url)
+            }
+        }
         return { success: true }
     }
 
@@ -95,6 +102,12 @@ export class CookieHandler {
             ...(storeId !== undefined ? { storeId } : {}),
             ...(p.partitionKey !== undefined ? { partitionKey: p.partitionKey } : {}),
         })
+        if (context) {
+            assertActionActive(context)
+        }
+        for (const cookie of cookies) {
+            this.assertCookieRemovalScope(cookie, storeId, p.partitionKey !== undefined)
+        }
         let count = 0
         let failed = 0
         let attempted = 0
@@ -107,11 +120,15 @@ export class CookieHandler {
                 const domain = cookie.domain.startsWith('.') ? cookie.domain.slice(1) : cookie.domain
                 ++attempted
                 try {
+                    if (cookie.partitionKey) {
+                        await this.expirePartitionedCookie(cookie, p.url ?? `${protocol}//${domain}/`)
+                        ++count
+                        continue
+                    }
                     const removed = await chrome.cookies.remove({
                         url: `${protocol}//${domain}${cookie.path}`,
                         name: cookie.name,
                         storeId: cookie.storeId,
-                        ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}),
                     })
                     if (removed) {
                         ++count
@@ -161,6 +178,32 @@ export class CookieHandler {
             )
         }
         return { success: true, count }
+    }
+
+    private assertCookieRemovalScope(cookie: chrome.cookies.Cookie, storeId: string | undefined, partitioned: boolean) {
+        if (storeId !== undefined && cookie.storeId !== storeId) {
+            throw new ExpectedOperationError('CookieStore 与选择范围不一致，未删除 Cookie', false)
+        }
+        if ((partitioned || cookie.partitionKey) && !cookie.partitionKey?.topLevelSite) {
+            throw new ExpectedOperationError('缺少所选 Cookie 的完整分区身份，未删除 Cookie', false)
+        }
+    }
+
+    private async expirePartitionedCookie(cookie: chrome.cookies.Cookie, url: string): Promise<void> {
+        // 按完整身份设置过期，保留其他分区和未分区的同名 Cookie
+        await chrome.cookies.set({
+            url,
+            name: cookie.name,
+            value: '',
+            ...(cookie.hostOnly ? {} : { domain: cookie.domain }),
+            path: cookie.path,
+            secure: cookie.secure,
+            httpOnly: cookie.httpOnly,
+            sameSite: cookie.sameSite,
+            storeId: cookie.storeId,
+            partitionKey: cookie.partitionKey,
+            expirationDate: 1,
+        })
     }
 
     private async resolveStore(

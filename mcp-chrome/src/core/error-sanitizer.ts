@@ -8,11 +8,9 @@
  * - chrome-extension://<id>/<path>
  * - V8 stack frame 行号信息
  * - 用户家目录残留
+ * - HTTP(S) 和 WebSocket URL 中的用户信息与敏感查询值
  *
- * 不覆盖（保留追溯能力）：
- * - 错误类型（ENOENT、EACCES）
- * - HTTP/CDP method 名
- * - 用户输入的资源标识（URL、tabId、refId）— 这些已经是用户已知值
+ * 保留错误类型（ENOENT、EACCES）、HTTP/CDP method 名和 tabId、refId 等资源标识
  */
 
 import * as os from 'os'
@@ -28,14 +26,7 @@ const REDACT = '<redacted>'
  * 对错误信息做脱敏,可对 string 或 Error 调用,返回脱敏后的 string
  */
 export function sanitizeErrorMessage(input: unknown): string {
-    let msg: string
-    if (input instanceof Error) {
-        msg = input.message
-    } else if (typeof input === 'string') {
-        msg = input
-    } else {
-        return String(input)
-    }
+    let msg = sanitizeUrlsInText(input instanceof Error ? input.message : String(input))
 
     // 替换家目录路径（含 file:// 前缀和不带前缀两种）
     if (homeDir) {
@@ -60,5 +51,5 @@ export function sanitizeErrorMessage(input: unknown): string {
     // node:internal stack 中的绝对路径
     msg = msg.replace(/at\s+\/[^\s:]+:\d+:\d+/g, 'at <internal>')
 
-    return sanitizeUrlsInText(msg)
+    return msg
 }

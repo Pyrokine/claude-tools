@@ -4,6 +4,7 @@ import { GoBackSchema, GoForwardSchema, NavigateSchema, ReloadSchema } from '../
 import {
     type ActionContext,
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     getTargetTabId,
     isRestrictedUrl,
@@ -31,7 +32,8 @@ function navigationTimeout(actionExecuted: boolean): ExpectedOperationError {
                 message: 'Navigation timeout',
                 context: { actionExecuted, actionStatus: actionExecuted ? 'unknown' : 'failed', retryable: false },
             },
-        })
+        }),
+        actionExecuted ? undefined : false
     )
 }
 
@@ -78,7 +80,7 @@ function assertNavigationActive(context: ActionContext | undefined, actionExecut
 export class NavigationHandler {
     constructor(
         private logManager: LogManager,
-        private enableNetworkObservation?: (tabId: number) => Promise<void>
+        private enableNetworkObservation?: (tabId: number, context: ActionContext) => Promise<void>
     ) {}
 
     async navigate(params: unknown, context: ActionContext): Promise<TabInfo> {
@@ -98,6 +100,7 @@ export class NavigationHandler {
                 context
             )
         } else {
+            await this.waitForOperation(assertActionPage(context, tabId), deadline, context)
             assertNavigationActive(context)
             remainingNavigationTimeout(deadline)
             await this.waitForOperation(chrome.tabs.update(tabId, { url: p.url }), deadline, context, true)
@@ -181,6 +184,7 @@ export class NavigationHandler {
                 context
             )
         } else {
+            await this.waitForOperation(assertActionPage(context, tabId), deadline, context)
             assertNavigationActive(context)
             remainingNavigationTimeout(deadline)
             await this.waitForOperation(
@@ -409,7 +413,12 @@ export class NavigationHandler {
         remainingNavigationTimeout(deadline, actionExecuted)
         if (waitUntil === 'networkidle') {
             await this.waitForOperation(
-                this.enableNetworkObservation?.(tabId) ?? Promise.resolve(),
+                this.enableNetworkObservation?.(tabId, {
+                    ...context,
+                    mcpTabGroupId: context?.mcpTabGroupId ?? null,
+                    mcpWindowId: context?.mcpWindowId ?? null,
+                    deadline,
+                }) ?? Promise.resolve(),
                 deadline,
                 context,
                 actionExecuted
@@ -591,7 +600,8 @@ export class NavigationHandler {
         })
         waitPromise.catch(() => {})
 
-        const actionPromise = Promise.resolve().then(() => {
+        const actionPromise = Promise.resolve().then(async () => {
+            await this.waitForOperation(assertActionPage(context, tabId), deadline, context)
             assertNavigationActive(context)
             remainingNavigationTimeout(deadline)
             actionStarted = true
@@ -635,6 +645,7 @@ export class NavigationHandler {
         )
         navigation.promise.catch(() => {})
         try {
+            await this.waitForOperation(assertActionPage(context, tabId), deadline, context)
             assertNavigationActive(context)
             remainingNavigationTimeout(deadline)
             if (frame && !frame.errorOccurred) {

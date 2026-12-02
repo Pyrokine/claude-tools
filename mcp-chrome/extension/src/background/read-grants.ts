@@ -1,4 +1,5 @@
-import { getExistingTab, pageRevision } from './page-revision'
+import { pageConditionMismatches } from '../../../src/core/browser-driver.js'
+import { getExistingTab, pageConditionError, pageRevision } from './page-revision'
 
 const KEY_PREFIX = 'mcp_read_grants_v4_'
 const locks = new Map<string, Promise<void>>()
@@ -11,8 +12,17 @@ interface ReadGrant {
     revision: string
 }
 
-async function getGrants(instanceId: string, assertActive?: () => void): Promise<ReadGrant[]> {
-    const value: unknown = (await chrome.storage.session.get(KEY_PREFIX + instanceId))[KEY_PREFIX + instanceId]
+const waitWithoutDeadline = <T>(read: Promise<T>): Promise<T> => read
+
+type WaitForRead = typeof waitWithoutDeadline
+
+async function getGrants(
+    instanceId: string,
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline
+): Promise<ReadGrant[]> {
+    const key = KEY_PREFIX + instanceId
+    const value: unknown = (await waitForRead(chrome.storage.session.get(key)))[key]
     assertActive?.()
     return Array.isArray(value)
         ? value.filter(
@@ -29,44 +39,46 @@ async function getGrants(instanceId: string, assertActive?: () => void): Promise
         : []
 }
 
-async function update(instanceId: string, action: () => Promise<void>, assertActive?: () => void): Promise<void> {
-    // 先同步登记更新队列，再由 next 等待前序请求
-    // noinspection ES6MissingAwait
+async function update(
+    instanceId: string,
+    action: () => Promise<void>,
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline
+): Promise<void> {
     const previous = locks.get(instanceId) ?? Promise.resolve()
-    const next = previous
-        .catch(() => {})
-        .then(() => {
-            assertActive?.()
-            return action()
-        })
-    locks.set(instanceId, next)
-    try {
-        await next
-    } finally {
-        if (locks.get(instanceId) === next) {
+    const next = waitForRead(previous).then(() => {
+        assertActive?.()
+        return action()
+    })
+    const settled = Promise.allSettled([previous, next]).then(() => {})
+    locks.set(instanceId, settled)
+    void settled.then(() => {
+        if (locks.get(instanceId) === settled) {
             locks.delete(instanceId)
         }
-    }
+    })
+    await next
 }
 
 export async function readGrantDocumentId(
     instanceId: string | null | undefined,
     tabId: number,
-    assertActive?: () => void
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline
 ): Promise<string | null> {
     assertActive?.()
     if (!instanceId || revokedInstances.has(instanceId)) {
         return null
     }
-    const tab = await getExistingTab(tabId)
+    const tab = await waitForRead(getExistingTab(tabId))
     assertActive?.()
-    const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+    const frame = await waitForRead(chrome.webNavigation.getFrame({ tabId, frameId: 0 }))
     assertActive?.()
     if (!frame?.documentId) {
         return null
     }
     const revision = pageRevision(tabId)
-    const grant = (await getGrants(instanceId, assertActive)).find(
+    const grant = (await getGrants(instanceId, assertActive, waitForRead)).find(
         (item) => item.tabId === tabId && item.url === tab.url && item.documentId === frame.documentId
     )
     if (!grant || revokedInstances.has(instanceId)) {
@@ -86,12 +98,12 @@ export async function readGrantDocumentId(
             if (revokedInstances.has(instanceId)) {
                 return
             }
-            const currentTab = await getExistingTab(tabId)
+            const currentTab = await waitForRead(getExistingTab(tabId))
             assertActive?.()
-            const currentFrame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+            const currentFrame = await waitForRead(chrome.webNavigation.getFrame({ tabId, frameId: 0 }))
             assertActive?.()
             const currentRevision = pageRevision(tabId)
-            const grants = await getGrants(instanceId, assertActive)
+            const grants = await getGrants(instanceId, assertActive, waitForRead)
             const currentGrant = grants.find(
                 (item) =>
                     item.tabId === tabId &&
@@ -108,54 +120,72 @@ export async function readGrantDocumentId(
             await chrome.storage.session.set({ [KEY_PREFIX + instanceId]: grants })
             documentId = currentFrame.documentId
         },
-        assertActive
+        assertActive,
+        waitForRead
     )
+    assertActive?.()
     return revokedInstances.has(instanceId) ? null : documentId
 }
 
 export async function hasReadGrant(
     instanceId: string | null | undefined,
     tabId: number,
-    assertActive?: () => void
+    assertActive?: () => void,
+    waitForRead?: WaitForRead
 ): Promise<boolean> {
-    return (await readGrantDocumentId(instanceId, tabId, assertActive)) !== null
+    return (await readGrantDocumentId(instanceId, tabId, assertActive, waitForRead)) !== null
 }
 
 export async function setReadGrant(
     instanceId: string,
     tabId: number,
     allow: boolean,
-    expected?: { url: string; revision: string },
-    assertActive?: () => void
+    expected?: { url?: string; revision?: string; documentId?: string },
+    assertActive?: () => void,
+    waitForRead: WaitForRead = waitWithoutDeadline
 ): Promise<void> {
     await update(
         instanceId,
         async () => {
-            const grants = (revokedInstances.has(instanceId) ? [] : await getGrants(instanceId, assertActive)).filter(
-                (grant) => grant.tabId !== tabId
-            )
-            if (allow) {
-                const tab = await getExistingTab(tabId)
+            const grants = (
+                revokedInstances.has(instanceId) ? [] : await getGrants(instanceId, assertActive, waitForRead)
+            ).filter((grant) => grant.tabId !== tabId)
+            if (allow || expected?.documentId !== undefined) {
+                const tab = await waitForRead(getExistingTab(tabId))
                 assertActive?.()
-                const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+                const frame = await waitForRead(chrome.webNavigation.getFrame({ tabId, frameId: 0 }))
                 assertActive?.()
                 if (!frame?.documentId) {
-                    throw new Error('无法确认当前页面身份，未授予只读权限')
+                    throw expected ? pageConditionError(tabId) : new Error('无法确认当前页面身份，未授予只读权限')
                 }
-                const revision = pageRevision(tabId)
-                const currentTab = await getExistingTab(tabId)
+                const initial = { url: tab.url ?? '', documentId: frame.documentId, revision: pageRevision(tabId) }
+                const currentTab = await waitForRead(getExistingTab(tabId))
                 assertActive?.()
-                const currentFrame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+                const currentFrame = await waitForRead(chrome.webNavigation.getFrame({ tabId, frameId: 0 }))
                 assertActive?.()
-                if (
-                    currentTab.url !== tab.url ||
-                    currentFrame?.documentId !== frame.documentId ||
-                    pageRevision(tabId) !== revision ||
-                    (expected && (expected.url !== tab.url || expected.revision !== revision))
-                ) {
-                    throw new Error('页面身份已变化，未授予只读权限')
+                if (!currentFrame?.documentId || (expected && currentTab.url === undefined)) {
+                    throw expected ? pageConditionError(tabId) : new Error('无法确认当前页面身份，未授予只读权限')
                 }
-                grants.push({ tabId, url: tab.url ?? '', documentId: frame.documentId, revision })
+                const current = {
+                    url: currentTab.url ?? '',
+                    documentId: currentFrame.documentId,
+                    revision: pageRevision(tabId),
+                }
+                const mismatches = new Set([
+                    ...pageConditionMismatches(expected ?? {}, current),
+                    ...pageConditionMismatches(initial, current),
+                ])
+                if (currentFrame.url !== undefined && currentFrame.url !== current.url) {
+                    mismatches.add('url')
+                }
+                if (mismatches.size) {
+                    throw expected
+                        ? pageConditionError(tabId, [...mismatches])
+                        : new Error('页面身份已变化，未授予只读权限')
+                }
+                if (allow) {
+                    grants.push({ tabId, ...current })
+                }
             }
             assertActive?.()
             await chrome.storage.session.set({ [KEY_PREFIX + instanceId]: grants })
@@ -163,7 +193,8 @@ export async function setReadGrant(
                 revokedInstances.delete(instanceId)
             }
         },
-        assertActive
+        assertActive,
+        waitForRead
     )
 }
 

@@ -32,9 +32,11 @@ import {
     type NewPageOptions,
     type NewTabResult,
     type NewWindowOptions,
+    pageConditionMismatches,
     type PageManagementResult,
     type PageMetadata,
     type ResizeWindowOptions,
+    type ScreenshotOptions,
     type SetCookieParams,
     type StaleContextRetryPolicy,
     type TargetListOptions,
@@ -91,10 +93,11 @@ export interface EvaluateOptions {
 }
 
 export interface EvaluationMetadata {
-    retryAttempted: boolean
+    retryAttempted?: boolean
     retryReason?: string
-    staleContextRetry: StaleContextRetryPolicy
-    frameContext: Record<string, unknown>
+    staleContextRetry?: StaleContextRetryPolicy
+    frameContext?: Record<string, unknown>
+    resultType?: 'function'
 }
 
 interface CdpPropertyDescriptor {
@@ -153,6 +156,7 @@ class UnifiedSessionManager {
     private extensionChallengeStateUnsupported = false
     private unsupportedChallengeStateBundleHash: string | null = null
     private tabSwitchLock: Promise<void> = Promise.resolve() // 串行化 tab 切换，防止并发竞态
+    private temporaryDefaultTarget: { mode: ActiveConnectionMode; targetId: string | null } | undefined
     private readonly tabLockContext = new AsyncLocalStorage<
         BrowserRequestContext & {
             session: UnifiedSessionManager
@@ -167,6 +171,7 @@ class UnifiedSessionManager {
 
     private requireExtension = false // 指定 tabId 或 frame 时为 true，禁止 CDP 回退
     private currentFrameOffset: { x: number; y: number } | null = null // iframe 在主页面的偏移量（withFrame 期间有效）
+    private currentFrameContext: Record<string, unknown> | undefined
     private lastEvaluationMetadata: EvaluationMetadata | undefined
     private readonly pageMetadata = new Map<string, PageMetadata>()
 
@@ -301,6 +306,34 @@ class UnifiedSessionManager {
      */
     getFrameOffset(): { x: number; y: number } | null {
         return this.currentFrameOffset
+    }
+
+    async getFrameScreenshotGeometry(
+        timeout: number,
+        rect: NonNullable<ScreenshotOptions['clip']>
+    ): Promise<{
+        visibleClip: NonNullable<ScreenshotOptions['clip']>
+        offset: { x: number; y: number } | null
+        mappedRect?: NonNullable<ScreenshotOptions['clip']>
+    } | null> {
+        this.assertRequestActive()
+        if (this.getMode() === 'cdp') {
+            const geometry = await getCdpSession().getFrameScreenshotGeometry(timeout, rect)
+            return geometry?.mappedRect ? { ...geometry, offset: null } : null
+        }
+        const bridge = this.extensionBridge
+        if (!bridge || !bridge.getCurrentFrameId()) {
+            return null
+        }
+        if (!this.currentFrameContext) {
+            throw new StructuredToolError(
+                'FRAME_GEOMETRY_UNAVAILABLE',
+                'Selected frame identity is unavailable',
+                '重新读取 frame 文档和布局',
+                { actionExecuted: false, actionStatus: 'not_started' }
+            )
+        }
+        return bridge.getFrameScreenshotGeometry(this.currentFrameContext, timeout)
     }
 
     async getPageScrollOffset(timeout?: number): Promise<{ x: number; y: number }> {
@@ -719,14 +752,21 @@ class UnifiedSessionManager {
     /**
      * 截图
      */
-    async screenshot(options?: {
-        format?: string
-        quality?: number
-        fullPage?: boolean
-        scale?: number
-        clip?: { x: number; y: number; width: number; height: number }
-    }): Promise<import('./browser-driver.js').ScreenshotResult> {
-        return (await this.getDriver()).screenshot(options)
+    async getScreenshotDocument(timeout?: number): Promise<import('./browser-driver.js').ScreenshotDocument> {
+        this.assertRequestActive()
+        const driver = await this.getDriver(timeout)
+        this.assertRequestActive()
+        return driver.getScreenshotDocument(timeout)
+    }
+
+    async screenshot(
+        options?: ScreenshotOptions,
+        timeout?: number
+    ): Promise<import('./browser-driver.js').ScreenshotResult> {
+        this.assertRequestActive()
+        const driver = await this.getDriver(timeout)
+        this.assertRequestActive()
+        return driver.screenshot(options, timeout)
     }
 
     /**
@@ -1607,6 +1647,10 @@ class UnifiedSessionManager {
                 throw new DriverCapabilityError(`目标页面 ${targetId} 不存在于当前 ${mode} 连接`)
             }
             const previousId = driver.getCurrentTargetId()
+            const previousDefaultTarget = this.temporaryDefaultTarget
+            if (targetId !== previousId && !previousDefaultTarget) {
+                this.temporaryDefaultTarget = { mode, targetId: previousId }
+            }
             const previousRequireExtension = this.requireExtension
             const previousCdpSelection = this.cdpExplicitlySelected
             const previousMode = this.activeMode
@@ -1623,83 +1667,89 @@ class UnifiedSessionManager {
                 this.recordPageUse(targetId)
                 return await fn()
             } finally {
-                this.requireExtension = previousRequireExtension
-                this.cdpExplicitlySelected = previousCdpSelection
-                this.activeMode = previousMode
-                if (targetId !== previousId) {
-                    const restoration: TargetRestoration = {
-                        status: previousId ? 'restored' : 'cleared',
-                        previousTargetId: previousId,
-                        temporaryTargetId: targetId,
-                        currentTargetId: null,
-                    }
-                    const independentCleanup =
-                        (scope.restoreTargetAfterPreparationFailure === true ||
-                            scope.restoreTargetAfterLookup === true) &&
-                        (scope.signal?.aborted === true ||
-                            scope.budgetError !== undefined ||
-                            (scope.deadline !== undefined && Date.now() >= scope.deadline))
-                    scope.restoreTargetAfterPreparationFailure = undefined
-                    scope.restoreTargetAfterLookup = undefined
-                    const cleanupDeadline = independentCleanup ? Date.now() + 1000 : deadline
-                    const cleanupRemaining = () =>
-                        cleanupDeadline === undefined ? undefined : remainingNavigationTimeout(cleanupDeadline)
-                    await this.tabLockContext.run(
-                        independentCleanup
-                            ? {
-                                  ...scope,
-                                  signal: undefined,
-                                  deadline: cleanupDeadline,
-                                  budgetError: undefined,
-                                  userAction: undefined,
-                                  pendingPageCondition: null,
-                                  keyboardFocus: undefined,
-                                  inputCleanup: undefined,
-                              }
-                            : scope,
-                        async () => {
-                            let clearTarget = true
-                            try {
-                                if (previousId) {
-                                    const targets = await driver.listTargets(cleanupRemaining())
-                                    if (
-                                        targets.some((target) => (target.targetId ?? String(target.id)) === previousId)
-                                    ) {
-                                        await driver.selectPage(previousId, cleanupRemaining())
-                                        clearTarget = false
-                                    } else {
-                                        restoration.status = 'previous_target_closed'
-                                    }
-                                }
-                            } catch (error) {
-                                restoration.status = 'failed'
-                                restoration.error = error instanceof Error ? error.message : String(error)
-                            }
-                            if (clearTarget) {
+                try {
+                    this.requireExtension = previousRequireExtension
+                    this.cdpExplicitlySelected = previousCdpSelection
+                    this.activeMode = previousMode
+                    if (targetId !== previousId) {
+                        const restoration: TargetRestoration = {
+                            status: previousId ? 'restored' : 'cleared',
+                            previousTargetId: previousId,
+                            temporaryTargetId: targetId,
+                            currentTargetId: null,
+                        }
+                        const independentCleanup =
+                            (scope.restoreTargetAfterPreparationFailure === true ||
+                                scope.restoreTargetAfterLookup === true) &&
+                            (scope.signal?.aborted === true ||
+                                scope.budgetError !== undefined ||
+                                (scope.deadline !== undefined && Date.now() >= scope.deadline))
+                        scope.restoreTargetAfterPreparationFailure = undefined
+                        scope.restoreTargetAfterLookup = undefined
+                        const cleanupDeadline = independentCleanup ? Date.now() + 1000 : deadline
+                        const cleanupRemaining = () =>
+                            cleanupDeadline === undefined ? undefined : remainingNavigationTimeout(cleanupDeadline)
+                        await this.tabLockContext.run(
+                            independentCleanup
+                                ? {
+                                      ...scope,
+                                      signal: undefined,
+                                      deadline: cleanupDeadline,
+                                      budgetError: undefined,
+                                      userAction: undefined,
+                                      pendingPageCondition: null,
+                                      keyboardFocus: undefined,
+                                      inputCleanup: undefined,
+                                  }
+                                : scope,
+                            async () => {
+                                let clearTarget = true
                                 try {
-                                    if (mode === 'extension') {
-                                        driver.setCurrentTargetId(null)
-                                    } else {
-                                        await getCdpSession().deselectPage(
-                                            cleanupDeadline === undefined
-                                                ? undefined
-                                                : Math.max(0, cleanupDeadline - Date.now())
-                                        )
+                                    if (previousId) {
+                                        const targets = await driver.listTargets(cleanupRemaining())
+                                        if (
+                                            targets.some(
+                                                (target) => (target.targetId ?? String(target.id)) === previousId
+                                            )
+                                        ) {
+                                            await driver.selectPage(previousId, cleanupRemaining())
+                                            clearTarget = false
+                                        } else {
+                                            restoration.status = 'previous_target_closed'
+                                        }
                                     }
                                 } catch (error) {
-                                    const message = error instanceof Error ? error.message : String(error)
-                                    if (restoration.error) {
-                                        restoration.cleanupError = message
-                                    } else {
-                                        restoration.status = 'failed'
-                                        restoration.error = message
+                                    restoration.status = 'failed'
+                                    restoration.error = error instanceof Error ? error.message : String(error)
+                                }
+                                if (clearTarget) {
+                                    try {
+                                        if (mode === 'extension') {
+                                            driver.setCurrentTargetId(null)
+                                        } else {
+                                            await getCdpSession().deselectPage(
+                                                cleanupDeadline === undefined
+                                                    ? undefined
+                                                    : Math.max(0, cleanupDeadline - Date.now())
+                                            )
+                                        }
+                                    } catch (error) {
+                                        const message = error instanceof Error ? error.message : String(error)
+                                        if (restoration.error) {
+                                            restoration.cleanupError = message
+                                        } else {
+                                            restoration.status = 'failed'
+                                            restoration.error = message
+                                        }
                                     }
                                 }
                             }
-                        }
-                    )
-                    restoration.currentTargetId = driver.getCurrentTargetId()
-                    scope.targetRestoration = restoration
+                        )
+                        restoration.currentTargetId = driver.getCurrentTargetId()
+                        scope.targetRestoration = restoration
+                    }
+                } finally {
+                    this.temporaryDefaultTarget = previousDefaultTarget
                 }
             }
         }, deadline)
@@ -1788,17 +1838,21 @@ class UnifiedSessionManager {
                             }
                         )
                     }
-                    if (
-                        (condition.expectedUrl !== undefined && snapshot.url !== condition.expectedUrl) ||
-                        (condition.expectedRevision !== undefined && snapshot.revision !== condition.expectedRevision)
-                    ) {
-                        throw new PagePreconditionError({
-                            targetId,
-                            expectedUrl: condition.expectedUrl ?? null,
-                            expectedRevision: condition.expectedRevision ?? null,
-                            actualUrl: snapshot.url,
-                            actualRevision: snapshot.revision,
-                        })
+                    const mismatches = pageConditionMismatches(
+                        { url: condition.expectedUrl, revision: condition.expectedRevision },
+                        snapshot
+                    )
+                    if (mismatches.length) {
+                        throw new PagePreconditionError(
+                            {
+                                targetId,
+                                expectedUrl: condition.expectedUrl ?? null,
+                                expectedRevision: condition.expectedRevision ?? null,
+                                actualUrl: snapshot.url,
+                                actualRevision: snapshot.revision,
+                            },
+                            mismatches
+                        )
                     }
                     driver.setPageCondition({
                         targetId,
@@ -1853,6 +1907,7 @@ class UnifiedSessionManager {
         const extension = driver === this.extensionBridge ? this.extensionBridge : undefined
         const previousDocument = extension?.getCurrentFrameDocumentId?.()
         const previousOffset = this.currentFrameOffset
+        const previousContext = this.currentFrameContext
         if (extension) {
             extension.setCurrentFrameId(
                 frameId,
@@ -1862,18 +1917,27 @@ class UnifiedSessionManager {
             driver.setCurrentFrameId(frameId)
         }
         this.currentFrameOffset = offset
+        this.currentFrameContext = frameContext
         try {
             return await fn()
         } catch (error) {
             throw setErrorPageContext(error, { frameContext: { selection: frame, frameId, ...frameContext } })
         } finally {
             this.currentFrameOffset = previousOffset
+            this.currentFrameContext = previousContext
             if (extension) {
                 extension.setCurrentFrameId(previousFrameId, previousDocument)
             } else {
                 driver.setCurrentFrameId(previousFrameId)
             }
         }
+    }
+
+    async refreshPostConditionFrame(timeout: number): Promise<boolean> {
+        if (this.getMode() !== 'cdp') {
+            return false
+        }
+        return getCdpSession().refreshPostConditionFrame(timeout)
     }
 
     hasBrowserEventObservation(targetId?: string): boolean {
@@ -1888,7 +1952,7 @@ class UnifiedSessionManager {
         signal?: AbortSignal,
         deadline = Date.now() + timeout
     ): Promise<Record<string, unknown>> {
-        if (!targetId && !command.ref) {
+        if (!targetId && !command.ref && action !== 'read') {
             return this.withTabLock(
                 () => {
                     const id = this.getCurrentTargetId()
@@ -1910,8 +1974,16 @@ class UnifiedSessionManager {
         if (!driver) {
             throw new DriverCapabilityError('Browser event backend is not connected')
         }
-        const id = refTarget?.targetId ?? targetId ?? driver.getCurrentTargetId() ?? undefined
         const scope = this.tabLockContext.getStore()
+        const id =
+            refTarget?.targetId ??
+            targetId ??
+            (scope?.session !== this && this.temporaryDefaultTarget?.mode === mode
+                ? this.temporaryDefaultTarget.targetId
+                : driver.getCurrentTargetId())
+        if (!id) {
+            throw new DriverCapabilityError('没有操作目标，请先选择页面')
+        }
         return this.tabLockContext.run(
             {
                 session: this,
@@ -1934,6 +2006,14 @@ class UnifiedSessionManager {
             throw new DriverCapabilityError('Fetch control backend unavailable')
         }
         const scope = this.tabLockContext.getStore()
+        const id =
+            targetId ??
+            (scope?.session !== this && this.temporaryDefaultTarget?.mode === mode
+                ? this.temporaryDefaultTarget.targetId
+                : driver.getCurrentTargetId())
+        if (!id) {
+            throw new DriverCapabilityError('没有操作目标，请先选择页面')
+        }
         return this.tabLockContext.run(
             {
                 ...scope,
@@ -1941,7 +2021,7 @@ class UnifiedSessionManager {
                 signal: signal ?? scope?.signal,
                 deadline: Math.min(scope?.deadline ?? Infinity, Date.now() + DEFAULT_TIMEOUT),
             },
-            () => driver.browserFetchCommand!(method, params, targetId)
+            () => driver.browserFetchCommand!(method, params, id)
         )
     }
 
@@ -2729,7 +2809,9 @@ class UnifiedSessionManager {
                 )
             )
         }
-        return session.evaluate<T>(script, args, timeout, options.userAction)
+        return session.evaluate<T>(script, args, timeout, options.userAction, () => {
+            this.lastEvaluationMetadata = { resultType: 'function' }
+        })
     }
 
     private async evaluateViaExtensionPrecise<T>(
@@ -2777,6 +2859,9 @@ class UnifiedSessionManager {
                     frameContext: result.frameContext,
                 }
             }
+            if (!hasArgs && !result.exceptionDetails && result.result?.type === 'function') {
+                this.lastEvaluationMetadata = { ...this.lastEvaluationMetadata, resultType: 'function' }
+            }
             return this.checkCdpResult<T>(result)
         }
 
@@ -2801,7 +2886,10 @@ class UnifiedSessionManager {
         if (result.exceptionDetails) {
             throw setErrorSource(new Error(formatCdpException(result.exceptionDetails)), 'page')
         }
-        return this.materializeCdpResult<T>(result.result, timeout, options.fileOutput)
+        if (result.result?.type === 'function') {
+            this.lastEvaluationMetadata = { resultType: 'function' }
+        }
+        return this.materializeCdpResult<T>(result.result, timeout, options.fileOutput, options.userAction)
     }
 
     private async evaluateViaExtensionStealth<T>(
@@ -2900,7 +2988,8 @@ class UnifiedSessionManager {
     private async materializeCdpResult<T>(
         result: CdpResultObject<T> | undefined,
         timeout?: number,
-        fileOutput = false
+        fileOutput = false,
+        userAction?: UserActionKind
     ): Promise<T> {
         if (!result?.objectId) {
             return extractCdpValue<T>(result)
@@ -2918,6 +3007,8 @@ class UnifiedSessionManager {
         }
         try {
             return await this.materializeRemoteObject<T>(result, timeout, state, 0)
+        } catch (error) {
+            throw userAction === 'evaluate' ? setErrorPageContext(error, { failureStage: 'output' }) : error
         } finally {
             for (const objectId of state.objectIds) {
                 this.extensionBridge!.debuggerSend('Runtime.releaseObject', { objectId }).catch(() => {})
@@ -3287,7 +3378,7 @@ class UnifiedSessionManager {
             if (result.exceptionDetails) {
                 throw setErrorSource(new Error(formatCdpException(result.exceptionDetails)), 'page')
             }
-            return await this.materializeCdpResult<T>(result.result, timeout, options.fileOutput)
+            return await this.materializeCdpResult<T>(result.result, timeout, options.fileOutput, options.userAction)
         } finally {
             this.extensionBridge!.debuggerSend('Runtime.releaseObject', {
                 objectId: globalObjectId,

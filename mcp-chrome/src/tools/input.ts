@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { generateBezierPath, getMouseMoveDelay, getTypingDelay, randomDelay } from '../anti-detection/index.js'
 
+import { DriverCapabilityError } from '../core/browser-driver.js'
 import { installDomHelpers, type SemanticTarget } from '../core/dom-helpers.js'
 import {
     BrowserError,
@@ -29,7 +30,7 @@ import { DEFAULT_TIMEOUT, type InputEvent, type Target } from '../core/types.js'
 import { ChallengeDeniedError, challengeResultFields, ChallengeTimeoutError, resolveChallenge } from './challenge.js'
 import { appendDiagnostics, finishDiagnostics, startDiagnostics } from './diagnostics.js'
 import { withPageContext } from './page-context.js'
-import { postConditionSchema, waitForPostCondition } from './post-condition.js'
+import { type PostConditionResult, postConditionSchema, waitForPostCondition } from './post-condition.js'
 import {
     frameZodSchema,
     pageConditionSchema,
@@ -229,7 +230,7 @@ function sanitizeInputResponse(
     for (const item of response.content) {
         try {
             const payload = JSON.parse(item.text) as Record<string, unknown>
-            for (const key of ['warnings', 'eventResults', 'diagnostics', 'diagnosticsError']) {
+            for (const key of ['warnings', 'eventResults', 'diagnostics', 'diagnosticsError', 'diagnosticsFailure']) {
                 if (key in payload) {
                     payload[key] = redactSensitiveInputData(payload[key], sensitiveValues)
                 }
@@ -255,10 +256,12 @@ function sanitizeInputResponse(
                     'context',
                     'logs',
                     'contextError',
+                    'contextFailure',
                     'url',
                     'title',
                     'actual',
                     'error',
+                    'failure',
                 ]) {
                     if (key in record) {
                         record[key] = redactSensitiveInputData(record[key], sensitiveValues)
@@ -272,6 +275,7 @@ function sanitizeInputResponse(
                 if (payload.diagnosticsError) {
                     payload.diagnosticsError = '敏感输入的诊断详情已隐藏'
                 }
+                delete payload.diagnosticsFailure
             }
             item.text = JSON.stringify(payload, null, 2)
         } catch {
@@ -295,7 +299,8 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
     const progress: { actionStatus: 'not_started' | 'failed' | 'unknown' | 'completed' } = {
         actionStatus: 'not_started',
     }
-    let failureStage: 'action' | 'verification' | 'context' = 'action'
+    let postCondition: PostConditionResult | undefined
+    let failureStage: 'action' | 'challenge_inspection' | 'verification' | 'diagnostics' | 'context' = 'action'
     try {
         if (args.events.length === 0) {
             return {
@@ -388,7 +393,8 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                         progress.actionStatus = 'completed'
                                     })
                                 } catch (error) {
-                                    const response = formatErrorResponse(error)
+                                    const cleanupFailure = progress.actionStatus === 'completed'
+                                    const response = formatErrorResponse(error, cleanupFailure ? 'cleanup' : undefined)
                                     const text = response.content[0]?.text
                                     if (
                                         (error instanceof ChallengeTimeoutError ||
@@ -431,7 +437,9 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                                 'code' in error &&
                                                 error.code === 'ACTION_PRECONDITION_FAILED'
                                             const executionContext =
-                                                error instanceof StructuredToolError || error instanceof BrowserError
+                                                error instanceof StructuredToolError ||
+                                                error instanceof BrowserError ||
+                                                error instanceof DriverCapabilityError
                                                     ? error.context
                                                     : undefined
                                             const contextPhase = getErrorPageContext(error)?.contextPhase
@@ -450,7 +458,6 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                                     inputActionAcknowledged) &&
                                                 !preconditionFailed &&
                                                 !explicitNotStarted
-                                            const cleanupFailure = progress.actionStatus === 'completed'
                                             const keyboardFocusCleanup =
                                                 getErrorPageContext(error)?.keyboardFocusCleanup ??
                                                 executionContext?.keyboardFocusCleanup
@@ -494,11 +501,13 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                             if (preparationFailure) {
                                                 payload.remainingEventsNotExecuted = args.events.length - eventsExecuted
                                             }
-                                            payload.failureStage = preparationFailure
-                                                ? contextPhase === 'precondition'
-                                                    ? 'precondition'
-                                                    : 'context'
-                                                : (executionContext?.failureStage ?? 'action')
+                                            payload.failureStage = cleanupFailure
+                                                ? 'cleanup'
+                                                : preparationFailure
+                                                  ? contextPhase === 'precondition'
+                                                      ? 'precondition'
+                                                      : 'context'
+                                                  : (executionContext?.failureStage ?? 'action')
                                             payload.retryable =
                                                 !preparationFailure &&
                                                 executionContext?.retryable !== false &&
@@ -518,7 +527,7 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                 }
 
                                 progress.actionStatus = 'completed'
-                                failureStage = 'verification'
+                                failureStage = 'challenge_inspection'
                                 if (deadline === undefined || Date.now() < deadline) {
                                     Object.assign(
                                         challengeFields,
@@ -557,7 +566,7 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                 }
                                 if (args.postCondition) {
                                     failureStage = 'verification'
-                                    const postCondition = await waitForPostCondition(
+                                    postCondition = await waitForPostCondition(
                                         unifiedSession,
                                         args.postCondition,
                                         'input',
@@ -565,7 +574,6 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                         deadline,
                                         signal
                                     )
-                                    failureStage = 'context'
                                     result.postCondition = postCondition
                                     result.verificationStatus = postCondition.verificationStatus
                                     if (postCondition.verificationStatus !== 'matched') {
@@ -573,10 +581,12 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                         result.failureStage = 'verification'
                                     }
                                 }
+                                failureStage = 'diagnostics'
                                 appendDiagnostics(
                                     result,
                                     await finishDiagnostics(unifiedSession, diagnostics, deadline)
                                 )
+                                failureStage = 'context'
                                 return formatResponse(result)
                             },
                             deadline
@@ -590,29 +600,34 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
         ) // withTabId
         return sanitizeInputResponse(response, args.events, privacy.sensitive)
     } catch (error) {
-        const response = formatErrorResponse(error)
+        const completed = progress.actionStatus === 'completed'
+        const response = formatErrorResponse(error, completed ? failureStage : undefined)
         const text = response.content[0]?.text
         if (text) {
             try {
                 const payload = JSON.parse(text) as Record<string, unknown>
                 const message = error instanceof Error ? error.message : String(error)
+                const executionContext =
+                    error instanceof StructuredToolError ||
+                    error instanceof BrowserError ||
+                    error instanceof DriverCapabilityError
+                        ? error.context
+                        : undefined
                 const unavailableCondition =
                     eventsExecuted === 0 &&
                     !actionMayHaveExecuted &&
                     progress.actionStatus === 'not_started' &&
-                    error instanceof StructuredToolError &&
+                    (error instanceof StructuredToolError || error instanceof DriverCapabilityError) &&
                     error.code === 'DRIVER_CAPABILITY_ERROR' &&
-                    error.context.actionExecuted === false &&
-                    error.context.actionStatus === 'not_started' &&
-                    error.context.failureStage === 'precondition'
+                    executionContext?.actionExecuted === false &&
+                    executionContext.actionStatus === 'not_started' &&
+                    executionContext.failureStage === 'precondition'
                 const preconditionFailed =
                     unavailableCondition ||
                     (error !== null &&
                         typeof error === 'object' &&
                         'code' in error &&
                         error.code === 'ACTION_PRECONDITION_FAILED')
-                const executionContext =
-                    error instanceof StructuredToolError || error instanceof BrowserError ? error.context : undefined
                 const challengeFailure =
                     error instanceof ChallengeTimeoutError || error instanceof ChallengeDeniedError ? error : null
                 const contextPhase = getErrorPageContext(error)?.contextPhase
@@ -632,7 +647,7 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                             : executionContext?.actionExecuted === true || actionMayHaveExecuted,
                     actionStatus: preparationFailure
                         ? 'not_started'
-                        : progress.actionStatus === 'completed'
+                        : completed
                           ? 'completed'
                           : preconditionFailed && eventsExecuted === 0
                             ? 'not_started'
@@ -641,20 +656,25 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                               : (executionContext?.actionStatus ??
                                 (progress.actionStatus === 'not_started' ? 'failed' : progress.actionStatus)),
                     verificationRequested: Boolean(args.postCondition),
-                    verificationStatus: challengeFailure
-                        ? payload.verificationStatus
-                        : (executionContext?.verificationStatus ?? 'unavailable'),
-                    failureStage: preparationFailure
-                        ? contextPhase === 'precondition'
+                    verificationStatus:
+                        postCondition?.verificationStatus ??
+                        (challengeFailure
+                            ? payload.verificationStatus
+                            : (executionContext?.verificationStatus ?? 'unavailable')),
+                    ...(postCondition ? { postCondition } : {}),
+                    failureStage: completed
+                        ? failureStage
+                        : preparationFailure
+                          ? contextPhase === 'precondition'
+                              ? 'precondition'
+                              : 'context'
+                          : unavailableCondition
                             ? 'precondition'
-                            : 'context'
-                        : unavailableCondition
-                          ? 'precondition'
-                          : (executionContext?.failureStage ?? failureStage),
+                            : (executionContext?.failureStage ?? failureStage),
                     retryable:
                         !preparationFailure &&
                         executionContext?.retryable !== false &&
-                        progress.actionStatus !== 'completed' &&
+                        !completed &&
                         eventsExecuted === 0 &&
                         !actionMayHaveExecuted &&
                         !preconditionFailed &&
@@ -2638,13 +2658,24 @@ async function getTargetPointExtension(
 
     // 由原生滚动处理祖先裁剪；视口外保留居中意图，可见目标使用 nearest 保持位置
     const refId = elements[0].refId
-    let rect = await unifiedSession.evaluate<{ x: number; y: number; width: number; height: number } | null>(
-        `(async () => {
+    let rect: { x: number; y: number; width: number; height: number; scrolled?: boolean } | null
+    do {
+        unifiedSession.assertRequestActive()
+        rect = await unifiedSession.evaluate<{
+            x: number
+            y: number
+            width: number
+            height: number
+            scrolled: boolean
+        } | null>(
+            `(async () => {
             const ref = window.__mcpElementMap?.[${JSON.stringify(refId)}];
             const el = ref?.deref();
             if (!el || !el.isConnected || el.ownerDocument !== document) return null;
             const r = el.getBoundingClientRect();
+            let scrolled = false;
             if (${scroll}) {
+                if (Date.now() >= ${deadline}) throw new Error('SCROLL_SETTLEMENT_TIMEOUT: request deadline exceeded');
                 const alignment = r.top < 0 || r.bottom > window.innerHeight ||
                     r.left < 0 || r.right > window.innerWidth ? 'center' : 'nearest';
                 const positions = [];
@@ -2658,7 +2689,8 @@ async function getTargetPointExtension(
                 const changed = positions.filter(({ target, x, y }) => target === document
                     ? x !== window.scrollX || y !== window.scrollY
                     : x !== target.scrollLeft || y !== target.scrollTop);
-                if (changed.length) {
+                scrolled = changed.length > 0;
+                if (scrolled) {
                     const channel = new MessageChannel();
                     const scrollTargets = new Set([window, document, ...positions.flatMap(({ target }) =>
                         [target, target.getRootNode?.() || document]),
@@ -2742,14 +2774,6 @@ async function getTargetPointExtension(
                                     ));
                                     return;
                                 }
-                                const before = positions.flatMap(({ target }) => scrollPosition(target));
-                                el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-                                if (positions.flatMap(({ target }) => scrollPosition(target))
-                                    .some((value, index) => value !== before[index])) {
-                                    previous = undefined;
-                                    schedule();
-                                    return;
-                                }
                                 resolve();
                             };
                             visibilityChanged = schedule;
@@ -2776,12 +2800,13 @@ async function getTargetPointExtension(
             }
             if (!el.isConnected || el.ownerDocument !== document) return null;
             const current = el.getBoundingClientRect();
-            return { x: current.x, y: current.y, width: current.width, height: current.height };
+            return { x: current.x, y: current.y, width: current.width, height: current.height, scrolled };
         })()`,
-        undefined,
+            undefined,
+            remaining()
+        )
         remaining()
-    )
-    remaining()
+    } while (rect?.scrolled)
 
     if (!rect) {
         throw new StructuredToolError(
@@ -2882,7 +2907,8 @@ async function handleCdpClick(
         const locator = session.createLocator(event.target!, {
             timeout: targetLookupTimeout(remainingInputTimeout(deadline)),
         })
-        await locator.evaluateOn(`function() {
+        await locator.evaluateOn(
+            `function() {
             if (!this.isConnected) throw new Error('目标元素已移除，未执行点击');
             const button = ${JSON.stringify(event.button ?? 'left')};
             const count = ${event.clickCount ?? 1};
@@ -2903,7 +2929,10 @@ async function handleCdpClick(
                     this.dispatchEvent(new MouseEvent('dblclick', {...base, detail, buttons: 0}));
                 }
             }
-        }`)
+        }`,
+            true,
+            { kind: 'input', acknowledge: () => getUnifiedSession().acknowledgeInputAction() }
+        )
         return backgroundClick ? '后台元素单击使用合成事件，isTrusted=false，未激活标签页' : undefined
     }
     if (event.target) {

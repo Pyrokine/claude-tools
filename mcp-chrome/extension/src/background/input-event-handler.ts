@@ -4,6 +4,7 @@ import { InputKeySchema, InputMouseSchema, InputTouchSchema, InputTypeSchema } f
 import {
     type ActionContext,
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     getFrameWheelZoom,
     getTargetTabId,
@@ -31,7 +32,7 @@ export class InputEventHandler {
         const p = InputKeySchema.parse(params)
 
         const tabId = await this.getManagedTabId(p.tabId, context, 'input_key')
-        await this.debuggerManager.ensureAttached(tabId)
+        await this.debuggerManager.ensureAttached(tabId, context)
 
         if (p.deadline !== undefined) {
             remainingNavigationTimeout(p.deadline)
@@ -77,6 +78,9 @@ export class InputEventHandler {
 
         if (p.keyboardFocusId) {
             await this.debuggerManager.assertKeyboardFocus(tabId, p.keyboardFocusId, context)
+        }
+        if (p.type !== 'keyUp') {
+            await assertActionPage(context, tabId)
         }
         assertActionActive(context)
         if (p.keyboardFocusId) {
@@ -140,6 +144,7 @@ export class InputEventHandler {
                     notStarted ? false : undefined
                 )
             }
+            await assertActionPage(context, tabId)
             const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch((error: unknown) => {
                 throw wheelError(error)
             })
@@ -163,6 +168,7 @@ export class InputEventHandler {
             if (!setup[0] || (setup[0] as { error?: unknown }).error) {
                 throw wheelError('DOM helper installation failed before wheel input')
             }
+            await assertActionPage(context, tabId)
             assertActionActive(context)
             if (p.deadline !== undefined) {
                 remainingNavigationTimeout(p.deadline)
@@ -685,7 +691,7 @@ export class InputEventHandler {
             return result
         }
 
-        await this.debuggerManager.ensureAttached(tabId)
+        await this.debuggerManager.ensureAttached(tabId, context)
         let point = { x: p.x, y: p.y }
         if (p.coordinateSpace === 'frame') {
             try {
@@ -733,6 +739,9 @@ export class InputEventHandler {
         // Left=1 Right=2 Middle=4 Back=8 Forward=16
         const BUTTON_MASK: Record<string, number> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 }
         const effectiveButton = p.button && p.button !== 'none' ? p.button : undefined
+        if (p.type !== 'mouseReleased') {
+            await assertActionPage(context, tabId)
+        }
 
         let buttons = this.buttonsState.get(tabId) ?? 0
         if (p.type === 'mousePressed') {
@@ -781,10 +790,16 @@ export class InputEventHandler {
         }
         const frameIds = [frameId]
         const target = documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds }
+        if (p.type === 'touchStart' || p.type === 'touchMove') {
+            await assertActionPage(context, tabId)
+        }
         assertActionActive(context)
         const setup = await chrome.scripting.executeScript({ target, world: 'MAIN', func: installDomHelpers })
         if (!setup[0] || (setup[0] as { error?: unknown }).error) {
             throw new ExpectedOperationError('DOM helper installation failed before touch input', false)
+        }
+        if (p.type === 'touchStart' || p.type === 'touchMove') {
+            await assertActionPage(context, tabId)
         }
         assertActionActive(context)
         const results = await chrome.scripting.executeScript({
@@ -943,12 +958,34 @@ export class InputEventHandler {
             return remaining
         }
         remainingTimeout()
-        await this.debuggerManager.ensureAttached(tabId)
+        await this.debuggerManager.ensureAttached(tabId, context)
 
         const delay = p.delay ?? 0
         // 归一化换行：\r\n 和 \r 都视作单个 \n，避免 \r\n 触发两次 Enter
         const text = p.text.replace(/\r\n?/g, '\n')
 
+        const assertPage = async () => {
+            try {
+                await assertActionPage(context, tabId)
+            } catch (error) {
+                if (!dispatched) {
+                    throw error
+                }
+                throw new ExpectedOperationError(
+                    JSON.stringify({
+                        error: {
+                            code: 'ACTION_INTERRUPTED',
+                            message: error instanceof Error ? error.message : String(error),
+                            context: {
+                                actionExecuted: acknowledged ? true : 'unknown',
+                                actionStatus: acknowledged ? 'partial' : 'unknown',
+                                retryable: false,
+                            },
+                        },
+                    })
+                )
+            }
+        }
         const assertFocus = async () => {
             if (!p.keyboardFocusId) {
                 return
@@ -973,6 +1010,8 @@ export class InputEventHandler {
                 await assertFocus()
                 remainingTimeout()
             }
+            await assertPage()
+            remainingTimeout()
             if (char === '\n') {
                 // Enter: CDP 对 char='\n' 会丢弃，改为分发 Enter 键事件
                 const enterParams = {
@@ -994,6 +1033,8 @@ export class InputEventHandler {
                     if (p.keyboardFocusId) {
                         await assertFocus()
                     }
+                    await assertPage()
+                    remainingTimeout()
                     await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
                         type: 'char',
                         text: '\r',
@@ -1045,7 +1086,7 @@ export class InputEventHandler {
         const path = await resolveCdpFramePath(
             tabId,
             selected,
-            await this.debuggerManager.getFrameSessions(tabId),
+            await this.debuggerManager.getFrameSessions(tabId, context),
             context
         )
         type Matrix = [number, number, number, number, number, number]

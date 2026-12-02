@@ -9,6 +9,7 @@
  */
 
 import { sanitizePageUrls, sanitizeUrl, sanitizeUrlsInText } from '../tools/network-sanitizer.js'
+import { pageConditionFailureMessage, type PageConditionField } from './browser-driver.js'
 import type { Target } from './types.js'
 
 /**
@@ -55,6 +56,27 @@ export function isNativeExecutionResultUnknown(error: unknown): boolean {
         return payload?.code === -32000 && payload.message === 'Execution was terminated'
     } catch {
         return false
+    }
+}
+
+export function getUnconfirmedAction(error: unknown, stage: string) {
+    const typed = error instanceof BrowserError || error instanceof StructuredToolError ? error : undefined
+    const context = typed?.context
+    if (
+        getErrorSource(error) === 'page' ||
+        (context?.actionExecuted !== 'unknown' &&
+            context?.actionStatus !== 'unknown' &&
+            !isNativeExecutionResultUnknown(error))
+    ) {
+        return undefined
+    }
+    return {
+        stage,
+        code: typed?.code ?? 'UNKNOWN_ERROR',
+        actionExecuted: typeof context?.actionExecuted === 'boolean' ? context.actionExecuted : 'unknown',
+        actionStatus: 'unknown',
+        ...(typeof context?.failureStage === 'string' ? { failureStage: context.failureStage } : {}),
+        retryable: false,
     }
 }
 
@@ -210,9 +232,13 @@ export class PagePreconditionError extends BrowserError {
     readonly suggestion = '重新读取 browse list 中的页面 URL/revision 后再提交动作'
     override readonly context: ErrorContext
 
-    constructor(context: ErrorContext) {
-        super('页面 URL 或 revision 已变化，未执行动作')
-        this.context = { ...context, actionExecuted: false }
+    constructor(context: ErrorContext, mismatches: PageConditionField[] = []) {
+        super(pageConditionFailureMessage(mismatches))
+        this.context = {
+            ...context,
+            ...(mismatches.length ? { mismatchedConditions: mismatches } : {}),
+            actionExecuted: false,
+        }
     }
 }
 
@@ -423,11 +449,19 @@ function parseStructuredErrorMessage(errorMessage: string): object | null {
  * 特别处理 ZodError，转换为结构化的 INVALID_ARGUMENT 错误
  * 自动检测 visibility 相关错误并添加 hint
  */
-export function formatErrorResponse(error: unknown): {
+export function formatErrorResponse(
+    error: unknown,
+    stageAfterCompletion?: string
+): {
     content: Array<{ type: 'text'; text: string }>
     isError: boolean
 } {
-    const pageContext = sanitizePageUrls(getErrorPageContext(error))
+    const storedPageContext = getErrorPageContext(error)
+    const pageContext = sanitizePageUrls(
+        storedPageContext && stageAfterCompletion
+            ? { ...storedPageContext, contextPhase: stageAfterCompletion }
+            : storedPageContext
+    )
 
     // 处理 ZodError
     if (isZodError(error)) {
@@ -476,9 +510,17 @@ export function formatErrorResponse(error: unknown): {
     }
 
     // 定位上下文中的 visible/hidden 描述元素状态，不代表窗口焦点要求
-    const context = (errorJson as { error?: { context?: ErrorContext } }).error?.context
-    if (context) {
-        const body = errorJson as { error: { context: ErrorContext } }
+    const body = errorJson as { error: { context?: ErrorContext } }
+    const context = body.error?.context
+    const auxiliaryAction = stageAfterCompletion ? getUnconfirmedAction(error, stageAfterCompletion) : undefined
+    if (auxiliaryAction) {
+        const publicContext = sanitizePageUrls({ ...context })
+        delete publicContext.actionExecuted
+        delete publicContext.actionStatus
+        delete publicContext.failureStage
+        delete publicContext.retryable
+        body.error = { ...body.error, context: { ...publicContext, auxiliaryAction } }
+    } else if (context) {
         body.error = { ...body.error, context: sanitizePageUrls(context) }
     }
     const elementState = [

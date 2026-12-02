@@ -15,7 +15,7 @@ import {
     StructuredToolError,
     TimeoutError,
 } from '../dist/core/errors.js';
-import { classifyEvaluateFailure } from '../dist/tools/evaluate.js';
+import { classifyEvaluateFailure, registerEvaluateTool } from '../dist/tools/evaluate.js';
 import { installDomHelpers } from '../dist/core/dom-helpers.js';
 import { ExtensionBridge } from '../dist/extension/bridge.js';
 import { registerInputTool } from '../dist/tools/input.js';
@@ -395,7 +395,7 @@ test('C31F9 title preparation errors stop input before any event', async (t) => 
     }
 });
 
-test('C31F9 completed input keeps its action state when later inspection fails', async () => {
+test('C15 completed input reports a lost receipt only for the later Challenge inspection', async () => {
     const failure = new TimeoutError('Owned completed-input inspection timeout', {
         actionExecuted: 'unknown',
         actionStatus: 'unknown',
@@ -431,9 +431,17 @@ test('C31F9 completed input keeps its action state when later inspection fails',
             assert.equal(response.isError, true);
             assert.equal(body.error.code, failure.code);
             assert.equal(body.error.message, failure.message);
-            assert.equal(body.error.context.actionStatus, 'unknown');
+            assert.equal(body.error.context.actionStatus, undefined);
+            assert.deepEqual(body.error.context.auxiliaryAction, {
+                stage: 'challenge_inspection',
+                code: failure.code,
+                ...failure.context,
+            });
             assert.equal(body.actionExecuted, true);
             assert.equal(body.actionStatus, 'completed');
+            assert.equal(body.verificationRequested, false);
+            assert.equal(body.failureStage, 'challenge_inspection');
+            assert.equal(body.pageContext.contextPhase, 'challenge_inspection');
             assert.equal(body.eventsExecuted, 2);
             assert.equal(body.remainingEventsNotExecuted, 0);
             assert.equal(body.retryable, false);
@@ -442,6 +450,193 @@ test('C31F9 completed input keeps its action state when later inspection fails',
     assert.equal(dispatches, 2);
     assert.equal(inspections, 2);
     assert.equal(getErrorSource(failure), 'budget');
+});
+
+test('C15 evaluate keeps the main receipt separate from the failed observation', async (t) => {
+    for (const stage of [
+        'action',
+        'challenge_inspection',
+        'verification',
+        'page_verification',
+        'context_snapshot',
+        'diagnostics',
+    ]) {
+        await t.test(stage, async () => {
+            const failure = new StructuredToolError(
+                'EXECUTION_RESULT_UNKNOWN',
+                `Owned ${stage} timeout`,
+                'Read state',
+                {
+                    actionExecuted: 'unknown',
+                    actionStatus: 'unknown',
+                    failureStage: 'rpc',
+                    retryable: false,
+                }
+            );
+            const observation = { stage, code: failure.code, ...failure.context };
+            const unified = getUnifiedSession();
+            const page = { targetId: '801', url: 'https://example.com/owned', revision: 'r1', title: 'Owned page' };
+            const verificationRequested = ['verification', 'page_verification', 'diagnostics'].includes(stage);
+            const pageError = 'Error: Request timeout in the page script';
+            let mainCalls = 0;
+            let postConditionCalls = 0;
+            let snapshots = 0;
+            let consoleReads = 0;
+            await withInput(
+                {
+                    inspectChallenge: async () => {
+                        if (stage === 'challenge_inspection' && mainCalls > 0) {
+                            throw failure;
+                        }
+                        return { ...page, inspected: true };
+                    },
+                    evaluate: async (script) => {
+                        if (script === '2 + 2') {
+                            ++mainCalls;
+                            unified.tabLockContext.getStore().userAction.dispatched = true;
+                            if (stage === 'action') {
+                                throw failure;
+                            }
+                            return 4;
+                        }
+                        ++postConditionCalls;
+                        if (stage === 'verification') {
+                            throw failure;
+                        }
+                        return stage === 'page_verification' ? { matched: false, error: pageError } : 1;
+                    },
+                    getPageSnapshot: async () => {
+                        if (++snapshots === 2 && stage === 'context_snapshot') {
+                            throw failure;
+                        }
+                        return page;
+                    },
+                    enableConsole: async () => {},
+                    enableNetwork: async () => {},
+                    getConsoleLogs: async () => {
+                        if (++consoleReads === 2 && stage === 'diagnostics') {
+                            throw failure;
+                        }
+                        return [];
+                    },
+                    getNetworkRequests: async () => [],
+                },
+                async () => {
+                    let handler;
+                    registerEvaluateTool({ registerTool: (_name, _config, callback) => (handler = callback) });
+                    const response = await handler({
+                        targetId: page.targetId,
+                        script: '2 + 2',
+                        timeout: 1000,
+                        diagnostics: stage === 'diagnostics',
+                        ...(verificationRequested
+                            ? {
+                                  postCondition:
+                                      stage === 'page_verification' ? { script: 'false' } : { selector: '#ready' },
+                              }
+                            : {}),
+                    });
+                    const body = JSON.parse(response.content[0].text);
+                    assert.equal(mainCalls, 1);
+                    assert.equal(postConditionCalls, Number(verificationRequested));
+                    assert.equal(body.retryable, false);
+                    assert.equal(body.verificationRequested, verificationRequested);
+                    if (stage === 'action' || stage === 'challenge_inspection') {
+                        assert.equal(response.isError, true);
+                        assert.equal(body.error.code, failure.code);
+                        assert.equal(body.error.message, failure.message);
+                        if (stage === 'action') {
+                            assert.equal(body.actionStatus, 'unknown');
+                            assert.deepEqual(body.error.context, failure.context);
+                        } else {
+                            assert.equal(body.actionExecuted, true);
+                            assert.equal(body.actionStatus, 'completed');
+                            assert.equal(body.failureStage, stage);
+                            assert.equal(body.pageContext.contextPhase, stage);
+                            assert.equal(body.error.context.actionStatus, undefined);
+                            assert.deepEqual(body.error.context.auxiliaryAction, observation);
+                            assert.equal(body.postCondition, undefined);
+                        }
+                        return;
+                    }
+                    assert.notEqual(response.isError, true, response.content[0].text);
+                    assert.equal(body.actionStatus, 'completed');
+                    assert.equal(body.actionExecuted, true);
+                    assert.equal(body.result, 4);
+                    if (stage === 'verification') {
+                        assert.equal(body.success, false);
+                        assert.equal(body.verificationStatus, 'unavailable');
+                        assert.equal(body.postCondition.error, failure.message);
+                        assert.deepEqual(body.postCondition.failure, observation);
+                    } else if (stage === 'page_verification') {
+                        assert.equal(body.success, false);
+                        assert.equal(body.verificationStatus, 'error');
+                        assert.equal(body.postCondition.error, pageError);
+                        assert.equal(body.postCondition.retryable, false);
+                        assert.equal(body.postCondition.failure, undefined);
+                    } else if (stage === 'context_snapshot') {
+                        assert.equal(body.success, true);
+                        assert.equal(body.pageContext.after, null);
+                        assert.equal(body.pageContext.contextError, failure.message);
+                        assert.deepEqual(body.pageContext.contextFailure, observation);
+                    } else {
+                        assert.equal(body.success, true);
+                        assert.equal(body.verificationStatus, 'matched');
+                        assert.equal(body.diagnosticsStatus, 'error');
+                        assert.equal(body.diagnosticsError, failure.message);
+                        assert.deepEqual(body.diagnosticsFailure, observation);
+                    }
+                }
+            );
+            assert.equal(failure.context.actionStatus, 'unknown');
+        });
+    }
+});
+
+test('C15 a known page-access denial preserves its status after the main action', async (t) => {
+    for (const tool of ['input', 'evaluate']) {
+        await t.test(tool, async () => {
+            let actions = 0;
+            await withInput(
+                {
+                    inspectChallenge: async () => ({ deniedHits: actions ? ['owned-denial'] : [] }),
+                    suspendBrowserEventsForChallenge: async () => ({ suspended: true }),
+                    keyDown: async () => {},
+                    keyUp: async () => {
+                        ++actions;
+                    },
+                    evaluate: async () => ++actions,
+                },
+                async (input) => {
+                    const args = { targetId: '801', timeout: 1000 };
+                    let handler = input;
+                    if (tool === 'evaluate') {
+                        registerEvaluateTool({ registerTool: (_name, _config, callback) => (handler = callback) });
+                    }
+                    const response = await handler(
+                        tool === 'input'
+                            ? {
+                                  ...args,
+                                  events: [
+                                      { type: 'keydown', key: 'x' },
+                                      { type: 'keyup', key: 'x' },
+                                  ],
+                              }
+                            : { ...args, script: '2 + 2' }
+                    );
+                    const body = JSON.parse(response.content[0].text);
+                    assert.equal(response.isError, true);
+                    assert.equal(actions, 1);
+                    assert.equal(body.error.code, 'CHALLENGE_DENIED');
+                    assert.equal(body.actionStatus, 'completed');
+                    assert.equal(body.verificationRequested, false);
+                    assert.equal(body.verificationStatus, 'blocked');
+                    assert.equal(body.failureStage, 'challenge_inspection');
+                    assert.equal(body.retryable, false);
+                }
+            );
+        });
+    }
 });
 
 test('C31F9 tagged request errors use actual user-action dispatch state', async (t) => {
@@ -626,74 +821,127 @@ test('input acknowledgement follows the current request and nested input scope',
     });
 });
 
-test('input consumer acknowledgement preserves confirmed effects without acknowledging preparation scripts', async (t) => {
+test('selection consumers acknowledge only confirmed input and range results', async (t) => {
     for (const transport of ['extension', 'cdp']) {
-        for (const result of [
-            { type: 'input' },
-            { type: 'range' },
-            { handled: false },
-            { type: 'notfound' },
-            { type: 'unsupported' },
-        ]) {
-            await t.test(`${transport} ${JSON.stringify(result)}`, async () => {
-                const selected = result.type === 'input' || result.type === 'range';
-                const failure = new TimeoutError('Request timeout before dispatch', {
-                    actionExecuted: false,
-                    actionStatus: 'not_started',
-                    retryable: false,
-                });
-                let sendScript;
-                await withInput(
-                    {
-                        keyDown: async () => {
-                            const returned = await sendScript();
-                            if (returned.type === 'input' || returned.type === 'range') {
-                                getUnifiedSession().acknowledgeInputAction();
-                            }
-                            throw failure;
-                        },
-                    },
-                    async (handler, session) => {
-                        const requestContext = () => session.tabLockContext.getStore();
-                        const server = new ExtensionHttpServer({ requestContext });
-                        const cdp = new CDPClient(requestContext);
-                        server.isConnected = () => true;
-                        server.clientSocket = { readyState: 1 };
-                        server.sendMessage = (_socket, message) =>
-                            globalThis.queueMicrotask(() => {
-                                // noinspection JSAccessibilityCheck
-                                server.handleMessage(JSON.stringify({ id: message.id, success: true, data: result }));
-                            });
-                        cdp.ws = {
-                            readyState: 1,
-                            send: (serialized) => {
-                                const message = JSON.parse(serialized);
-                                globalThis.queueMicrotask(() =>
-                                    cdp.handleMessage(JSON.stringify({ id: message.id, result }))
-                                );
+        for (const action of ['select', 'replace']) {
+            for (const result of [
+                { type: 'input', scopeRefId: 'owned' },
+                { type: 'range', scopeRefId: 'owned' },
+                { type: 'unsupported', tag: 'input', inputType: 'number', currentValue: '1' },
+                { type: 'notfound' },
+                { type: 'noscope' },
+            ]) {
+                await t.test(`${transport} ${action} ${result.type}`, async () => {
+                    const selected = result.type === 'input' || result.type === 'range';
+                    const session = getUnifiedSession();
+                    const withUserAction = session.withUserAction.bind(session);
+                    let acknowledged;
+                    let sendScript;
+                    const failure = new TimeoutError('Request timeout before dispatch', {
+                        actionExecuted: false,
+                        actionStatus: 'not_started',
+                        retryable: false,
+                    });
+                    await withInput(
+                        {
+                            withUserAction: (kind, fn, ...args) =>
+                                withUserAction(
+                                    kind,
+                                    async () => {
+                                        try {
+                                            return await fn();
+                                        } finally {
+                                            acknowledged = session.tabLockContext.getStore().userAction.acknowledged;
+                                        }
+                                    },
+                                    ...args
+                                ),
+                            evaluate: async (script) => {
+                                if (script.startsWith('function(findText, nth,')) {
+                                    return sendScript();
+                                }
+                                if (script.startsWith('function(findText, occurrenceNth,')) {
+                                    return { candidates: [] };
+                                }
+                                if (action === 'select') {
+                                    return null;
+                                }
+                                if (script.includes('function(scopeRefId, findText)')) {
+                                    throw failure;
+                                }
+                                return { handled: false };
                             },
-                        };
-                        sendScript = () =>
-                            transport === 'extension'
-                                ? server.sendCommand(
-                                      'debugger_send',
-                                      { method: 'Runtime.callFunctionOn' },
-                                      1000,
-                                      'input'
-                                  )
-                                : cdp.send('Runtime.callFunctionOn', {}, undefined, 1000, false, 'input');
-                        const response = await handler({ timeout: 1000, events: [{ type: 'keydown', key: 'a' }] });
-                        const body = JSON.parse(response.content[0].text);
-                        assert.equal(response.isError, true);
-                        assert.equal(body.eventsExecuted, 0);
-                        assert.equal(body.actionExecuted, selected);
-                        assert.equal(body.actionStatus, selected ? 'unknown' : 'not_started');
-                        assert.equal(body.retryable, false);
-                        assert.equal(server.messageHandlers.size, 0);
-                        assert.equal(cdp.callbacks.size, 0);
-                    }
-                );
-            });
+                        },
+                        async (handler, current) => {
+                            const requestContext = () => current.tabLockContext.getStore();
+                            const server = new ExtensionHttpServer({ requestContext });
+                            const cdp = new CDPClient(requestContext);
+                            server.isConnected = () => true;
+                            server.clientSocket = { readyState: 1 };
+                            server.sendMessage = (_socket, message) =>
+                                globalThis.queueMicrotask(() => {
+                                    server.handleMessage(
+                                        JSON.stringify({ id: message.id, success: true, data: result })
+                                    );
+                                });
+                            cdp.ws = {
+                                readyState: 1,
+                                send: (serialized) => {
+                                    const message = JSON.parse(serialized);
+                                    globalThis.queueMicrotask(() =>
+                                        cdp.handleMessage(JSON.stringify({ id: message.id, result }))
+                                    );
+                                },
+                            };
+                            let sends = 0;
+                            sendScript = () => {
+                                ++sends;
+                                return transport === 'extension'
+                                    ? server.sendCommand(
+                                          'debugger_send',
+                                          { method: 'Runtime.callFunctionOn' },
+                                          1000,
+                                          'input'
+                                      )
+                                    : cdp.send('Runtime.callFunctionOn', {}, undefined, 1000, false, 'input');
+                            };
+                            const event = {
+                                type: action,
+                                find: 'owned',
+                                ...(action === 'replace' ? { text: 'new' } : {}),
+                            };
+                            const response = await handler({ timeout: 1000, events: [event] });
+                            const body = JSON.parse(response.content[0].text);
+                            assert.equal(sends, 1);
+                            assert.equal(acknowledged, selected);
+                            if (selected && action === 'select') {
+                                assert.equal(response.isError, undefined, JSON.stringify(body));
+                                assert.equal(body.eventsExecuted, 1);
+                            } else if (selected) {
+                                assert.equal(response.isError, true);
+                                assert.equal(body.eventsExecuted, 0);
+                                assert.equal(body.actionExecuted, true);
+                                assert.equal(body.actionStatus, 'unknown');
+                                assert.equal(body.retryable, false);
+                            } else {
+                                assert.equal(response.isError, true);
+                                assert.equal(
+                                    body.error.code,
+                                    {
+                                        unsupported: 'UNSUPPORTED_SELECTION',
+                                        notfound: 'TEXT_NOT_FOUND',
+                                        noscope: 'TEXT_SCOPE_NOT_FOUND',
+                                    }[result.type]
+                                );
+                                assert.equal(body.eventsExecuted, 0);
+                                assert.equal(body.actionExecuted, false);
+                            }
+                            assert.equal(server.messageHandlers.size, 0);
+                            assert.equal(cdp.callbacks.size, 0);
+                        }
+                    );
+                });
+            }
         }
     }
 });
@@ -940,6 +1188,17 @@ test('C31F6 trusted execution facts and page provenance override message heurist
 });
 
 test('C31F6 postCondition keeps native protocol and page failures distinct from unavailable context', async () => {
+    const message = 'Error: Request timeout in the page script';
+    const acknowledged = await waitForPostCondition(
+        { evaluate: async () => ({ matched: false, error: message }) },
+        { script: 'false', timeout: 100 },
+        'test'
+    );
+    assert.equal(acknowledged.verificationStatus, 'error');
+    assert.equal(acknowledged.error, message);
+    assert.equal(acknowledged.retryable, false);
+    assert.equal(acknowledged.failure, undefined);
+
     for (const [error, expected] of [
         [
             new CDPError('Runtime.callFunctionOn: execution context invalid', {

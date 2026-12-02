@@ -90,8 +90,7 @@ Chrome 自动查找 Windows App Paths、`PATH`、已安装的 Chrome channels、
     -ExecutablePath 'C:\Browsers\chrome.exe' -ProfileDir 'C:\Temp\mcp-chrome-profile'
 ```
 
-随后调用
-`browse(action="connect", port=9222)`，脚本让 Chrome 进程保持前台运行，并报告退出码；使用独立 profile，避免请求被已有 Chrome 实例接管
+在独立 PowerShell 终端运行脚本，再调用 `browse(action="connect", port=9222)`；使用独立 profile 启动新的 Chrome 进程，脚本等待 Chrome 退出并报告非零退出码
 
 ## 快速开始
 
@@ -195,6 +194,7 @@ null，诊断不可用时返回
 `diagnosticError`
 CDP 查找失败保留 `ELEMENT_NOT_FOUND`，元素等待保留
 `TIMEOUT`，原 URL 和日志字段继续保留，诊断在退出失败目标作用域前读取，不重放输入
+元素等待在两次轮询检查之间到达期限时，超时响应保留此前取得的观测；取消及提前结束请求预算的错误保留原错误
 
 两种 backend 的定向操作均直接查询
 `target.nth`，支持超过默认 50 条候选展示上限及纯文本第 200 项之后的索引；单目标结果只表示该目标是否存在，未经独立统计时，诊断中的
@@ -278,10 +278,10 @@ input 与 evaluate 分别报告执行事实和后置验证：
 
 - `verificationStatus`
     - 取值：`matched`、`not_matched`、`unavailable`、`error`
-    - 含义：后置条件观测结果
+    - 含义：`verificationRequested=true` 时的后置条件观测结果
 
 - `failureStage`
-    - 取值：context、precondition、queue、action、verification 或 output
+    - 取值包括 `context`、`precondition`、`queue`、`action`、`challenge_inspection`、`verification`、`diagnostics`、`cleanup` 和 `output`
     - 含义：失败阶段
 
 - `retryable`
@@ -306,6 +306,7 @@ input 与 evaluate 分别报告执行事实和后置验证：
 `false/not_started/context`，原错误 context 保留辅助操作自身的执行事实，已确认的前序输入继续计数，迟到回执不派发或重放用户动作
 
 页面条件不匹配返回 `false/not_started/precondition`，目标诊断读取当前 tab 实时状态
+Extension 的 stealth 输入带 `expectedUrl` 时会在实际执行时再次检查主页面 URL；iframe 受浏览器同源规则限制、无法读取该 URL 时，输入不执行并返回 `ACTION_PRECONDITION_FAILED`
 
 ### 原生失败与诊断
 
@@ -354,7 +355,8 @@ warning/error 和失败网络请求摘要，也覆盖首次 `open` 自动创建�
 `wait="networkidle"`，等待器会在命令前建立，并绑定命令产生的新主文档，上一导航的迟到生命周期事件不会提前完成等待，CDP 模式的
 `networkidle` 等待当前主 frame loader 的 `networkIdle`
 事件；Extension 模式会等待当前文档完成、所有已跟踪响应 body 结束和 500
-ms 静默窗口，请求跟踪发生丢失时返回超时，不会误报空闲，`close` 必须传 `targetId`，且只关闭该页面，不会关闭整个 CDP 连接
+ms 静默窗口，请求跟踪发生丢失时返回超时，不会误报空闲
+`open`、`back`、`forward` 和 `refresh` 支持指定 `targetId`，省略时使用默认目标；`attach` 和 `close` 必须传 `targetId`，`close` 只关闭指定页面，保留 CDP 连接
 
 Extension 模式的 `back/forward` 在可访问的主文档中逐项访问相邻历史，之前通过 `open`
 创建且没有用户交互的历史项也会保留；导航使用隔离环境中的浏览器 History API，页面保持后台，导航过程不附加 debugger
@@ -397,10 +399,15 @@ evaluate 在成功、动作失败、后置验证不匹配和输出失败时保�
 `browse` 仅 `open`、`back`、`forward`、`refresh`、`close` 接受这两个条件，`attach` 等其他动作在改变目标前返回
 `INVALID_ARGUMENT`
 
+比较结果不符导致动作被拒时，`error.context.mismatchedConditions` 列出未匹配项，例如 `url`、`revision`、`targetId` 或
+`documentId`；服务按原值比较，脱敏后的两个 URL 有时显示相同
+
+页面状态读取失败或文档身份无法确认时，响应省略不匹配项；被拒的动作未派发，页面权限仍按原规则检查
+
 显式 `manage(action="adoptPage", targetId=...)` 将已有页面设为完整受控页，不聚焦或导航，`browse attach`
 只选择目标；创建来源、分组归属和颜色不决定页面权限，`releasePage`
-撤销完整权限，保留页面、窗口归属和分组，清理 MCP 日志状态、debugger 和 console 采集资源；Chrome 阻止资源清理时返回
-`warnings`，完整权限仍被撤销
+撤销完整权限，删除受控记录及其中的 `taskHint`、`note` 和受控来源；页面、窗口归属和分组保留，MCP 日志和调试资源随操作清理
+Chrome 阻止资源清理时返回 `warnings`，完整权限仍被撤销
 
 受控权限在 Service
 Worker 重启后保留，重载 Extension 后，仍存活且原文档身份一致的受控页也会恢复权限，无需刷新页面或重新 adopt；文档身份不可取得的页面在重载
@@ -411,7 +418,7 @@ Extension 后需要显式
 
 通过 `manage(action="grantReadAccess", targetId=...)` 授予普通读取权限，用 `revokeReadAccess`
 撤销，无需点击 popup；两个动作必须显式指定目标，可传
-`expectedUrl`/`expectedRevision`；授权限定当前调用服务器实例、documentId、URL 和 revision，存储失败返回错误，不报告授权成功；popup
+`expectedUrl`/`expectedRevision`；Extension 保存变更前再次核对通过条件检查的文档，授权限定当前调用服务器实例、文档、URL 和 revision；popup
 保留为可选入口，同一连接和文档未变化时，
 Service
 Worker 重启后仍可读取；导航、关闭页面或断开连接后授权失效，仅指定 `targetId`
@@ -421,9 +428,12 @@ Cookie 工具仍按独立的 URL/name 过滤规则执行
 页面管理或导航因缺少受控权限而被拒绝时，不更新 revision，已有有效的普通只读授权保持不变
 
 `manage(action="pageMetadata", targetId=...)` 读取或更新 `taskHint`、`note`，支持
-`expectedUrl`/`expectedRevision`，条件不符时返回 `ACTION_PRECONDITION_FAILED`，不读取或更新备注；Extension 持久保存来源
-`origin=created/adopted/unknown`、创建时间和任务备注；旧 v1 记录迁移为 unknown，受控访问保持可用；Server 重启后以 Extension 返回的最新元数据为准，存储失败明确报错；
+`expectedUrl`/`expectedRevision`，Extension 在保存带条件的更新前再次核对请求绑定的页面，条件不符时返回 `ACTION_PRECONDITION_FAILED`，保留原备注
+
+Extension 持久保存来源 `origin=created/adopted/unknown`、创建时间和任务备注；旧 v1 记录迁移为 unknown，受控访问保持可用；Server 重启后以 Extension 返回的最新元数据为准，存储失败明确报错；
 CDP 元数据保存在当前 Server 进程中；来源、文档身份及可信原生关系由 Extension 维护，备注不授予内容访问权限
+
+管理请求到期或取消时，Extension 停止等待页面和权限读取；已发给 Chrome 的存储写入继续等待回执，再释放操作锁，写入失败返回错误
 
 执行任务先 `browse list`，按任务名称和备注选择已有页面，后台 `attach` 复用；确无合适页才 `newPage`，同时设置
 `taskHint`
@@ -437,7 +447,8 @@ CDP 元数据保存在当前 Server 进程中；来源、文档身份及可信�
 为工作组自主选择简短用途名，如 MCP·发版，用已有 `updateGroup` 设置；内部子任务沿用原组，完整任务信息留在页面备注中
 新组初始名称为 MCP 加上长度受限的 taskHint、URL 主机名或“浏览”，同名新组用序号区分；新组初始展开，后续创建及备注变化保留用户标题、颜色和折叠状态
 操作冻结的可信工具组时自动展开并保持前台标签，用户组、混合组和其他活动连接的组保持原状；名称、颜色和折叠更新独立于页面脚本执行，展开可以恢复被冻结的页面
-移动、关闭或原生成员变化会清理失效关系；无普通窗口时返回错误，缓存丢失不创建窗口
+移动、关闭或原生成员变化会清理失效关系，缓存窗口关闭后，`newPage` 使用其他现有普通窗口
+Extension 找不到普通窗口或在创建前查询失败时，返回 `actionStatus="not_started"` 和 `failureStage="preflight"`；创建请求已发给 Chrome 且结果未确认时，返回 `CREATE_RESULT_UNKNOWN`
 
 任务完成后通过已有 close/release 处理明确页面集合，默认只关闭本任务创建且备注明确临时的页面；保留 adopted/unknown、产物页、可复用测试页和混合用户组，按已有入口释放已不用的临时权限；
 显式授权关闭继续使用原受控页合同，断线及闲置不关闭页面；原生分组仅支持 Extension，CDP 接受纯
@@ -452,7 +463,7 @@ ms；观测缺失或中断时返回错误，默认 `load` 路径不为网络空�
 `challengeState="unverified"`，普通标题与普通 headers 继续等待可见内容检查，在原请求期限内重新读取；检查预算耗尽且未取得验证证据时，返回
 `TIMEOUT`、`verificationStatus="unavailable"` 和 `autoRetry=false`；原生读取回执未知时，`verificationActionExecuted` 与
 `verificationActionStatus` 保留 unknown；已观察到的验证继续返回 `CHALLENGE_TIMEOUT`
-与实际类型，导航已完成时保留完成事实，只读重试不重放导航或业务动作
+与实际类型；导航或脚本已完成时，检查到期仍保留 `actionStatus="completed"`，只读重试不重放原动作
 
 `open`、`back`、`forward`、`refresh`、`input` 和 `evaluate` 之后，MCP Chrome 会等待 Cloudflare JS Challenge 或 Turnstile
 checkbox，Extension 模式下，导航先不启用 debugger 日志采集；Challenge 标题持续期间，前八秒只被动读取真实 tab 标题，interstitial
@@ -534,6 +545,7 @@ Mode 和 IP 声誉检查无法靠等待或点击 checkbox 完成，之后的正�
 Extension 和 CDP 后台页的默认无修饰键元素左键单击使用经过可操作性检查的合成事件，返回 `warnings` 并说明
 `isTrusted=false`，保持标签页在后台；活动且可渲染的页使用原生 precise 输入，humanize 单击保留鼠标移动，Extension
 后台坐标点击、移动或带修饰键／多击的鼠标动作可显式使用 `manage(action="inputMode",inputMode="stealth")`，鼠标按键清理保持可用
+Extension 的合成输入确认 URL 不匹配时停止输入，`mismatchedConditions` 包含 `url`；无法读取 URL 时也停止输入，响应省略该字段
 
 `events` 至少需要一个事件，参数：`humanize` 启用贝塞尔曲线移动和随机延迟，`diagnostics=true` 返回动作后新增 console
 warning/error 和失败网络请求， `postCondition`
@@ -551,6 +563,7 @@ selector 语法错误、页面抛错或 reject 返回
 `error`，异常值转成字符串时再次抛错仍保留页面错误来源，文案中的 frame 或 timeout 不改变分类；已完成输入保留
 `actionStatus="completed"`、`failureStage="verification"` 和顶层 `retryable=false`，`postCondition.retryable`
 表示能否单独重试校验，验证同时受主动作总期限限制，总预算耗尽时不再发起检查
+CDP 中，脚本条件首次执行前，内置检查可以在原 iframe 中获取新的执行上下文；脚本条件执行后，后续校验仍在原文档中进行
 
 取消会中断验证读取和轮询等待，input 在后继排队动作开始前，有界尝试释放本请求新按下的键，保留请求开始前已按住的键，释放失败保留诊断
 
@@ -747,7 +760,7 @@ event 的站点需按实际行为验证；页面在 `change` handler 中自动�
 
 文本提取对整页和所选 HTML 元素使用浏览器的 `innerText`，已渲染区域不包含后代 `style`/`script`
 源码或隐藏后代文本；显式选择不可渲染的 HTML 元素时遵循浏览器 `innerText` 规则，SVG/XML 节点使用
-`textContent`，源码请使用 `html`
+`textContent`，没有 HTML body 的文档默认读取根元素，源码请使用 `html`
 
 #### 文本窗口
 
@@ -763,7 +776,7 @@ event 的站点需按实际行为验证；页面在 `change` handler 中自动�
 MiB，单次请求累计限制 8 MiB，目录导出逐张读取与写入，索引的 `omitted`
 记录不可用或超额原因
 内联输出保留前 20 张图片，采用相同的省略原因与字节预算，`frameHtml` 在 `frame`
-路由后读取当前文档，HTML 与图片的最终选取使用完整语义定位、exact 和 nth 条件
+路由后读取当前文档，HTML 与图片使用同一个目标，支持坐标定位、`exact` 和 `nth` 条件
 
 #### 截图
 
@@ -771,32 +784,46 @@ MiB，单次请求累计限制 8 MiB，目录导出逐张读取与写入，索�
 目标未匹配、`nth` 越界或尺寸为零时返回目标错误，响应包含
 `metadata.format`、`width`、`height`、`dimensionSource`、`byteSize`、`fullPage`、`scale`、`clip` 与 `capabilities`
 
-截图限制为单边 16,384 像素、总计 12,000,000 像素、预计 RGBA 内存 48 MiB 与编码数据 25 MiB，超限返回
-`SCREENSHOT_BUDGET_EXCEEDED` 及对应上限；基准 PNG 在读取前检查文件大小，对比限制单个 PNG 为 25
-MiB 与 12,000,000 像素；解压输出与 scanline 长度须匹配已校验尺寸，损坏或异常膨胀的 PNG 返回错误，较大截图使用 `clip` 或
-`scale` 缩小
+截图限制为单边 16,384 像素、总计 12,000,000 像素、预计 RGBA 内存 48 MiB 与编码数据 25 MiB
+两种后端在采集前按设备像素比检查物理尺寸，返回或保存前再检查编码图像的实际宽高
+超限返回 `SCREENSHOT_BUDGET_EXCEEDED`，实际尺寸无法读取时返回 `SCREENSHOT_DIMENSIONS_UNAVAILABLE`
+实际宽高检查未通过时，错误会注明采集已完成，图像不返回、不保存
+
+基准 PNG 读取前检查文件大小，对比限制单个 PNG 为 25 MiB 与 12,000,000 像素
+解压输出与 scanline 长度须匹配已校验尺寸，损坏或异常膨胀的 PNG 返回错误
+用 `clip` 或 `scale` 缩小截图；截图符合采集预算但超过客户端的内联消息上限时，用 `output` 保存文件
 
 两种后端的截图和 diagnosticBundle 均报告 `hiddenTabScreenshot=false`，Extension 隐藏页返回
-`HIDDEN_TAB_SCREENSHOT`，整页截图保留当前视口与设备模拟
+`HIDDEN_TAB_SCREENSHOT`，截图保持活动标签页不变，整页截图保留当前视口与设备模拟
+Extension 在截图区域超出视口时分区采集 PNG，保持页面尺寸与滚动位置，每块临时 PNG 和最终的 PNG、JPEG 或 WebP 分别检查编码大小
+几何读取、图像采集和输出绑定同一根文档与所选 iframe 文档，文档身份不匹配时返回 `SCREENSHOT_DOCUMENT_CHANGED`
+工具准备好截图与差异图后再写入目标路径，只有一个文件写入成功时，错误通过 `error.context.publishedOutputs` 返回已写入的路径
+动态页面的各区可来自不同绘制时刻，取消或超时后停止剩余采集或转换工作，使用匹配的 Server 与 Extension 构建启用这些检查
+
 其他 debugger 占用 precise 路径时，可视区域 fallback 在内联与文件输出中报告
 `metadata.degraded`、`metadata.fallback` 和 `metadata.limitations`
 窗口级捕获期间活动 tab 变化时丢弃图像，包括 A→B→A；不支持的 fallback 参数返回 `SCREENSHOT_FALLBACK_UNSUPPORTED`
 
-元素截图按实际定位包含块计算 overflow 祖先的已绘制交集，包含直接 absolute 目标及 absolute/fixed 祖先中的普通流后代，保持滚动位置与视口大小；发生裁剪时返回
-`clippedToVisibleArea=true`，完全不可见时返回 `ELEMENT_NOT_VISIBLE`，无法准确映射的 overflow 变换返回
-`FRAME_GEOMETRY_UNAVAILABLE`
+元素截图按实际定位包含块计算 overflow 祖先的已绘制交集，包含直接 absolute 目标及 absolute/fixed 祖先中的普通流后代
+CDP 对元素和 iframe 均识别独立 CSS `translate`、`rotate`、`scale` 及对应 `will-change` 提示建立的定位包含块，例如 `rotate: x 0deg` 可使 fixed 后代受祖先的 overflow 裁剪
 
-Extension 的自动 iframe 元素裁剪要求可用的仅平移偏移，iframe 或其 composed 祖先的 Motion Path 旋转返回
-`FRAME_GEOMETRY_UNAVAILABLE`，显式零旋转的 Motion Path 保留平移映射
-CDP 通过原生 frame 几何映射目标四角，几何不可用或存在非仿射变换时返回 `FRAME_GEOMETRY_UNAVAILABLE`
-两种后端均将根视口矩形加上根页面滚动量，得到页面坐标的截图区域；操作后恢复原 frame，Extension 同时恢复 documentId，显式
-`clip` 使用根页面坐标
+截图保持滚动位置与视口大小；发生裁剪时返回 `clippedToVisibleArea=true`，完全不可见时返回 `ELEMENT_NOT_VISIBLE`
+CDP 自动裁剪遇到无法映射的 overflow 几何时返回 `FRAME_GEOMETRY_UNAVAILABLE`，包括裁剪祖先使用非默认 `overflow-clip-margin` 的情况
+
+iframe 元素截图检查每一级父 frame 的可见区域，Extension 在同一次布局读取中获取偏移与可见区域
+自动裁剪只支持平移偏移，显式零旋转的 Motion Path 保留此映射；旧 Extension 只返回可见区域时，将 Server 和 Extension 更新为匹配的构建
+CDP 通过原生 frame 几何映射目标四角，frame 完全可见时支持仿射旋转，无法可靠映射裁剪区域时返回 `FRAME_GEOMETRY_UNAVAILABLE`
+两种后端均用根视口矩形加上根页面滚动量，得到页面坐标的截图区域；操作后恢复原 frame，Extension 同时恢复文档 ID，显式 `clip` 使用根页面坐标
 
 #### 状态与元信息
 
-`state` 返回 `interactiveElements`，两种后端的 metadata 均返回 `frames` 与实际文档 `url`，Extension `frame`
-路由返回所选文档地址
+默认 `state` 的 `interactiveElements` 最多返回 100 条，选取时优先保留可见控件，返回时保持文档顺序
+两种后端均检查零尺寸、CSS `visibility`、祖先透明和祖先隐藏内容
+`visible` 表示 CSS 与布局状态，视口裁剪、合成效果与遮挡需单独判断；命中情况查看 `covered` 和输入可操作性结果
+
+两种后端的 metadata 均返回 `frames` 与实际文档 `url`，Extension `frame` 路由返回所选文档地址
 CDP 无法取得的已声明帧字段保留为 `null`，包括 DOM selector 与所属元素 rect，帧树顺序和 ID 保持不变
+元信息和诊断包的内联与文件输出都遮蔽 `unavailableFrames` 和 `frames[].unavailableReason` 中的 URL 敏感值
 
 元信息包含当前 `managed` 状态与 `createdBy`、`createdAt`、`lastUsedAt`、`taskHint`、`note`，与
 `browse list`、`manage pageMetadata` 一致，内联与文件输出使用相同字段
@@ -830,11 +857,12 @@ DOMSnapshot 返回整页快照，传入 `target`、`frame` 或
 两种后端的 accessibility state 均通过 `target` 限定所选元素及其后代，`depth` 从该子树根部计算，CDP 后台文档的 role/name
 定位读取所选 frame 的浏览器可访问性快照，保留子串、名称精确匹配与 `nth`，保持标签页在后台
 
-accessibility state 生成元素名称与正文时不读取 hidden/password/file input 的 value getter，默认
-`all`、指定子树和文件输出采用同一规则
-隐藏控件保留名称与
-`visible=false`；标签、placeholder 和 title 提供名称，普通 input 在 `value` 与 `pageContent`
-中单独保留当前值，有名称时也保留，submit 标签保留完整文本，显式脚本、HTML 与属性读取保持原有行为
+`interactiveElements` 最多返回 100 条，超出时优先保留可见控件，剩余位置保留带名称和 `visible=false` 的隐藏控件，返回顺序仍与文档一致
+Extension 的树文本仍包含隐藏元素，独立 SVG 从文档根读取状态；MCP 宿主限制内联文本长度时，用 `output` 保存完整的 `state` 或 `domsnapshot` 结果
+
+accessibility state 生成元素名称与正文时不读取 hidden/password/file input 的 value getter，默认 `all`、指定子树和文件输出采用同一规则
+标签、placeholder 和 title 提供名称，普通 input 在 `value` 与 `pageContent` 中单独保留当前值，有名称时也保留
+submit 标签保留完整文本，显式脚本、HTML 与属性读取保持原有行为
 
 ### wait - 等待条件
 
@@ -861,23 +889,24 @@ CDP idle 包含调用前已在途的页面请求，独立 idle 与同文档 `net
 
 在页面上下文执行 JavaScript
 
-| 参数                 | 描述                                                    |
-| -------------------- | ------------------------------------------------------- |
-| `script`             | JavaScript 代码，裸 `return` 语句自动包裹 IIFE          |
-| `scriptFile`         | 从本地文件读取脚本，与 `script` 二选一                  |
-| `args`               | 函数参数，`[]` 调用零参函数；省略时按原脚本语义执行     |
-| `mode`               | `precise`（默认，debugger API）或 `stealth`（JS 注入）  |
-| `staleContextRetry`  | iframe stale context 策略，`never`（默认）或 `readOnly` |
-| `output`             | 将结果保存到文件                                        |
-| `targetId` / `tabId` | 在两种 backend 中指定页面（`tabId` 为兼容别名）         |
-| `frame`              | 指定子 iframe 或逐层选择器／索引路径，两种后端均支持    |
-| `timeout`            | 端到端超时预算（毫秒）                                  |
-| `diagnostics`        | 执行后返回新增 console warning/error 和失败网络请求摘要 |
-| `postCondition`      | 执行后等待文本、selector、URL 片段或脚本结果匹配        |
+| 参数                 | 描述                                                                  |
+| -------------------- | --------------------------------------------------------------------- |
+| `script`             | JavaScript 代码，裸 `return` 语句自动包裹 IIFE                        |
+| `scriptFile`         | 从本地文件读取脚本，与 `script` 二选一                                |
+| `args`               | 函数参数，`[]` 调用零参函数；省略时执行原脚本，函数表达式只返回函数值 |
+| `mode`               | `precise`（默认，debugger API）或 `stealth`（JS 注入）                |
+| `staleContextRetry`  | iframe stale context 策略，`never`（默认）或 `readOnly`               |
+| `output`             | 将结果保存到文件                                                      |
+| `targetId` / `tabId` | 在两种 backend 中指定页面（`tabId` 为兼容别名）                       |
+| `frame`              | 指定子 iframe 或逐层选择器／索引路径，两种后端均支持                  |
+| `timeout`            | 端到端超时预算（毫秒）                                                |
+| `diagnostics`        | 执行后返回新增 console warning/error 和失败网络请求摘要               |
+| `postCondition`      | 执行后等待文本、selector、URL 片段或脚本结果匹配                      |
 
-`script` 和 `scriptFile` 至少提供一个，互斥使用，相对 `scriptFile` 和 `output` 路径默认写到 `mcp-chrome`
-管理的系统临时目录，需要把文件留在当前工作目录时，用 `cwd:relative/path` 显式指定，相对路径会拒绝
-`..`，Windows 下也会拒绝 `:`，避免落到 NTFS alternate data stream，`output` 对字符串写原始文本，对其他类型写 JSON
+`script` 和 `scriptFile` 二选一；不带前缀的相对 `scriptFile` 和 `output` 路径以受控临时目录为基准
+`cwd:relative/path` 以 MCP 服务进程的工作目录（`process.cwd()`）为基准，调用会话改用其他 worktree 时，该基准保持不变
+查找输出时使用响应返回的绝对路径 `output` 或 `path`；相对路径会拒绝 `..`，Windows 下也会拒绝 `:`，避免访问 NTFS alternate data stream
+文件原样保存字符串；JSON 文件以 LF 结尾，自动保存采用同一约定；precise 路径识别到函数返回值时标明 `resultType="function"`，省略 `args` 的成功响应会提示函数表达式的调用方式
 
 结果超过 100KB 时自动写入文件到受控的系统临时目录，返回文件路径和大小，返回 DOM 节点、`NodeList` 或 `HTMLCollection`
 时返回 `NON_SERIALIZABLE_EVALUATE_RESULT`，并提示改为返回 `textContent`、`outerHTML`
@@ -895,14 +924,17 @@ document 时，
 CDP
 iframe 支持 `never`，请求 `readOnly` 时在脚本派发前返回 `DRIVER_CAPABILITY_ERROR`、`actionExecuted=false` 和
 `actionStatus="not_started"`
-两种 backend 的 `Runtime.evaluate` 发出后发生 stale context 时均返回
-`actionExecuted=true`、`actionStatus="unknown"`
-和
-`retryable=false`，因为脚本可能已经产生部分副作用，但无法取得最终结果，CDP 保留原生 `CDP_ERROR`
+已派发的脚本在返回前失去页面或执行上下文时，`actionStatus="unknown"` 和 `retryable=false` 表示结果待查
+Extension debugger 返回 `actionExecuted="unknown"`；直连 CDP 对已派发命令保留 `actionExecuted=true` 和原生 `CDP_ERROR`，动作效果通过独立页面读取核对
 
-evaluate 的总 timeout 同时限制后置验证，总期限已到时保持主动作 completed，并返回验证 unavailable
-排队中超时且脚本未派发时，公开结果保留
-`actionExecuted=false` 与 queue 阶段；已经派发且回执不明的脚本保持 unknown，按结果单独读取页面
+evaluate 的总 timeout 同时限制已请求的后置验证，动作完成后总期限耗尽时，主动作保持 `completed`，验证结果为 `unavailable`
+排队超时且脚本未派发时，响应保留 `actionExecuted=false` 与 `queue` 阶段；脚本已派发但未收到回执时，响应保持 `unknown`，请单独读取页面确认效果
+
+`input` 和 `evaluate` 的主动作已完成时，辅助请求未收到回执，主动作仍为 `actionStatus="completed"`、`retryable=false`
+工具错误保留原错误码和消息，未收到回执的请求在 `error.context.auxiliaryAction` 中报告阶段和状态
+`challenge_inspection` 表示自动页面检查，`verificationRequested=false` 表示调用者未传 `postCondition`
+辅助读取的未确认状态分别见 `postCondition.failure`、`pageContext.contextFailure` 或 `diagnosticsFailure`
+页面的后置脚本返回异常时，响应提供 `verificationStatus="error"` 和 `postCondition.error`，异常消息提到超时或断连时仍按页面错误处理
 
 Extension precise 主 frame 的对象结果，显式指定 `output` 时字符预算为 16
 Mi（16777216），未指定时保留 1000000，自动保存使用同一上限
@@ -1049,11 +1081,13 @@ normal 支持多 URL 及同时移入已有受控页，popup 只接受一个页�
 `WINDOW_UPDATE_NOT_OBSERVED`
 返回部分执行状态及最后观测的窗口信息，再次更新前用 `browse list`
 检查实际状态；Chrome 因窗口超出可见屏幕范围而拒绝 bounds 时，使用当前屏幕可用区域内的坐标和尺寸；响应保留原始几何错误，不附带页面激活提示
+需要恢复指定位置和尺寸时，随 `windowState="normal"` 传入 bounds；省略时由 Chrome 和窗口管理器选择恢复后的尺寸
+`focused=false` 交给 Chrome 处理，工具不会聚焦其他窗口，实际焦点状态查看 `after.focused`
 
 `browse list` 默认 `details="summary"`，返回页面标识、URL/标题、位置、managed/revision 和元数据；传 `details="full"`
 获取选中、静音、自动丢弃、来源 tab ID 和可用原生只读属性，false 值保留；`targetIds` 与 `managedOnly=true`
 筛选页面及所属窗口、分组；`totalTargetCount`、`totalWindowCount` 和 `totalTabCount` 区分总量与选中数量；窗口通过
-`targetIds` 引用页面，完整结果以 `favIconInline=true` 标明未内联的 favicon data URL
+`targetIds` 引用页面；完整列表和页面管理回执省略 favicon data URL 的字节，并返回 `favIconInline=true`
 
 分组保留名称、颜色、折叠/共享、窗口、首个成员位置和成员 ID，颜色属于分组；原生只读属性用于回显，写入仍按各动作支持的字段校验；列表操作只读取这些元数据，保持页面正文、导航和焦点不变；旧 Extension 只返回分组摘要、
 未提供成员数组时，按同次响应的窗口和 tab 归属恢复组成员及首个成员位置，summary/full 和筛选共用该结果；完全没有分组信息时，响应省略
@@ -1077,12 +1111,15 @@ UI 配置明确报错；`newWindow` 的 `url` 与 `urls` 互斥，在 normal 窗
 - `safe`（默认）— 最小改动（移除 `navigator.webdriver`、清理 CDP 痕迹）
 - `aggressive` — 增加少量 WebGL/插件/语言等指纹修补（不等于完整伪装）
 
+复用同一 CDP 连接时，从 `safe` 改为 `aggressive` 或反向调整前，先用 `stealth=off` 移除该连接的页面脚本；脚本变更结果未知时，先结束原连接
+
 页面管理使用 30000 ms 请求期限，`newPage` 传入 `timeout` 时采用该值，排队变更超期后在派发前返回错误；未附页面条件的
 `pageMetadata`
 使用显式 target 独立读取、更新或清空，同页或其他页面的长等待期间均可执行，每个请求保留自己的 URL/revision 条件；带条件的备注操作仍串行检查条件
 
-分组操作与页面解除受控按涉及页面串行执行，持锁期间重新核对原生成员和权限；创建页面使用 `active`，`activate` 仅适用于
-`movePage`
+分组操作与页面解除受控按涉及页面串行执行，持锁期间重新核对原生成员和权限
+工作组查询和 iframe 只读授权检查沿用原请求期限；已发给 Chrome 的分组变更继续等待原生回执
+创建页面使用 `active`，`activate` 仅适用于 `movePage`
 
 ### 浏览器事件与原文件
 
@@ -1147,13 +1184,21 @@ manage(action="route", route={
 ```
 
 `continue` 接受可选的 `request:{url?,method?,headers?,body?}`，headers 使用 `{name,value}` 数组；`fulfill` 要求
-`response:{status,statusText?,headers?,body?}`，`fail` 接受原生 `errorReason`，默认 `Aborted`；使用 `op:"remove"`
-和规则引用删除规则，未匹配请求立即继续；匹配请求暂停超过 30 秒，或发生取消、导航、解除受控、所属连接断开时，中止未解决的请求；原生命令回执丢失时保留未知状态，不自动重发，`clear`
-清除读取缓存，活动暂停请求和弹窗保留处理引用；原始 `manage cdp` 的 Fetch 命令共用这些归属与清理规则
+`response:{status,statusText?,headers?,body?}`，`fail` 接受原生 `errorReason`，默认 `Aborted`
+
+使用 `op:"remove"` 和规则引用删除规则；排队期间取消会保留规则，删除开始后，即使调用方取消，工具仍等待清理并应用剩余的 Fetch 配置
+`ROUTE_REMOVE_PARTIAL` 返回已移除的规则、剩余规则数和未解决的暂停请求引用；`fetchConfiguration` 为 `unknown` 时，`fetchEnabled` 保留原生状态确认前的值
+
+未匹配请求立即继续；匹配请求暂停超过 30 秒，或发生取消、导航、解除受控、所属连接断开时，中止未解决的请求；原生命令回执丢失时保留未知状态，不自动重发
+`clear` 清除读取缓存，活动暂停请求和弹窗保留处理引用；原始 `manage cdp` 的 Fetch 命令共用这些归属与清理规则
 
 HTTP 认证使用 `auth:{op:"set",scope:{source:"Server"|"Proxy",origin,realm?},username,password}`
 凭证只在内存中用于该页面和精确的挑战范围，失败后重复挑战会取消；通过 `logs(type="network",view="auth")`
 读取脱敏状态，`auth:{op:"clear"}` 清除凭证
+
+清除凭证或 `download:{op:"stop"}` 在排队期间取消时保留原状态；操作开始后，Fetch 清理在独立的命令时限内等待原生会话回执
+原始 Fetch 认证保持启用时，原有请求方仍可处理对应的认证暂停
+部分完成时返回 `HTTP_AUTH_CLEAR_PARTIAL` 或 `DOWNLOAD_STOP_PARTIAL`，并给出本地已发生的变化、Fetch 配置状态和未解决的暂停请求引用
 
 #### 保存下载文件
 
@@ -1167,10 +1212,12 @@ manage(action="download", download={op:"save",ref:"DOWNLOAD_REF",output:"tmp:att
 
 原生下载 GUID 和状态区分“下载完成”与“原文件可交付”，`save` 要求下载已完成且 `artifact="available"`
 保存操作使用截获的原响应，不重新请求下载 URL，原生 Save
-As、blob 下载或浏览器安全限制可使文件不可用，结果会说明原因；共享浏览器的下载策略保持原值，这条收件路径同样要求正文小于 16
-MiB，`download:{op:"stop"}`
-结束观察并释放拦截；停止、暂停或文档变化后，迟到正文保持原观察归属，后续同 URL 下载的新 GUID 不继承该正文；原始正文仅在 frame、URL、原生 session、观察代次及文档版本一致且候选唯一时绑定 GUID；
-已可靠绑定的历史下载继续按原引用读取，直到缓存淘汰或 controller 释放
+As、blob 下载或浏览器安全限制可使文件不可用，结果会说明原因；共享浏览器的下载策略保持原值，收集原始正文要求文件小于 16 MiB
+正文超限或读取失败时，原始响应继续，`artifact="unavailable"` 表示无法交付捕获文件，原生下载状态单独报告
+`download:{op:"stop"}` 结束观察，原始响应继续
+已交还给 Chrome 且可成为下载的响应均参与 GUID 匹配，包括未捕获正文的响应；仍在读取的响应与同 URL 已直通的响应分别处理
+来源无法确认时，Chrome 继续下载，工具返回 `artifact="unavailable"` 并说明文件不可保存的原因
+停止观察或文档变化时，尚未绑定的正文失效；已匹配的历史下载继续按原引用读取，直到缓存淘汰或 controller 释放
 
 引用绑定 Server 实例、页面和连接代次，失效或其他实例的引用会被拒绝；默认目标事件配置等待临时选页恢复，带 ref 的弹窗和 Fetch 处理保持独立；同一 Server 重连后等待旧事件资源清理完成再配置新观察；
 已有页面迁入新窗口与解除受控共用成员页锁，临时选页期间继续记录原页面在途请求的终态；处理 Cloudflare 前结束当前 Fetch 控制并暂停这些观察，再解除 debugger 附加；查看返回的
@@ -1183,8 +1230,8 @@ MiB，`download:{op:"stop"}`
 `cleanupFailures` 保留字符串数组，配套 `cleanupFailureDetails` 记录发生时间、阶段、已观测 ref 或 request
 ID、目标、owner 与 session
 generation
-每个 controller 最多保存 20 条，dispose 时清除；新 controller 从空记录开始，已经返回的详情保留原始归属；控制台 metadata 和错误消息遮蔽 URL 中的敏感查询值，
-显式请求的页面文本和正文文件保留原内容
+每个 controller 最多保存 20 条，dispose 时清除；新 controller 从空记录开始，已经返回的详情保留原始归属
+控制台文本和清理错误消息遮蔽 HTTP(S) 和 WebSocket URL 中的用户信息与敏感查询值；显式请求的页面文本和正文文件保留原内容
 
 ### logs - 浏览器日志
 
@@ -1205,20 +1252,24 @@ console 调用即使时间戳和文本相同，也会保留各自的级别和次
 时才完成记录，不会在收到 headers 时提前结束，因此 body 失败会同时保留 HTTP
 status 和
 `errorText`，传输中的 body 也会继续计入 `networkidle`，日志尽量返回 `method`、
-`url`、`status`、`timestamp`、`duration`，URL
-query 中常见的认证、签名、密码和 token 参数会在内联响应、diagnostics 和 显式 `output` 文件中替换为 `[REDACTED]`，并返回
-`urlRedacted`、`urlOriginalLength` 和
-`redactedQueryParameters`，内联 network 结果会把脱敏后的单条 URL 限制为 2048 字符，截断时返回 `urlLength` 和
-`urlTruncated: true`，`urlPattern` 支持 `*` 匹配任意长度字符、`?` 匹配单个字符，`tabId`
+`url`、`status`、`timestamp`、`duration`；URL 中的用户信息及常见认证、签名、密码和 token 查询值会在内联响应、diagnostics 和显式 `output` 文件中替换为 `[REDACTED]`，并返回
+`urlRedacted`、`urlOriginalLength` 和 `redactedQueryParameters`
+内联 network 摘要将脱敏后的单条 URL 限制为 2048 字符，截断时返回 `urlLength` 和 `urlTruncated: true`；两个长度字段均使用脱敏和截断展示前的采集值
+用条目的 `ref` 读取详情，或用 `output` 保存网络摘要，回执省略文件中的网络摘要条目
+其他事件视图的文件回执保留引用，包括暂停请求和下载
+`urlPattern` 支持 `*` 匹配任意长度字符、`?` 匹配单个字符，`tabId`
 指定目标 Tab（Extension 模式），`frame` 不适用于日志；network 各视图中的 `urlPattern`
-按请求 URL 过滤，包含暂停请求和认证事件，过滤后再应用 `limit`；`clear` 保留仍需处理的请求
+按请求 URL 过滤，包含暂停请求和认证事件，过滤后再应用 `limit`
+`clear: true` 只移除匹配的条目，`limit` 只限制返回条数；摘要和详情中的在途请求使用原 `ref` 记录终态，仍需处理的请求继续保留
 
 Extension debugger 不可用时，network 每次读取都会刷新 performance 记录并标记
 `source="performance"`；状态使用浏览器提供的 `responseStatus`，无法取得时为
-`0`，未知请求方法保留空值，重复读取保留记录序列号；`clear`
-清除 MCP 记录并推进当前文档的读取边界，不清除网页共享的 performance 数据，新文档重新建立边界，读取失败返回错误，不冒充空日志
+`0`，未知请求方法保留空值，重复读取保留记录序列号
+指定 URL 过滤时，同一文档的后续读取继续排除已清除的记录，保留未匹配的条目；省略过滤时，`clear` 推进整个文档的读取边界
+两种操作都保留网页共享的 performance 数据，新文档重新建立读取边界，读取失败返回错误
 
-CDP 网络日志在响应体传输失败时保留 HTTP 状态，每个请求只记录一次终态，临时选择其他页面时保留各目标独立的日志；清除日志只删除已缓冲记录，在途请求保留到最终事件，清除后完成的请求会出现在新日志中
+CDP 网络日志在响应体传输失败时保留 HTTP 状态，每个请求只记录一次终态；页面会话尚未完成初始化时，日志读取返回错误
+每个页面的日志独立保存，临时选择其他页面时保留原页记录；清除日志后，在途请求仍会记录终态，取消正文读取时，暂停请求保留原有归属
 
 ### cookies - Cookie 管理
 
@@ -1244,7 +1295,7 @@ context，省略 target 时在清除开始固定当前页的存储上下文，�
 CDP
 clear 的 count 统计紧邻删除前检查为存在、请求收到 ACK 后检查为消失的 Cookie 身份，`countSemantics="observed_present_then_absent"`
 标识该状态比较，acknowledged 统计原生 ACK，alreadyAbsent 统计预检查时已消失的身份，matched 与 attempted 分别表示候选总数和已开始删除的步骤数，网页并发修改可发生在两次观察之间，
-Extension 沿用原生移除确认计数
+Extension 统计 Chrome 已确认的删除数，`partitionKey` 指定分区时，`delete` 和 `clear` 保留其他分区及未分区的同名 Cookie；没有匹配项时，`delete` 返回成功且不写入，`clear` 返回 `count=0`
 
 CDP 在首次删除、验证或连接清理失败时停止，返回 COOKIE_CLEAR_PARTIAL，保留已知 count、ACK 数、失败或未知步骤、未处理数量、阶段与原始原因，动作状态保留先前修改并返回 retryable=false，
 临时 session
@@ -1329,7 +1380,7 @@ extract(type="html", target={ css: ".card" }, images="data")
 MiB；启动时只清理超过 24 小时且所属进程已退出的带归属标记目录，成功写入 `tmp:` 文件或目录的响应会返回 `retention`
 清理条件，`cwd:` 响应不带此字段，重启后仍需通过 MCP 访问的文件使用
 `cwd:`，输出路径拒绝 Windows 保留设备名、ADS、非法字符以及末尾空格或点号；Windows 上写入敏感内容前须验证私有 DACL
-Windows 权限检查和系统鼠标命令忽略继承的 `PSModulePath`，从 PowerShell 7 启动 MCP 时仍可使用 Windows PowerShell 5.1
+保存当前用户拥有的文件无需审计权限；Windows 权限检查和系统鼠标命令忽略继承的 `PSModulePath`，从 PowerShell 7 启动 MCP 时仍可使用 Windows PowerShell 5.1
 
 路径语法错误返回 `INVALID_ARGUMENT`，允许 `.` 组件，继续拒绝 `..` 组件根目录外的路径及链接越界返回
 `PATH_NOT_ALLOWED`，两类错误均在 `error.context.cwd` 返回 server 的实际工作目录，范围拒绝另返回 `allowedRoots` 使用

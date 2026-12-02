@@ -7,7 +7,15 @@
 import type { TabInfo } from '../types'
 import { ExpectedOperationError } from '../types/expected-errors'
 import { TabsReadAccessSchema } from '../types/schemas'
-import { type ActionContext, assertActionActive, assertManagedTab, getTargetTabId } from './action-utils'
+import {
+    type ActionContext,
+    assertActionActive,
+    assertActionPage,
+    assertManagedTab,
+    getTargetTabId,
+    waitForAction,
+    withActionLocks,
+} from './action-utils'
 import { BrowserEventHandler } from './browser-event-handler'
 import { ContentHandler } from './content-handler'
 import { CookieHandler } from './cookie-handler'
@@ -22,7 +30,6 @@ import {
     advancePageRevision,
     assertPageCondition,
     forgetPageRevision,
-    getExistingTab,
     pageRevision,
     pageSnapshot,
 } from './page-revision'
@@ -80,6 +87,7 @@ const MANAGED_PAGE_ONLY = new Set([
     'go_forward',
     'reload',
     'screenshot',
+    'screenshot_document',
     'evaluate',
     'evaluate_in_frame',
     'prepare_frame_evaluation',
@@ -126,6 +134,7 @@ const PAGE_READS = new Set([
     'get_metadata',
     'get_computed_style',
     'resolve_frame',
+    'frame_visible_clip',
     'get_all_frames',
 ])
 
@@ -155,8 +164,8 @@ export class ActionHandler {
         this.debuggerHandler = new DebuggerHandler(this.debuggerManager, this.logManager)
         this.inputEventHandler = new InputEventHandler(this.debuggerManager)
         this.logEventHandler = new LogEventHandler(this.logManager, this.debuggerManager)
-        this.navigationHandler = new NavigationHandler(this.logManager, (tabId) =>
-            this.logEventHandler.enableNetworkObservation(tabId)
+        this.navigationHandler = new NavigationHandler(this.logManager, (tabId, context) =>
+            this.logEventHandler.enableNetworkObservation(tabId, context)
         )
         this.tabHandler = new TabHandler(this.navigationHandler)
         this.stealthHandler = new StealthHandler()
@@ -170,9 +179,12 @@ export class ActionHandler {
         if (deadline !== undefined && (typeof deadline !== 'number' || !Number.isFinite(deadline))) {
             throw new ExpectedOperationError('Action deadline must be a finite number', false)
         }
-        context = { ...context, deadline: deadline as number | undefined }
+        context = {
+            ...context,
+            deadline:
+                typeof deadline === 'number' ? Math.min(deadline, context.deadline ?? deadline) : context.deadline,
+        }
         assertActionActive(context)
-        await this.browserEventHandler.waitForOwner(context)
         const handler = this.actions.get(action)
         if (action === 'browser_events_raw') {
             const p = params as { tabId?: number; method?: string; params?: Record<string, unknown> }
@@ -206,6 +218,7 @@ export class ActionHandler {
                 throw new ExpectedOperationError('Explicit tabId required', false)
             }
             await assertManagedTab(tabId!, context, action)
+            await this.browserEventHandler.waitForOwner(context, tabId!)
             return this.browserEventHandler.suspendTab(tabId!, 'Cloudflare challenge', context.serverInstanceId)
         }
         if (!handler) {
@@ -242,7 +255,10 @@ export class ActionHandler {
                     if (JSON.stringify(identity(snapshot)) !== JSON.stringify(identity(current))) {
                         throw new ExpectedOperationError('分组成员或窗口已变化，未执行分组操作')
                     }
-                    await Promise.all(targets(current).map((tab) => assertManagedTab(tab.id!, context, action)))
+                    await waitForAction(
+                        Promise.all(targets(current).map((tab) => assertManagedTab(tab.id!, context, action))),
+                        context
+                    )
                     assertActionActive(context)
                     return handler(params, context)
                 },
@@ -253,11 +269,13 @@ export class ActionHandler {
         if (mutating || MANAGED_PAGE_ONLY.has(action) || PAGE_READS.has(action)) {
             const request = params as {
                 tabId?: number
+                frameId?: number
+                documentId?: string
                 expectedUrl?: string
                 expectedRevision?: string
                 deadline?: number
             } | null
-            const tabId = await getTargetTabId(request?.tabId)
+            const tabId = await waitForAction(getTargetTabId(request?.tabId), context)
             return this.withActionLocks(
                 action.startsWith('tabs_') ? [-1, tabId] : [tabId],
                 async () => {
@@ -278,12 +296,55 @@ export class ActionHandler {
                             remainingNavigationTimeout(deadline)
                         }
                     }
-                    await assertPageCondition(tabId, request?.expectedUrl, request?.expectedRevision)
-                    const managedTab = MANAGED_PAGE_ONLY.has(action)
-                        ? await assertManagedTab(tabId, context, action)
-                        : undefined
+                    await waitForAction(
+                        assertPageCondition(tabId, request?.expectedUrl, request?.expectedRevision),
+                        context
+                    )
+                    if (request?.expectedUrl !== undefined || request?.expectedRevision !== undefined) {
+                        const documentId = (
+                            await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context)
+                        )?.documentId
+                        assertActionActive(context)
+                        if (!documentId) {
+                            throw new ExpectedOperationError(
+                                'ACTION_PRECONDITION_FAILED: 无法确认页面文档，未执行动作',
+                                false
+                            )
+                        }
+                        context = {
+                            ...context,
+                            pageCondition: {
+                                tabId,
+                                expectedUrl: request.expectedUrl,
+                                expectedRevision: request.expectedRevision,
+                                documentId,
+                            },
+                        }
+                        await assertActionPage(context, tabId)
+                    }
+                    if (MANAGED_PAGE_ONLY.has(action)) {
+                        await waitForAction(assertManagedTab(tabId, context, action), context)
+                    }
+                    const frameId = request?.frameId ?? 0
+                    if (action.startsWith('stealth_') && Number.isSafeInteger(frameId) && frameId >= 0) {
+                        context = {
+                            ...context,
+                            stealthTarget: await this.stealthHandler.bindTarget(
+                                tabId,
+                                frameId,
+                                context,
+                                request?.documentId
+                            ),
+                        }
+                    }
                     if (request?.deadline !== undefined) {
                         remainingNavigationTimeout(request.deadline)
+                    }
+                    if (
+                        (mutating && !action.startsWith('tabs_')) ||
+                        ['tabs_release', 'tabs_close', 'debugger_detach'].includes(action)
+                    ) {
+                        await this.browserEventHandler.waitForOwner(context, tabId)
                     }
                     const warnings: string[] = []
                     if (action === 'tabs_release' && this.debuggerManager.isAttached(tabId)) {
@@ -331,36 +392,35 @@ export class ActionHandler {
                                 'prepare_frame_evaluation',
                             ].includes(action))
                     ) {
-                        await this.tabHandler.prepareWorkGroup(tabId, context, managedTab)
+                        await this.tabHandler.prepareWorkGroup(tabId, context)
+                        assertActionActive(context)
                     }
+                    await assertActionPage(context, tabId)
                     assertActionActive(context)
                     let result: unknown
                     let actionExecuted = true
                     try {
-                        if (!action.startsWith('tabs_')) {
-                            this.browserEventHandler.controller(tabId, context)
-                        }
+                        const controller =
+                            mutating && !action.startsWith('tabs_')
+                                ? this.browserEventHandler.controller(tabId, context)
+                                : undefined
                         const native = handler(params, context)
-                        result =
-                            PAGE_MUTATIONS.has(action) && !action.startsWith('tabs_')
-                                ? await this.browserEventHandler
-                                      .controller(tabId, context)
-                                      .race(native)
-                                      .catch((error) => {
-                                          if ((error as { code?: string }).code === 'DIALOG_OPEN') {
-                                              throw new ExpectedOperationError(
-                                                  JSON.stringify({
-                                                      error: {
-                                                          code: 'DIALOG_OPEN',
-                                                          message: (error as Error).message,
-                                                          context: (error as { context?: unknown }).context,
-                                                      },
-                                                  })
-                                              )
-                                          }
-                                          throw error
-                                      })
-                                : await native
+                        result = controller
+                            ? await controller.race(native).catch((error) => {
+                                  if ((error as { code?: string }).code === 'DIALOG_OPEN') {
+                                      throw new ExpectedOperationError(
+                                          JSON.stringify({
+                                              error: {
+                                                  code: 'DIALOG_OPEN',
+                                                  message: (error as Error).message,
+                                                  context: (error as { context?: unknown }).context,
+                                              },
+                                          })
+                                      )
+                                  }
+                                  throw error
+                              })
+                            : await native
                         if (action === 'tabs_close') {
                             forgetPageRevision(tabId)
                         }
@@ -423,59 +483,8 @@ export class ActionHandler {
         this.inputEventHandler.cleanupTab(tabId)
     }
 
-    private async withActionLocks<T>(tabIds: number[], action: () => Promise<T>, context?: ActionContext): Promise<T> {
-        const ids = [...new Set(tabIds)].sort((a, b) => a - b)
-        const previous = Promise.all(ids.map((id) => this.actionLocks.get(id)))
-        let started = false
-        const operation = previous.then(() => {
-            if (context) {
-                assertActionActive(context)
-            }
-            started = true
-            return action()
-        })
-        const settled = operation.then(
-            () => {},
-            () => {}
-        )
-        for (const id of ids) {
-            this.actionLocks.set(id, settled)
-        }
-        void settled.then(() => {
-            for (const id of ids) {
-                if (this.actionLocks.get(id) === settled) {
-                    this.actionLocks.delete(id)
-                }
-            }
-        })
-        const signal = context?.signal
-        if (!signal) {
-            return operation
-        }
-        let onAbort: (() => void) | undefined
-        try {
-            return await new Promise<T>((resolve, reject) => {
-                onAbort = () => {
-                    if (started) {
-                        return
-                    }
-                    try {
-                        assertActionActive(context!)
-                    } catch (error) {
-                        reject(error)
-                    }
-                }
-                signal.addEventListener('abort', onAbort, { once: true })
-                if (signal.aborted) {
-                    onAbort()
-                }
-                operation.then(resolve, reject)
-            })
-        } finally {
-            if (onAbort) {
-                signal.removeEventListener('abort', onAbort)
-            }
-        }
+    private withActionLocks<T>(tabIds: number[], action: () => Promise<T>, context?: ActionContext): Promise<T> {
+        return withActionLocks(this.actionLocks, tabIds, action, context)
     }
 
     private registerActions() {
@@ -501,23 +510,49 @@ export class ActionHandler {
             if (!context.serverInstanceId) {
                 throw new ExpectedOperationError('缺少服务器实例身份，未修改只读权限')
             }
-            const before = await pageSnapshot(tabId)
-            await setReadGrant(context.serverInstanceId, tabId, allow, before, () => assertActionActive(context))
-            const allowed = await hasReadGrant(context.serverInstanceId, tabId, () =>
-                assertActionActive(context, { action: 'tabs_read_access', targetId: String(tabId) })
-            )
-            if (allowed !== allow) {
-                throw new ExpectedOperationError('页面身份已变化，未授予只读权限')
+            const waitForRead = <T>(read: Promise<T>) => waitForAction(read, context)
+            const before = await waitForRead(pageSnapshot(tabId))
+            const expected = {
+                url: context.pageCondition?.expectedUrl ?? before.url,
+                revision: context.pageCondition?.expectedRevision ?? before.revision,
+                documentId: context.pageCondition?.documentId,
             }
-            return {
-                success: true,
-                targetId: String(tabId),
-                allowed,
-                managed: isManagedTab(await getExistingTab(tabId)),
-                scope: 'ordinary-read',
-                serverInstanceId: context.serverInstanceId,
-                url: before.url,
-                revision: before.revision,
+            await setReadGrant(
+                context.serverInstanceId,
+                tabId,
+                allow,
+                expected,
+                () => assertActionActive(context),
+                waitForRead
+            )
+            const progress = { action: 'tabs_read_access', targetId: before.targetId }
+            const checkConfirmation = () => assertActionActive(context, progress)
+            try {
+                const allowed = await hasReadGrant(context.serverInstanceId, tabId, checkConfirmation, waitForRead)
+                if (allowed !== allow) {
+                    throw new Error('当前页面或授权状态已变化')
+                }
+                return {
+                    success: true,
+                    targetId: before.targetId,
+                    allowed,
+                    managed: isManagedTab({ id: tabId }),
+                    scope: 'ordinary-read',
+                    serverInstanceId: context.serverInstanceId,
+                    url: expected.url,
+                    revision: expected.revision,
+                }
+            } catch (error) {
+                checkConfirmation()
+                throw new ExpectedOperationError(
+                    JSON.stringify({
+                        error: {
+                            code: 'READ_ACCESS_NOT_OBSERVED',
+                            message: `只读权限写入已确认，当前权限未验证：${error instanceof Error ? error.message : String(error)}`,
+                            context: { ...progress, actionExecuted: true, actionStatus: 'partial', retryable: false },
+                        },
+                    })
+                )
             }
         })
         this.actions.set('tabs_move', this.tabHandler.tabsMove.bind(this.tabHandler))
@@ -539,6 +574,7 @@ export class ActionHandler {
         // 页面内容
         this.actions.set('read_page', this.contentHandler.readPage.bind(this.contentHandler))
         this.actions.set('screenshot', this.contentHandler.screenshot.bind(this.contentHandler))
+        this.actions.set('screenshot_document', this.contentHandler.screenshotDocument.bind(this.contentHandler))
 
         // DOM 操作
         this.actions.set('click', this.contentHandler.click.bind(this.contentHandler))
@@ -611,6 +647,7 @@ export class ActionHandler {
 
         // iframe 穿透
         this.actions.set('resolve_frame', this.frameResolver.resolveFrame.bind(this.frameResolver))
+        this.actions.set('frame_visible_clip', this.frameResolver.frameVisibleClip.bind(this.frameResolver))
         this.actions.set('get_all_frames', this.frameResolver.getAllFrames.bind(this.frameResolver))
         this.actions.set('prepare_frame_evaluation', this.frameResolver.prepareFrameEvaluation.bind(this.frameResolver))
         this.actions.set('evaluate_in_frame', this.frameResolver.evaluateInFrame.bind(this.frameResolver))

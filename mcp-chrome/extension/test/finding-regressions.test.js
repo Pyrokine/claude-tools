@@ -22,6 +22,7 @@ import { ActionHandler } from '../src/background/actions.ts';
 import { BrowserEventHandler } from '../src/background/browser-event-handler.ts';
 import {
     assertActionActive,
+    assertActionPage,
     assertManagedTab,
     assertReadableTab,
     assertScriptable,
@@ -30,6 +31,8 @@ import {
     probeCdpFrameOwner,
     recordDomFrameProbe,
     tabToInfo,
+    waitForAction,
+    withActionLocks,
 } from '../src/background/action-utils.ts';
 import { ContentHandler } from '../src/background/content-handler.ts';
 import { CookieHandler } from '../src/background/cookie-handler.ts';
@@ -151,14 +154,19 @@ async function isolatedTabHandler(chrome, warnings = []) {
         {
             chrome,
             URL: globalThis.URL,
+            setTimeout: globalThis.setTimeout,
+            clearTimeout: globalThis.clearTimeout,
             ...state,
             ExpectedOperationError,
             TabGroupUpdateSchema,
             TabsCreateSchema,
             TabsMetadataSchema,
             assertActionActive,
+            assertActionPage,
             getExistingTab,
             tabToInfo: snapshot,
+            waitForAction,
+            withActionLocks,
             console: { ...globalThis.console, warn: (...args) => warnings.push(args) },
         },
         ['TabHandler']
@@ -1276,7 +1284,7 @@ test('ER-08a listener installation respects request limits and preserves unavail
             let parentProbes = 0;
             const nativeDate = Date;
             const nativeSetTimeout = setTimeout;
-            const requestedTimers = [];
+            const firedTimers = [];
             let clock = 1000;
             const restore = installGlobals({
                 ...(outcome === 'early-deadline'
@@ -1288,9 +1296,9 @@ test('ER-08a listener installation respects request limits and preserves unavail
                           },
                           setTimeout: (callback, timeout, ...args) => {
                               if (timeout <= 30) {
-                                  requestedTimers.push(timeout);
                                   return nativeSetTimeout(() => {
-                                      clock = requestedTimers.length === 1 ? 1029 : 1030;
+                                      firedTimers.push(timeout);
+                                      clock = firedTimers.length === 1 ? 1029 : 1030;
                                       callback(...args);
                                   }, 0);
                               }
@@ -1380,7 +1388,7 @@ test('ER-08a listener installation respects request limits and preserves unavail
                     );
                 }
                 if (outcome === 'early-deadline') {
-                    assert.deepEqual(requestedTimers, [30, 1]);
+                    assert.deepEqual(firedTimers, [30, 1]);
                 }
             } finally {
                 clearTimeout(observation);
@@ -2351,6 +2359,9 @@ test('CS-N04 Extension key deadlines survive schemas, preparation and final ackn
                     chrome: {
                         storage: createStorage(),
                         tabs: { get: async () => ({ id: 101, url: 'https://example.com/' }) },
+                        webNavigation: {
+                            getFrame: async () => ({ documentId: 'document-101', url: 'https://example.com/' }),
+                        },
                         debugger: {
                             sendCommand: async () => {
                                 ++dispatched;
@@ -2534,23 +2545,27 @@ test('CH-08 serialized inspection recognizes visible verification buttons withou
 });
 
 test('C22 attach conflicts recover only a proven debugger session owned by this Extension', async (t) => {
+    const frameTree = (id) => ({ frameTree: { frame: { id } } });
     for (const specimen of [
-        { name: 'owned', proof: { id: 'owned-isolate' }, owned: true },
+        { name: 'owned', proof: frameTree('owned-main'), owned: true },
         {
             name: 'already-attached',
             message: 'Debugger is already attached',
-            proof: { id: 'owned-isolate' },
+            proof: frameTree('owned-main'),
             owned: true,
         },
         { name: 'external', error: new Error('Debugger is not attached') },
         { name: 'missing', proof: undefined },
-        { name: 'empty', proof: { id: '' } },
-        { name: 'whitespace', proof: { id: '  ' } },
-        { name: 'wrong-type', proof: { id: 1 } },
+        { name: 'missing-frame', proof: { frameTree: {} } },
+        { name: 'empty', proof: frameTree('') },
+        { name: 'whitespace', proof: frameTree('  ') },
+        { name: 'wrong-type', proof: frameTree(1) },
     ]) {
         await t.test(specimen.name, async () => {
             let attaches = 0;
             let probes = 0;
+            let enables = 0;
+            let detaches = 0;
             const restore = installGlobals({
                 chrome: {
                     debugger: {
@@ -2562,14 +2577,18 @@ test('C22 attach conflicts recover only a proven debugger session owned by this 
                         async sendCommand(target, method) {
                             assert.deepEqual(target, { tabId: 1 });
                             if (method === 'Page.enable') {
+                                ++enables;
                                 return {};
                             }
-                            assert.equal(method, 'Runtime.getIsolateId');
+                            assert.equal(method, 'Page.getFrameTree');
                             ++probes;
                             if (specimen.error) {
                                 throw specimen.error;
                             }
                             return specimen.proof;
+                        },
+                        async detach() {
+                            ++detaches;
                         },
                     },
                 },
@@ -2596,6 +2615,8 @@ test('C22 attach conflicts recover only a proven debugger session owned by this 
                 }
                 assert.equal(attaches, 1);
                 assert.equal(probes, 1);
+                assert.equal(enables, specimen.owned ? 1 : 0);
+                assert.equal(detaches, 0);
             } finally {
                 restore();
             }
@@ -2614,7 +2635,7 @@ async function withKeyboardFocusFixture(run) {
     };
     fixture.chrome.debugger.sendCommand = async (target, method, params) => {
         commands.push({ target, method, params });
-        return method === 'Runtime.getIsolateId' ? { id: 'owned-isolate' } : {};
+        return method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'owned-main' } } } : {};
     };
     const restore = installGlobals({ chrome: fixture.chrome });
     const handler = new ActionHandler();
@@ -3049,7 +3070,7 @@ test('C22 cleanup invalidates an ownership probe without removing a replacement 
         await waitUntil(() => probes === 1);
         manager.cleanupTab(1);
         const second = manager.ensureAttached(1);
-        proof.resolve({ id: 'previous-isolate' });
+        proof.resolve({ frameTree: { frame: { id: 'previous-main' } } });
         await first;
         assert.equal(manager.isAttached(1), false);
         const third = manager.ensureAttached(1);
@@ -3059,7 +3080,7 @@ test('C22 cleanup invalidates an ownership probe without removing a replacement 
         assert.equal(attaches, 2);
         assert.equal(manager.isAttached(1), true);
     } finally {
-        proof.resolve({ id: 'previous-isolate' });
+        proof.resolve({ frameTree: { frame: { id: 'previous-main' } } });
         replacement.resolve();
         restore();
     }
@@ -3404,6 +3425,7 @@ test('C10 mouse deadlines survive schemas and asynchronous preparation', async (
                     Date: ClockDate,
                     window: { screenX: 0, screenY: 0 },
                     document: { elementFromPoint: () => element, body: element },
+                    location: { href: fixture.tabs.get(5001).url },
                     MouseEvent: class {
                         constructor(type, options) {
                             Object.assign(this, { type }, options);
@@ -3921,9 +3943,13 @@ test('C10 stealth typing stops in the injected function and propagates its failu
         }
     }
     const element = new Input();
+    const topLocation = { href: 'https://example.com/one' };
+    const frameUrl = 'https://example.com/embedded';
+    let onDelay;
     const run = vm.runInNewContext(`(${installDomHelpers.toString()})();(${simulateKeyboardType.toString()})`, {
         document: { activeElement: element },
-        window: {},
+        location: { href: frameUrl },
+        window: { top: { location: topLocation } },
         HTMLInputElement: Input,
         HTMLTextAreaElement: Input,
         Event,
@@ -3932,6 +3958,7 @@ test('C10 stealth typing stops in the injected function and propagates its failu
         Date: { now: () => now },
         setTimeout(callback, ms) {
             now += Math.max(ms, minimumTimerDelay);
+            onDelay?.();
             callback();
             return 0;
         },
@@ -3951,6 +3978,25 @@ test('C10 stealth typing stops in the injected function and propagates its failu
         assert.equal(element.value, '');
         assert.deepEqual(events, []);
     });
+    await t.test('continued typing requires the top-page URL after a delay', async () => {
+        now = 1000;
+        minimumTimerDelay = 0;
+        const originalUrl = topLocation.href;
+        onDelay = () => {
+            topLocation.href = `${originalUrl}#next`;
+        };
+        try {
+            const partial = await run('abc', 100, 2000, frameUrl, originalUrl);
+            assert.equal(partial.stopped, 'url_mismatch');
+            assert.equal(partial.actionExecuted, true);
+            assert.equal(element.value, 'a');
+            assert.equal(events.filter((type) => type === 'input').length, 1);
+            assert.equal(events.includes('change'), false);
+        } finally {
+            onDelay = undefined;
+            topLocation.href = originalUrl;
+        }
+    });
     now = 1000;
     minimumTimerDelay = 0;
     element.value = '';
@@ -3968,9 +4014,15 @@ test('C10 stealth typing stops in the injected function and propagates its failu
     assert.equal(events.filter((type) => type === 'input').length, 5);
     const injections = [];
     const restore = installGlobals({
+        Date: class extends Date {
+            static now() {
+                return 1000;
+            }
+        },
         chrome: {
             storage: createStorage(),
             tabs: { get: async () => ({ id: 101, url: 'https://example.com/owned' }) },
+            webNavigation: { getFrame: async () => ({ documentId: 'child-101', url: 'https://example.com/embedded' }) },
             scripting: {
                 executeScript: async (params) => {
                     injections.push(params);
@@ -3996,8 +4048,8 @@ test('C10 stealth typing stops in the injected function and propagates its failu
             /timeout|超时/i
         );
         assert.equal(injections.length, 1);
-        assert.deepEqual(injections[0].target.frameIds, [3]);
-        assert.deepEqual(injections[0].args, ['abc', 100, 1150]);
+        assert.deepEqual(injections[0].target.documentIds, ['child-101']);
+        assert.deepEqual(injections[0].args, ['abc', 100, 1150, 'https://example.com/embedded', null]);
     } finally {
         await unmarkManagedTab(101);
         restore();
@@ -4163,6 +4215,20 @@ function createDeferred() {
         reject = rejectPromise;
     });
     return { promise, resolve, reject };
+}
+
+async function withinTestDeadline(operation, label, timeout = 1000) {
+    let timer;
+    try {
+        return await Promise.race([
+            operation,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`${label} did not settle`)), timeout);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function waitUntil(predicate) {
@@ -4622,7 +4688,7 @@ test('C7 frame resolution classifies selectors and returns bounded filtered iden
                     if (func.name === 'installFrameProbeListener') {
                         return [];
                     }
-                    recordDomFrameProbe({ token: args[0], index: 0 }, { tab, frameId: 3 });
+                    recordDomFrameProbe({ token: args[0], index: 0 }, { tab, frameId: 3, documentId: 'document-3' });
                     return [
                         {
                             result: {
@@ -4686,8 +4752,10 @@ test('C7 frame resolution classifies selectors and returns bounded filtered iden
         assert.deepEqual(resolved.offset, { x: 10, y: 20 });
         assert.deepEqual(resolved.frameContext, {
             tabId: tab.id,
+            rootDocumentId: 'parent-document',
             extensionFrameId: 3,
             parentFrameId: 0,
+            parentDocumentId: 'parent-document',
             documentId: 'document-3',
             domIndex: 0,
             url: 'https://example.com/frame',
@@ -4698,6 +4766,7 @@ test('C7 frame resolution classifies selectors and returns bounded filtered iden
                     domIndex: 0,
                     extensionFrameId: 3,
                     parentFrameId: 0,
+                    parentDocumentId: 'parent-document',
                     documentId: 'document-3',
                     url: 'https://example.com/frame',
                     urlStatus: 'filtered',
@@ -4796,10 +4865,19 @@ test('CE-N01 precise iframe selection proves the live owner after same-count DOM
                     if (func.name === 'installFrameProbeListener') {
                         return [];
                     }
-                    recordDomFrameProbe({ token: args[0], index: 0 }, { tab, frameId: 8 });
-                    recordDomFrameProbe({ token: args[0], index: 1 }, { tab, frameId: 3 });
+                    recordDomFrameProbe(
+                        { token: args[0], index: 0 },
+                        { tab, frameId: 8, documentId: 'other-document' }
+                    );
+                    recordDomFrameProbe(
+                        { token: args[0], index: 1 },
+                        { tab, frameId: 3, documentId: documentReplaced ? 'replacement-document' : 'selected-document' }
+                    );
                     if (ambiguousProbe) {
-                        recordDomFrameProbe({ token: args[0], index: 1 }, { tab, frameId: 7 });
+                        recordDomFrameProbe(
+                            { token: args[0], index: 1 },
+                            { tab, frameId: 7, documentId: 'ambiguous-document' }
+                        );
                     }
                     return [
                         {
@@ -4835,6 +4913,17 @@ test('CE-N01 precise iframe selection proves the live owner after same-count DOM
                         parentDocumentId: 'parent-document',
                         url: 'about:srcdoc',
                     },
+                    ...(ambiguousProbe
+                        ? [
+                              {
+                                  frameId: 7,
+                                  parentFrameId: 0,
+                                  documentId: 'ambiguous-document',
+                                  parentDocumentId: 'parent-document',
+                                  url: 'about:srcdoc',
+                              },
+                          ]
+                        : []),
                 ],
             },
             debugger: {
@@ -4982,15 +5071,24 @@ test('C31F14 iframe preparation preserves native failures and validates the prep
     let executions = 0;
     let resolutions = 0;
     let failure;
+    let changeBeforeDispatch;
+    let afterContextLookup;
     const restore = installGlobals({
         chrome: {
             storage: createStorage(),
             tabs: { get: async () => tab },
             webNavigation: {
-                getAllFrames: async () => [{ frameId: 3, parentFrameId: 0, documentId, url: 'about:srcdoc' }],
+                getAllFrames: async () => {
+                    afterContextLookup?.();
+                    afterContextLookup = undefined;
+                    return [{ frameId: 3, parentFrameId: 0, documentId, url: 'about:srcdoc' }];
+                },
             },
             debugger: {
                 async sendCommand(_target, method) {
+                    if (method === 'Runtime.enable') {
+                        return {};
+                    }
                     assert.equal(method, 'Runtime.evaluate');
                     ++executions;
                     return { result: { value: 42 } };
@@ -5004,7 +5102,11 @@ test('C31F14 iframe preparation preserves native failures and validates the prep
         // noinspection JSCheckFunctionSignatures
         const resolver = new FrameResolver({
             ensureAttached: async () => {},
-            getExecutionContexts: () => [{ frameId: 'cdp-3', id: contextId, isDefault: true }],
+            getExecutionContexts: () => {
+                afterContextLookup = changeBeforeDispatch;
+                changeBeforeDispatch = undefined;
+                return [{ frameId: 'cdp-3', id: contextId, isDefault: true }];
+            },
         });
         installOwnerProbeFixture(globalThis.chrome, tab, 3, () => documentId);
         resolver.resolveCdpFrame = async () => {
@@ -5054,6 +5156,13 @@ test('C31F14 iframe preparation preserves native failures and validates the prep
         assert.equal(executions, 1);
         contextId = 4;
         await assert.rejects(execute, /FRAME_CONTEXT_UNAVAILABLE/);
+        const recovered = await resolver.evaluateInFrame(
+            { tabId: tab.id, frameId: 3, expression: '42', preparedContext, staleContextRetry: 'readOnly' },
+            createActionContext()
+        );
+        assert.equal(recovered.result.value, 42);
+        assert.equal(recovered.retryAttempted, true);
+        assert.equal(resolutions, 2);
         contextId = 3;
         documentId = 'replacement-document';
         await assert.rejects(execute, /FRAME_IDENTITY_CHANGED/);
@@ -5070,7 +5179,34 @@ test('C31F14 iframe preparation preserves native failures and validates the prep
                 return true;
             }
         );
-        assert.equal(executions, 1);
+        assert.equal(executions, 2);
+        failure = undefined;
+        const read = () =>
+            resolver.evaluateInFrame(
+                { tabId: tab.id, frameId: 3, expression: '42', preparedContext, staleContextRetry: 'readOnly' },
+                createActionContext()
+            );
+        changeBeforeDispatch = () => {
+            contextId = 4;
+        };
+        const lateRecovery = await read();
+        assert.equal(lateRecovery.retryAttempted, true);
+        assert.equal(lateRecovery.frameContext.executionContextId, 4);
+        assert.equal(executions, 3);
+        const resolvedAfterRecovery = resolutions;
+        contextId = 3;
+        changeBeforeDispatch = () => {
+            contextId = 4;
+        };
+        await assert.rejects(execute, /FRAME_CONTEXT_UNAVAILABLE/);
+        contextId = 3;
+        changeBeforeDispatch = () => {
+            contextId = 4;
+            documentId = 'replacement-document';
+        };
+        await assert.rejects(read, /FRAME_IDENTITY_CHANGED/);
+        assert.equal(executions, 3);
+        assert.equal(resolutions, resolvedAfterRecovery);
     } finally {
         await unmarkManagedTab(tab.id);
         restore();
@@ -5517,7 +5653,10 @@ test(
                         ++parentCalls;
                         lastToken = args[0];
                         if (initialized) {
-                            recordDomFrameProbe({ token: lastToken, index: 0 }, { tab, frameId: 3 });
+                            recordDomFrameProbe(
+                                { token: lastToken, index: 0 },
+                                { tab, frameId: 3, documentId: 'child-document' }
+                            );
                         }
                         return [
                             {
@@ -5547,7 +5686,11 @@ test(
                 assert.deepEqual(result.frames[0].candidateFrameIds, [3]);
             }
             assert.equal(initializationCalls, 2);
-            assert.equal(recordDomFrameProbe({ token: lastToken, index: 0 }, { tab, frameId: 3 }).accepted, false);
+            assert.equal(
+                recordDomFrameProbe({ token: lastToken, index: 0 }, { tab, frameId: 3, documentId: 'child-document' })
+                    .accepted,
+                false
+            );
 
             const acknowledgements = [];
             const messages = [];
@@ -5809,6 +5952,10 @@ test('C4 created-page injection arguments survive Chrome JSON serialization', as
             }
             assert.deepEqual(await getDomFrameSnapshot(tab.id, 0, 0, 'document-a', tab.url), result);
             assert.deepEqual(argumentsSeen.slice(1), [0, tab.url]);
+            assert.deepEqual(await getDomFrameSnapshot(tab.id, 0, 0, undefined, undefined, undefined, true), result);
+            assert.deepEqual(argumentsSeen.slice(1), [0, null, true]);
+            assert.deepEqual(await getDomFrameSnapshot(tab.id, 0, 0, 'document-a', tab.url, undefined, true), result);
+            assert.deepEqual(argumentsSeen.slice(1), [0, tab.url, true]);
         });
     } finally {
         await unmarkManagedTab(tab.id);
@@ -5949,6 +6096,392 @@ test('C20 accessibility state never reads hidden/password/file values and retain
                 restore();
             }
         }
+    }
+});
+
+test('M23-C01 Extension viewport rechecks physical dimensions after debugger attachment', async () => {
+    const tab = { id: 1956, url: 'https://example.com/owned' };
+    let mobile = false;
+    let captures = 0;
+    const restore = installGlobals({
+        chrome: {
+            storage: createStorage(),
+            tabs: { get: async () => tab },
+            webNavigation: { getFrame: async () => ({ documentId: 'root' }) },
+            scripting: {
+                executeScript: async () => [{ result: { width: 1920, height: 1080, devicePixelRatio: 1 } }],
+            },
+            debugger: {
+                async sendCommand(_target, method, params) {
+                    if (method === 'Runtime.evaluate') {
+                        const window = mobile
+                            ? {
+                                  innerWidth: 980,
+                                  innerHeight: 2121,
+                                  visualViewport: { width: 980, height: 2121, scale: 0.4 },
+                              }
+                            : { innerWidth: 1920, innerHeight: 1080, visualViewport: null };
+                        const value = vm.runInNewContext(params.expression, {
+                            window,
+                            ...window,
+                            document: { visibilityState: 'visible', documentElement: {} },
+                            devicePixelRatio: 3,
+                        });
+                        return { result: { value } };
+                    }
+                    assert.equal(method, 'Page.captureScreenshot');
+                    ++captures;
+                    return { data: 'AA==' };
+                },
+            },
+        },
+    });
+    try {
+        await markManagedTab(tab.id);
+        const content = new ContentHandler({ ensureAttached: async () => {} });
+        await assert.rejects(content.screenshot({ tabId: tab.id }, createActionContext()), (error) => {
+            const { error: detail } = JSON.parse(error.message);
+            assert.equal(detail.code, 'SCREENSHOT_BUDGET_EXCEEDED');
+            assert.equal(detail.context.actionExecuted, false);
+            assert.deepEqual([detail.context.width, detail.context.height], [5760, 3240]);
+            return true;
+        });
+        assert.equal(captures, 0);
+        mobile = true;
+        await content.screenshot({ tabId: tab.id }, createActionContext());
+        assert.equal(captures, 1);
+    } finally {
+        await unmarkManagedTab(tab.id);
+        restore();
+    }
+});
+
+test('N014 oversized Extension clips capture bounded tiles and reject a changed document', async () => {
+    const tab = { id: 1956, url: 'https://example.com/owned' };
+    let documentId = 'owned-original';
+    let changeDocument = false;
+    const clips = [];
+    const drawn = [];
+    const restore = installGlobals({
+        chrome: {
+            storage: createStorage(),
+            tabs: { get: async () => tab },
+            webNavigation: { getFrame: async () => ({ documentId, url: tab.url }) },
+            debugger: {
+                sendCommand: async (_target, method, params) => {
+                    if (method === 'Runtime.evaluate') {
+                        return {
+                            result: {
+                                value: {
+                                    visibility: 'visible',
+                                    devicePixelRatio: 1,
+                                    viewportWidth: 900,
+                                    viewportHeight: 600,
+                                },
+                            },
+                        };
+                    }
+                    assert.equal(method, 'Page.captureScreenshot');
+                    assert.equal(params.captureBeyondViewport, true);
+                    clips.push(params.clip);
+                    return { data: 'AA==' };
+                },
+            },
+        },
+        OffscreenCanvas: class {
+            constructor(width, height) {
+                assert.deepEqual([width, height], [1700, 50]);
+            }
+            getContext() {
+                return { drawImage: (tile, x, y) => drawn.push([x, y, tile.width]) };
+            }
+            async convertToBlob({ type }) {
+                return new globalThis.Blob(['owned'], { type });
+            }
+        },
+        createImageBitmap: async () => {
+            const { width, height } = clips.at(-1);
+            if (changeDocument) {
+                documentId = 'owned-new';
+            }
+            return { width, height, close() {} };
+        },
+    });
+    try {
+        await markManagedTab(tab.id);
+        const content = new ContentHandler({ ensureAttached: async () => {} });
+        const request = { tabId: tab.id, clip: { x: 30, y: 21, width: 1700, height: 50 } };
+        const output = await content.screenshot(request, createActionContext());
+        assert.equal(output.format, 'png');
+        assert.equal(globalThis.atob(output.data), 'owned');
+        assert.deepEqual(clips, [
+            { x: 30, y: 21, width: 900, height: 50, scale: 1 },
+            { x: 930, y: 21, width: 800, height: 50, scale: 1 },
+        ]);
+        assert.deepEqual(drawn, [
+            [0, 0, 900],
+            [900, 0, 800],
+        ]);
+        const document = await content.screenshotDocument({ tabId: tab.id }, createActionContext());
+        changeDocument = true;
+        await assert.rejects(() => content.screenshot(request, createActionContext()), /SCREENSHOT_DOCUMENT_CHANGED/);
+        assert.equal(clips.length, 3);
+        assert.equal(drawn.length, 2);
+        await assert.rejects(
+            () => content.screenshot({ ...request, document }, createActionContext()),
+            /SCREENSHOT_DOCUMENT_CHANGED/
+        );
+        assert.equal(clips.length, 3);
+    } finally {
+        await unmarkManagedTab(tab.id);
+        restore();
+    }
+});
+
+test('R-CH-03 tile PNG and final JPEG/WebP respect independent encoded limits', async () => {
+    const tab = { id: 1957, url: 'https://example.com/owned' };
+    const maxBytes = 25 * 1024 * 1024;
+    const tiles = [];
+    let readFinal = 0;
+    let lastClip;
+    const restore = installGlobals({
+        chrome: {
+            storage: createStorage(),
+            tabs: { get: async () => tab },
+            webNavigation: { getFrame: async () => ({ documentId: 'root' }) },
+            debugger: {
+                async sendCommand(_target, method, params) {
+                    if (method === 'Runtime.evaluate') {
+                        return {
+                            result: {
+                                value: {
+                                    visibility: 'visible',
+                                    devicePixelRatio: 1,
+                                    viewportWidth: 3850,
+                                    viewportHeight: 2800,
+                                },
+                            },
+                        };
+                    }
+                    assert.equal(method, 'Page.captureScreenshot');
+                    assert.equal(params.format, 'png');
+                    lastClip = params.clip;
+                    const { width, height } = lastClip;
+                    assert.ok((width * 4 + 1) * height < maxBytes, 'a temporary PNG must fit before decoding');
+                    tiles.push(lastClip);
+                    return { data: 'AA==' };
+                },
+            },
+        },
+        OffscreenCanvas: class {
+            constructor(width, height) {
+                assert.deepEqual([width, height], [3850, 3000]);
+            }
+            getContext() {
+                return { drawImage() {} };
+            }
+            async convertToBlob({ type }) {
+                return {
+                    type,
+                    size: type === 'image/png' ? maxBytes + 1 : 1,
+                    async arrayBuffer() {
+                        ++readFinal;
+                        return Uint8Array.of(42).buffer;
+                    },
+                };
+            }
+        },
+        createImageBitmap: async () => ({ width: lastClip.width, height: lastClip.height, close() {} }),
+    });
+    try {
+        await markManagedTab(tab.id);
+        const content = new ContentHandler({ ensureAttached: async () => {} });
+        const params = { tabId: tab.id, clip: { x: 0, y: 0, width: 3850, height: 3000 } };
+        for (const format of ['jpeg', 'webp']) {
+            tiles.length = 0;
+            assert.deepEqual(await content.screenshot({ ...params, format }, createActionContext()), {
+                data: 'Kg==',
+                format,
+            });
+            assert.ok(tiles.length > 1);
+            assert.equal(
+                tiles.reduce((height, tile) => height + tile.height, 0),
+                params.clip.height
+            );
+        }
+        await assert.rejects(content.screenshot(params, createActionContext()), /SCREENSHOT_BUDGET_EXCEEDED/);
+        assert.equal(readFinal, 2);
+    } finally {
+        await unmarkManagedTab(tab.id);
+        restore();
+    }
+});
+
+test('R-CH-02 and R-CH-04 late stages stop screenshot work and release acquired bitmaps', async (t) => {
+    const tab = { id: 1958, url: 'https://example.com/owned' };
+    for (const [stage, outcome, nextStage, expectedClosed] of [
+        ['viewport', 'timeout', 'native', 0],
+        ['native', 'cancel', 'decode', 0],
+        ['decode', 'timeout', 'draw', 1],
+        ['encode', 'cancel', 'buffer', 2],
+        ['encode', 'navigation', 'buffer', 2],
+        ['buffer', 'timeout', 'base64', 2],
+        ['buffer', 'navigation', 'base64', 2],
+    ]) {
+        await t.test(`${stage}: ${outcome}`, async () => {
+            const reached = createDeferred();
+            const resume = createDeferred();
+            const abort = new globalThis.AbortController();
+            const context = createActionContext({ signal: abort.signal });
+            const phases = [];
+            let closed = 0;
+            let lastClip;
+            let child = 'child';
+            const step = async (name) => {
+                phases.push(name);
+                if (name === stage) {
+                    reached.resolve();
+                    await resume.promise;
+                }
+            };
+            const restore = installGlobals({
+                chrome: {
+                    storage: createStorage(),
+                    tabs: { get: async () => tab },
+                    webNavigation: { getFrame: async ({ frameId }) => ({ documentId: frameId ? child : 'root' }) },
+                    debugger: {
+                        async sendCommand(_target, method, params) {
+                            if (method === 'Runtime.evaluate') {
+                                await step('viewport');
+                                return {
+                                    result: {
+                                        value: {
+                                            visibility: 'visible',
+                                            devicePixelRatio: 1,
+                                            viewportWidth: 100,
+                                            viewportHeight: 75,
+                                        },
+                                    },
+                                };
+                            }
+                            assert.equal(method, 'Page.captureScreenshot');
+                            lastClip = params.clip;
+                            await step('native');
+                            return { data: 'AA==' };
+                        },
+                    },
+                },
+                OffscreenCanvas: class {
+                    getContext() {
+                        return { drawImage: () => phases.push('draw') };
+                    }
+                    async convertToBlob({ type }) {
+                        await step('encode');
+                        return {
+                            type,
+                            size: 1,
+                            async arrayBuffer() {
+                                await step('buffer');
+                                return Uint8Array.of(42).buffer;
+                            },
+                        };
+                    }
+                },
+                async createImageBitmap() {
+                    await step('decode');
+                    return { width: lastClip.width, height: lastClip.height, close: () => ++closed };
+                },
+                btoa: () => assert.fail('late data must not be encoded into the tool result'),
+            });
+            try {
+                await markManagedTab(tab.id);
+                const handler = new ContentHandler({ ensureAttached: async () => {} });
+                const request = { tabId: tab.id, frameId: 7, frameDocumentId: child };
+                const document = await handler.screenshotDocument(request, context);
+                const screenshot = handler.screenshot(
+                    { ...request, document, clip: { x: 0, y: 0, width: 120, height: 20 } },
+                    context
+                );
+                const first = await Promise.race([reached.promise.then(() => 'reached'), screenshot]);
+                assert.equal(first, 'reached');
+                if (outcome === 'cancel') {
+                    abort.abort();
+                } else if (outcome === 'timeout') {
+                    context.deadline = Date.now() - 1;
+                } else {
+                    child = 'replacement';
+                }
+                resume.resolve();
+                const code = {
+                    cancel: 'REQUEST_CANCELLED',
+                    timeout: 'TIMEOUT',
+                    navigation: 'SCREENSHOT_DOCUMENT_CHANGED',
+                };
+                await assert.rejects(screenshot, (error) => JSON.parse(error.message).error.code === code[outcome]);
+                assert.equal(phases.at(-1), stage);
+                assert.equal(phases.includes(nextStage), false);
+                assert.equal(closed, expectedClosed);
+                if (outcome === 'navigation') {
+                    await assert.rejects(handler.screenshotDocument(request, context), /SCREENSHOT_DOCUMENT_CHANGED/);
+                }
+            } finally {
+                resume.resolve();
+                await unmarkManagedTab(tab.id);
+                restore();
+            }
+        });
+    }
+});
+
+test('N062, N169 and N184 standalone SVG state keeps visible controls in a crowded snapshot', () => {
+    const node = (tagName, id, text, visible = true) => ({
+        id,
+        tagName,
+        nodeType: 1,
+        visible,
+        textContent: text,
+        children: [],
+        childNodes: [{ nodeType: 3, textContent: text }],
+        getAttribute: (key) => (tagName === 'g' && key === 'role' ? 'button' : null),
+        hasAttribute: () => false,
+        matches: () => false,
+        getRootNode: () => globalThis.document,
+        getBoundingClientRect: () => ({ x: 0, y: 0, width: visible ? 20 : 0, height: visible ? 20 : 0 }),
+    });
+    const root = node('svg', 'owned-svg', 'SVG message');
+    const svgText = node('text', 'message', 'SVG message');
+    const hidden = Array.from({ length: 110 }, (_, index) => node('g', `hidden-${index}`, `Hidden ${index}`, false));
+    const transparent = node('svg', 'transparent', '');
+    transparent.children = transparent.childNodes = Array.from({ length: 110 }, (_, index) => ({
+        ...node('g', `transparent-${index}`, `Transparent ${index}`),
+        parentElement: transparent,
+    }));
+    const control = node('g', 'owned-control', 'Visible SVG button');
+    root.children = root.childNodes = [svgText, transparent, ...hidden, control];
+    const restore = installGlobals({
+        document: { documentElement: root, elementFromPoint: () => null },
+        window: {
+            innerWidth: 800,
+            innerHeight: 600,
+            getComputedStyle: (element) => ({
+                display: element.visible ? 'block' : 'none',
+                visibility: 'visible',
+                opacity: element === transparent ? '0' : '1',
+            }),
+        },
+        CSS: { escape: (value) => value },
+    });
+    try {
+        const state = generateAccessibilityTree('all', 15, null, null);
+        assert.equal(extractText(null).text, 'SVG message');
+        assert.equal(state.interactiveElements.length, 100);
+        assert.equal(state.interactiveElements[0].visible, false);
+        assert.equal(state.interactiveElements.at(-1).selector, '#owned-control');
+        assert.equal(state.interactiveElements.at(-1).visible, true);
+        assert.match(state.pageContent, /SVG message/);
+        assert.match(state.pageContent, /Hidden 109/);
+    } finally {
+        restore();
     }
 });
 
@@ -6888,6 +7421,62 @@ test('TASK mixed windows keep default pages beside their source or cached window
     }
 });
 
+test('TASK tab creation distinguishes preflight failure from an unknown native creation result', async (t) => {
+    for (const { stage, code, message } of [
+        { stage: 'no normal window', code: 'INVALID_ARGUMENT', message: /没有可用的普通 Chrome 窗口/ },
+        { stage: 'window query', code: 'PREFLIGHT_FAILED', message: /window query failed/ },
+        { stage: 'tab inventory', code: 'PREFLIGHT_FAILED', message: /tab inventory failed/ },
+        { stage: 'create', code: 'CREATE_RESULT_UNKNOWN', message: /native creation rejected/ },
+    ]) {
+        await t.test(stage, async () => {
+            const fixture = createTabManagementFixture();
+            const restore = installGlobals({ chrome: fixture.chrome });
+            try {
+                const { handler } = await isolatedTabHandler(fixture.chrome);
+                if (stage === 'no normal window') {
+                    fixture.chrome.windows.getAll = async () => [];
+                } else if (stage === 'window query') {
+                    fixture.chrome.windows.getAll = async () => {
+                        throw new Error('window query failed');
+                    };
+                } else if (stage === 'tab inventory') {
+                    fixture.chrome.tabs.query = async () => {
+                        throw new Error('tab inventory failed');
+                    };
+                }
+                let dispatched = 0;
+                const create = fixture.chrome.tabs.create;
+                fixture.chrome.tabs.create = async (properties) => {
+                    ++dispatched;
+                    if (stage === 'create') {
+                        throw new Error('native creation rejected');
+                    }
+                    return create(properties);
+                };
+                const previousTabCount = fixture.tabs.size;
+                const previousWindowCount = fixture.windows.size;
+                await assert.rejects(handler.tabsCreate({}, createActionContext()), (error) => {
+                    assert.match(error.message, /^\{/u);
+                    const reply = JSON.parse(error.message).error;
+                    const native = stage === 'create';
+                    assert.equal(reply.code, code);
+                    assert.match(reply.message, message);
+                    assert.equal(reply.context.action, 'tabs_create');
+                    assert.equal(reply.context.actionExecuted, native ? 'unknown' : false);
+                    assert.equal(reply.context.actionStatus, native ? 'unknown' : 'not_started');
+                    assert.equal(reply.context.failureStage, native ? 'create' : 'preflight');
+                    return true;
+                });
+                assert.equal(dispatched, stage === 'create' ? 1 : 0);
+                assert.equal(fixture.tabs.size, previousTabCount);
+                assert.equal(fixture.windows.size, previousWindowCount);
+            } finally {
+                restore();
+            }
+        });
+    }
+});
+
 function createTabManagementFixture() {
     const defaults = {
         title: 'Fixture',
@@ -7112,6 +7701,7 @@ function createTabManagementFixture() {
     return {
         chrome,
         tabs,
+        windows,
         documents,
         groups,
         calls,
@@ -7836,7 +8426,8 @@ test('TASK concurrent recovery keeps the first active work owner and expands onl
         firstRecovery = handler.prepareWorkGroup(first.id, firstContext);
         await entered.promise;
         secondRecovery = handler.prepareWorkGroup(second.id, secondContext);
-        await waitUntil(() => memberReads === 2);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(memberReads, 1);
         gate.resolve();
         await Promise.all([firstRecovery, secondRecovery]);
         for (const tab of [first, second]) {
@@ -8034,10 +8625,203 @@ test('C1 post-create failures preserve target identity, actual management and fa
     }
 });
 
+test('A-01 conditional pageMetadata validates before dispatch and waits for the write acknowledgement', async () => {
+    const { chrome, tabs } = createTabManagementFixture();
+    const restore = installGlobals({ chrome });
+    const handler = new ActionHandler();
+    const controller = new AbortController();
+    const dispatched = createDeferred();
+    const acknowledge = createDeferred();
+    const { query } = chrome.tabs;
+    const { getFrame } = chrome.webNavigation;
+    const { set } = chrome.storage.local;
+    const tabId = 5001;
+    let pending;
+    let settled = false;
+    try {
+        await markManagedTab(tabId, 'created', { note: 'original' });
+        const events = [];
+        chrome.tabs.query = async (...args) => {
+            events.push('relations');
+            return query(...args);
+        };
+        chrome.webNavigation.getFrame = async (...args) => {
+            events.push('document');
+            return getFrame(...args);
+        };
+        chrome.storage.local.set = async (values) => {
+            events.push('write');
+            dispatched.resolve();
+            await acknowledge.promise;
+            await set(values);
+        };
+        const storedNote = () =>
+            chrome.storage.values.mcp_managed_tabs_v1.tabs.find((record) => record.tabId === tabId).metadata.note;
+        pending = handler
+            .execute(
+                'tabs_metadata',
+                { tabId, note: 'updated', expectedUrl: tabs.get(tabId).url, expectedRevision: pageRevision(tabId) },
+                createActionContext({ signal: controller.signal })
+            )
+            .finally(() => {
+                settled = true;
+            });
+        void pending.catch(() => {});
+        await withinTestDeadline(dispatched.promise, 'metadata write dispatched');
+        assert.deepEqual(events.slice(-3), ['relations', 'document', 'write']);
+        controller.abort();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(settled, false);
+        assert.equal(storedNote(), 'original');
+        acknowledge.resolve();
+        assert.equal((await withinTestDeadline(pending, 'metadata write acknowledgement')).note, 'updated');
+        assert.equal(storedNote(), 'updated');
+    } finally {
+        acknowledge.resolve();
+        await Promise.allSettled([pending].filter(Boolean));
+        chrome.storage.local.set = set;
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(tabId);
+        restore();
+    }
+});
+
+test('A-01 pageMetadata rejects an already mismatched bound page without changing the stored metadata', async () => {
+    const { chrome, tabs } = createTabManagementFixture();
+    const restore = installGlobals({ chrome });
+    try {
+        const { state, handler } = await isolatedTabHandler(chrome);
+        const tabId = 5001;
+        await state.markManagedTab(tabId, 'created', { note: 'original', taskHint: 'fixture' });
+        const stored = chrome.storage.values.mcp_managed_tabs_v1;
+        const metadata = state.getManagedTabMetadata(tabId);
+        const bound = {
+            tabId,
+            documentId: (await chrome.webNavigation.getFrame({ tabId })).documentId,
+            expectedUrl: tabs.get(tabId).url,
+            expectedRevision: pageRevision(tabId),
+        };
+        for (const [field, mismatch] of [
+            ['documentId', { documentId: 'different-document' }],
+            ['url', { expectedUrl: 'https://example.com/different' }],
+            ['revision', { expectedRevision: 'different-revision' }],
+        ]) {
+            const context = createActionContext({ pageCondition: { ...bound, ...mismatch } });
+            await assert.rejects(handler.tabsMetadata({ tabId, note: 'updated' }, context), (error) => {
+                const detail = JSON.parse(error.message).error;
+                assert.equal(detail.code, 'ACTION_PRECONDITION_FAILED');
+                assert.equal(detail.context.actionExecuted, false);
+                assert.equal(detail.context.actionStatus, 'not_started');
+                assert.deepEqual(detail.context.mismatchedConditions, [field]);
+                return true;
+            });
+            assert.equal(chrome.storage.values.mcp_managed_tabs_v1, stored);
+            assert.deepEqual(state.getManagedTabMetadata(tabId), metadata);
+        }
+    } finally {
+        restore();
+    }
+});
+
+test('ET-C management reads release page and management locks at the deadline', async (t) => {
+    for (const [phase, action, read, occurrence] of [
+        ['metadata tab', 'tabs_metadata', 'tab', 3],
+        ['metadata document', 'tabs_metadata', 'frame', 1],
+        ['metadata commit condition', 'tabs_metadata', 'frame', 4],
+        ['grant snapshot', 'tabs_read_access', 'tab', 3],
+        ['grant storage', 'tabs_read_access', 'storage', 1],
+        ['grant confirmation', 'tabs_read_access', 'storage', 2],
+    ]) {
+        await t.test(phase, async () => {
+            const fixture = createTabManagementFixture();
+            const restore = installGlobals({ chrome: fixture.chrome });
+            const handler = new ActionHandler();
+            const context = createActionContext({ serverInstanceId: `owned-management-${phase.replaceAll(' ', '-')}` });
+            const tabId = 5001;
+            const grantKey = `mcp_read_grants_v4_${context.serverInstanceId}`;
+            const entered = createDeferred();
+            const release = createDeferred();
+            const lateRead = createDeferred();
+            let pending;
+            try {
+                await restoreManagedTabs();
+                const conditional = phase === 'metadata commit condition';
+                if (conditional) {
+                    await markManagedTab(tabId);
+                }
+                const reads = {
+                    tab: fixture.chrome.tabs,
+                    frame: fixture.chrome.webNavigation,
+                    storage: fixture.chrome.storage.session,
+                };
+                const method = read === 'frame' ? 'getFrame' : 'get';
+                const native = reads[read][method];
+                let calls = 0;
+                reads[read][method] = async (...args) => {
+                    // For tabs.get, target resolution and entry conditions precede the handler read.
+                    if (++calls === occurrence) {
+                        entered.resolve();
+                        await release.promise;
+                        lateRead.resolve();
+                    }
+                    return native(...args);
+                };
+                const params =
+                    action === 'tabs_metadata'
+                        ? {
+                              note: 'expired update',
+                              ...(conditional ? { expectedUrl: fixture.tabs.get(tabId).url } : {}),
+                          }
+                        : { allow: true };
+                const committed = phase === 'grant confirmation';
+                pending = handler.execute(action, { tabId, ...params, deadline: Date.now() + 200 }, context);
+                const rejected = assert.rejects(pending, (error) => {
+                    const detail = JSON.parse(error.message).error;
+                    assert.equal(detail.code, 'TIMEOUT');
+                    assert.equal(detail.context.actionExecuted, committed);
+                    assert.equal(detail.context.actionStatus, committed ? 'partial' : 'not_started');
+                    return true;
+                });
+                void rejected.catch(() => {});
+                await withinTestDeadline(entered.promise, phase);
+                await withinTestDeadline(rejected, 'management deadline');
+                const updated = await withinTestDeadline(
+                    Promise.all(
+                        [5002, tabId].map((id) =>
+                            handler.execute('tabs_metadata', { tabId: id, note: 'current update' }, context)
+                        )
+                    ),
+                    'independent and same-tab metadata updates'
+                );
+                assert.ok(updated.every((metadata) => metadata.note === 'current update'));
+                release.resolve();
+                await withinTestDeadline(lateRead.promise, 'late management read');
+                if (action === 'tabs_metadata') {
+                    await new Promise((resolve) => setImmediate(resolve));
+                    const stored = fixture.chrome.storage.values.mcp_managed_tabs_v1.tabs.find(
+                        (tab) => tab.tabId === tabId
+                    );
+                    assert.equal(stored.metadata.note, 'current update');
+                }
+                assert.equal(await hasReadGrant(context.serverInstanceId, tabId), committed);
+                assert.equal(Boolean(fixture.chrome.storage.sessionValues[grantKey]?.length), committed);
+            } finally {
+                release.resolve();
+                await Promise.allSettled([pending].filter(Boolean));
+                globalThis.clearInterval(handler.logManager.sweepTimer);
+                await revokeReadGrants(context.serverInstanceId);
+                await unmarkManagedTab(tabId);
+                await unmarkManagedTab(5002);
+                restore();
+            }
+        });
+    }
+});
+
 test('C2 action grants and revokes ordinary reads without GUI and without full operation rights', async () => {
     const fixture = createTabManagementFixture();
     let documentId = 'grant-document';
-    fixture.chrome.webNavigation = { getFrame: async () => ({ documentId }) };
+    fixture.chrome.webNavigation.getFrame = async ({ tabId }) => ({ documentId, url: fixture.tabs.get(tabId)?.url });
     const restore = installGlobals({ chrome: fixture.chrome });
     let handler;
     const context = { serverInstanceId: 'public-grant-server', mcpWindowId: null, mcpTabGroupId: null };
@@ -8047,12 +8831,26 @@ test('C2 action grants and revokes ordinary reads without GUI and without full o
         await assert.rejects(() => assertReadableTab(5001, context, 'read'), /只读权限/);
         const grant = await handler.execute(
             'tabs_read_access',
-            { tabId: 5001, allow: true, expectedRevision: before.revision },
+            { tabId: 5001, allow: true, expectedUrl: before.url, expectedRevision: before.revision },
             context
         );
         assert.equal(grant.allowed, true);
         assert.equal(grant.managed, false);
         assert.equal(grant.revision, before.revision);
+        const stored = { tabId: 5001, url: before.url, revision: before.revision, documentId };
+        const key = `mcp_read_grants_v4_${context.serverInstanceId}`;
+        assert.deepEqual(fixture.chrome.storage.sessionValues[key], [stored]);
+        await assert.rejects(
+            setReadGrant(context.serverInstanceId, 5001, true, { ...stored, documentId: 'other-document' }),
+            (error) => {
+                const detail = JSON.parse(error.message).error;
+                assert.equal(detail.code, 'ACTION_PRECONDITION_FAILED');
+                assert.equal(detail.context.actionExecuted, false);
+                assert.deepEqual(detail.context.mismatchedConditions, ['documentId']);
+                return true;
+            }
+        );
+        assert.deepEqual(fixture.chrome.storage.sessionValues[key], [stored]);
         assert.equal((await pageSnapshot(5001)).revision, before.revision);
         await assertReadableTab(5001, context, 'read');
         assert.equal(await hasReadGrant('other-server', 5001), false);
@@ -8117,6 +8915,69 @@ test('C2 action grants and revokes ordinary reads without GUI and without full o
         }
         await revokeReadGrants(context.serverInstanceId);
         forgetPageRevision(5001);
+        restore();
+    }
+});
+
+test('C24 Extension refresh identifies failed comparisons or an unavailable document before dispatch', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const tabId = 5001;
+    const context = createActionContext();
+    const handler = new ActionHandler();
+    let reloads = 0;
+    fixture.chrome.tabs.reload = async () => ++reloads;
+    const readFrame = fixture.chrome.webNavigation.getFrame;
+    try {
+        await markManagedTab(tabId);
+        const before = await pageSnapshot(tabId);
+        for (const [change, mismatches] of [
+            ['initial', ['url', 'revision']],
+            ['frame-url', ['url']],
+            ['frame-id', ['documentId']],
+            ['read-failed', undefined],
+        ]) {
+            let reads = 0;
+            fixture.chrome.webNavigation.getFrame = async (request) => {
+                const frame = await readFrame(request);
+                if (++reads !== 2) {
+                    return frame;
+                }
+                if (change === 'read-failed') {
+                    throw new Error('Owned frame could not be read');
+                }
+                return change === 'frame-id'
+                    ? { ...frame, documentId: 'replacement' }
+                    : { ...frame, url: `${frame.url}#changed` };
+            };
+            await assert.rejects(
+                () =>
+                    handler.execute(
+                        'reload',
+                        {
+                            tabId,
+                            expectedUrl: change === 'initial' ? `${before.url}#stale` : before.url,
+                            expectedRevision: change === 'initial' ? 'stale' : before.revision,
+                        },
+                        context
+                    ),
+                (error) => {
+                    const detail = JSON.parse(error.message).error;
+                    assert.equal(detail.code, 'ACTION_PRECONDITION_FAILED');
+                    assert.equal(detail.context.actionExecuted, false);
+                    assert.equal(detail.context.actionStatus, 'not_started');
+                    assert.deepEqual(detail.context.mismatchedConditions, mismatches);
+                    return true;
+                }
+            );
+        }
+        assert.equal((await pageSnapshot(tabId)).revision, before.revision);
+        assert.equal(reloads, 0);
+    } finally {
+        fixture.chrome.webNavigation.getFrame = readFrame;
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(tabId);
+        forgetPageRevision(tabId);
         restore();
     }
 });
@@ -8754,6 +9615,83 @@ test('C10 network fallback reads requests completed after the first performance 
     }
 });
 
+test('C10 URL-filtered network clear keeps unmatched entries and does not replay cleared performance records', async (t) => {
+    for (const attachedAtClear of [false, true]) {
+        await t.test(attachedAtClear ? 'debugger to performance' : 'performance only', async () => {
+            const fixture = createTabManagementFixture();
+            let attached = attachedAtClear;
+            const matching = 'https://example.com/selected';
+            const other = 'https://example.com/retain';
+            const resource = (name) => ({
+                name,
+                initiatorType: 'fetch',
+                startTime: 10,
+                duration: 3,
+                responseStatus: 200,
+            });
+            const recorded = (url) => ({ url, method: 'GET', type: 'Fetch', status: 200, timestamp: 1010 });
+            const resources = [resource(matching), resource(other), resource(matching), resource(other)];
+            const native = [recorded(matching), recorded(other), recorded(matching), recorded(other)];
+            fixture.chrome.scripting = {
+                executeScript: async ({ world, func, args }) => {
+                    assert.equal(world, 'ISOLATED');
+                    return [{ result: func(...args) }];
+                },
+            };
+            const restore = installGlobals({
+                chrome: fixture.chrome,
+                window: {},
+                performance: {
+                    timeOrigin: 1000,
+                    now: () => 100,
+                    getEntriesByType: (type) => (type === 'resource' ? resources : []),
+                },
+            });
+            const manager = new LogManager();
+            try {
+                await markManagedTab(5001);
+                if (attached) {
+                    manager.setNetwork(5001, native);
+                }
+                // noinspection JSCheckFunctionSignatures -- Only isAttached is needed for this path.
+                const handler = new LogEventHandler(manager, { isAttached: () => attached });
+                const read = async (options = {}) =>
+                    (await handler.networkGet({ tabId: 5001, ...options }, createActionContext())).requests;
+                const initial = await read();
+                const selected = initial.filter(({ url }) => url === matching);
+                const retained = initial.filter(({ url }) => url === other);
+                assert.equal(selected.length, 2);
+                assert.equal(retained.length, 2);
+                assert.notEqual(retained[0].sequence, retained[1].sequence);
+                assert.deepEqual(await read({ urlPattern: '*sEl?cted*', clear: true }), selected);
+                assert.deepEqual(await read(), retained);
+                assert.equal(resources.length, 4);
+                attached = false;
+                const fallback = await read();
+                assert.ok(fallback.length >= retained.length);
+                assert.ok(fallback.every(({ url }) => url === other));
+                assert.deepEqual(fallback.slice(0, 2), retained);
+                resources.push(resource(matching));
+                const after = await read();
+                assert.deepEqual(after.slice(0, -1), fallback);
+                assert.equal(after.at(-1).url, matching);
+                assert.ok(after.at(-1).sequence > Math.max(...initial.map(({ sequence }) => sequence)));
+                assert.deepEqual(await read({ urlPattern: 'not-found', clear: true }), []);
+                assert.deepEqual(await read(), after);
+                assert.deepEqual(await read({ clear: true }), after);
+                assert.deepEqual(await read(), []);
+                globalThis.window = {};
+                assert.equal((await read({ urlPattern: 'selected' })).length, 3);
+            } finally {
+                // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
+                globalThis.clearInterval(manager.sweepTimer);
+                await unmarkManagedTab(5001);
+                restore();
+            }
+        });
+    }
+});
+
 test('C10 performance network refresh preserves markers and document-local clear boundaries', async () => {
     const fixture = createTabManagementFixture();
     let now = 100;
@@ -8859,7 +9797,7 @@ function consoleHandoffCommands(page, getManager, onEnable = () => {}) {
             return { frameTree: { frame: { id: 'owned-main' } } };
         } else if (method === 'Runtime.evaluate') {
             return { result: { value: vm.runInContext(params.expression, page) } };
-        } else if (!['Runtime.removeBinding', 'Runtime.getIsolateId', 'Page.enable'].includes(method)) {
+        } else if (!['Runtime.removeBinding', 'Page.enable'].includes(method)) {
             assert.fail(`Unexpected console command ${method}`);
         }
         return {};
@@ -8904,7 +9842,12 @@ test('C07 fallback console survives a Service Worker restart without duplicate l
                         throw new Error('Another debugger is already attached');
                     }
                 },
-                sendCommand: sendConsoleCommand,
+                async sendCommand(target, method, params) {
+                    if (attachBlocked) {
+                        throw new Error('Debugger is not attached');
+                    }
+                    return sendConsoleCommand(target, method, params);
+                },
             },
             scripting: {
                 async executeScript({ func }) {
@@ -9920,6 +10863,7 @@ test('Extension context loss and error-page injection remain explicit failures w
     const restore = installGlobals({
         chrome: {
             storage: createStorage(),
+            webNavigation: { getFrame: async () => ({ documentId: 'owned-root' }) },
             tabs: {
                 async get() {
                     return tab;
@@ -11126,34 +12070,74 @@ test('CH-22 window screenshot rejects A to B to A and always releases activation
     const onActivated = chromeEvent();
     const tab = { id: 9810, windowId: 20, active: true, url: 'https://example.com/a' };
     let race = false;
+    let queries = 0;
+    let captures = 0;
+    let cancel;
+    const viewport = { innerWidth: 1920, innerHeight: 1080, devicePixelRatio: 1 };
     const restore = installGlobals({
+        window: viewport,
         chrome: {
+            storage: createStorage(),
+            webNavigation: { getFrame: async () => ({ documentId: 'owned-root' }) },
+            scripting: {
+                async executeScript({ target, func, args }) {
+                    assert.deepEqual(target, { tabId: tab.id, documentIds: ['owned-root'] });
+                    return [{ result: func(...args) }];
+                },
+            },
             tabs: {
                 get: async () => tab,
-                query: async () => [tab],
+                query: async () => {
+                    queries++;
+                    return [tab];
+                },
                 onActivated,
                 captureVisibleTab: async () => {
+                    ++captures;
                     if (race) {
                         onActivated.emit({ windowId: 20, tabId: 9811 });
                         onActivated.emit({ windowId: 20, tabId: tab.id });
                     }
+                    cancel?.();
                     return 'data:image/png;base64,aGVsbG8=';
                 },
             },
         },
     });
     try {
-        // This case supplies only the DebuggerManager methods its path consumes.
-        // noinspection JSCheckFunctionSignatures
-        const handler = new ContentHandler({});
-        // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
-        assert.equal((await handler.screenshotFallback(tab.id, {})).degraded, true);
+        await markManagedTab(tab.id);
+        const handler = new ContentHandler({
+            async ensureAttached() {
+                throw new DebuggerBlockedError(tab.id);
+            },
+        });
+        const request = { tabId: tab.id };
+        assert.equal((await handler.screenshot(request, createActionContext())).degraded, true);
         assert.equal(onActivated.size, 0);
+        viewport.devicePixelRatio = 3;
+        await assert.rejects(handler.screenshot(request, createActionContext()), (error) => {
+            const { error: detail } = JSON.parse(error.message);
+            assert.equal(detail.code, 'SCREENSHOT_BUDGET_EXCEEDED');
+            assert.equal(detail.context.actionStatus, 'not_started');
+            return true;
+        });
+        assert.equal(captures, 1);
+        assert.equal(onActivated.size, 0);
+        viewport.devicePixelRatio = 1;
         race = true;
-        // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
-        await assert.rejects(handler.screenshotFallback(tab.id, {}), /SCREENSHOT_TARGET_CHANGED/);
+        await assert.rejects(handler.screenshot(request, createActionContext()), /SCREENSHOT_TARGET_CHANGED/);
+        assert.equal(onActivated.size, 0);
+        const abort = new globalThis.AbortController();
+        cancel = () => abort.abort();
+        const before = queries;
+        await assert.rejects(
+            handler.screenshot(request, createActionContext({ signal: abort.signal })),
+            /REQUEST_CANCELLED/
+        );
+        assert.equal(queries, before);
         assert.equal(onActivated.size, 0);
     } finally {
+        await unmarkManagedTab(tab.id);
         restore();
     }
 });
@@ -11242,9 +12226,9 @@ test('CH-23 precise touch uses one document and local coordinates through start 
         // This case supplies only the DebuggerManager methods its path consumes.
         // noinspection JSCheckFunctionSignatures
         const handler = new InputEventHandler({});
-        const event = (type, points = []) =>
+        const event = (type, points = [], expectedDocumentId = 'document-seven') =>
             handler.inputTouch(
-                { tabId: tab.id, frameId: 7, documentId: 'document-seven', type, touchPoints: points },
+                { tabId: tab.id, frameId: 7, documentId: expectedDocumentId, type, touchPoints: points },
                 createActionContext()
             );
         await event('touchStart', [{ x: 20, y: 30 }]);
@@ -11252,15 +12236,20 @@ test('CH-23 precise touch uses one document and local coordinates through start 
         await event('touchEnd');
         await event('touchStart', [{ x: 20, y: 30 }]);
         await event('touchCancel');
-        assert.deepEqual(
-            injected.map((event) => event.type),
-            ['touchstart', 'touchmove', 'touchend', 'touchstart', 'touchcancel']
-        );
         // The injected touch helper creates this transient page field.
         // noinspection JSUnresolvedReference
         assert.equal(globalThis.window.__mcpLastTouchState, undefined);
+        await event('touchStart', [{ x: 20, y: 30 }]);
         documentId = 'replacement';
         await assert.rejects(event('touchStart', [{ x: 20, y: 30 }]), /document changed/);
+        for (const type of ['touchMove', 'touchEnd', 'touchCancel']) {
+            const points = type === 'touchMove' ? [{ x: 25, y: 35 }] : [];
+            await assert.rejects(event(type, points, documentId), /document changed/);
+        }
+        assert.deepEqual(
+            injected.map((event) => event.type),
+            ['touchstart', 'touchmove', 'touchend', 'touchstart', 'touchcancel', 'touchstart']
+        );
     } finally {
         await unmarkManagedTab(tab.id);
         restore();
@@ -11508,9 +12497,7 @@ test('TASK trusted automatic groups outrank other owned windows across tasks and
     const restore = installGlobals({ chrome: fixture.chrome });
     try {
         fixture.chrome.windows.getAll = async () => (await getAll()).reverse();
-        // This case supplies only the NavigationHandler methods its path consumes.
-        // noinspection JSCheckFunctionSignatures
-        const handler = new TabHandler({});
+        const { handler } = await isolatedTabHandler(fixture.chrome);
         const first = await handler.tabsCreate({ taskHint: 'Existing task' }, createActionContext());
         assert.equal(first.windowId, 20);
         await handler.tabsCreate({ windowId: 10, taskHint: 'Other task' }, createActionContext());
@@ -11523,9 +12510,6 @@ test('TASK trusted automatic groups outrank other owned windows across tasks and
         await assert.rejects(() => handler.tabsCreate({}, createActionContext()), /没有可用的普通/);
         assert.equal(fixture.calls.length, count);
     } finally {
-        for (const id of [6000, 6001, 6002]) {
-            await unmarkManagedTab(id);
-        }
         restore();
     }
 });
@@ -11855,6 +12839,40 @@ test('NAVCANCEL original deadlines bound held preparation and native ACKs with t
     }
 });
 
+test('HISTORYSTEP rejection and missing navigation signals release all request timers', async (t) => {
+    for (const direction of ['back', 'forward']) {
+        for (const route of ['native', 'script']) {
+            for (const settlement of ['reject', 'no-signal']) {
+                await t.test(`${direction}/${route}/${settlement}`, async (subtest) => {
+                    const fixture = await navigationCancellationFixture(subtest);
+                    if (route === 'native') {
+                        fixture.tab.url = 'chrome://settings/';
+                    }
+                    fixture.state.complete = false;
+                    const rejected = new Error('history operation refused');
+                    if (settlement === 'reject') {
+                        fixture.state.nativeError = rejected;
+                    }
+                    const method = direction === 'back' ? 'goBack' : 'goForward';
+                    const result = await fixture.observe(
+                        fixture.handler[method]({ tabId: fixture.tab.id, timeout: 150 }, createActionContext())
+                    );
+                    if (settlement === 'reject') {
+                        assert.equal(result.error, rejected);
+                    } else {
+                        assert.ok(result.error instanceof ExpectedOperationError);
+                        const { error } = JSON.parse(result.error.message);
+                        assert.equal(error.code, 'TIMEOUT');
+                        assert.equal(error.context.actionStatus, 'unknown');
+                    }
+                    assert.deepEqual(fixture.writes, [route === 'native' ? direction : `script-${direction}`]);
+                    fixture.assertReleased();
+                });
+            }
+        }
+    }
+});
+
 test('NAVCANCEL cancellation after lifecycle registration prevents the queued native dispatch', async (t) => {
     const fixture = await navigationCancellationFixture(t);
     const event = fixture.events.onReferenceFragmentUpdated;
@@ -12022,4 +13040,1355 @@ test('NAVCANCEL created-page waits receive the original context and created-acti
         await unmarkManagedTab(6000);
         restore();
     }
+});
+
+test('EX01 a live work owner retains its group during concurrent page creation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    let creating;
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const live = new Set(['creator', 'restorer']);
+        const context = (serverInstanceId) =>
+            createActionContext({
+                serverInstanceId,
+                isServerConnected: (id) => live.has(id),
+            });
+        const original = await handler.tabsCreate({}, context('former'));
+        const create = fixture.chrome.tabs.create;
+        fixture.chrome.tabs.create = async (props) => {
+            entered.resolve();
+            await gate.promise;
+            return create(props);
+        };
+        creating = handler.tabsCreate({ sourceTabId: original.id }, context('creator'));
+        await entered.promise;
+        await handler.prepareWorkGroup(original.id, context('restorer'));
+        gate.resolve();
+        const created = await creating;
+        assert.notEqual(created.groupId, original.groupId);
+        assert.equal(state.getManagedTabRecord(original.id).groupOwnerId, 'restorer');
+        assert.equal(state.getManagedTabRecord(created.id).groupOwnerId, 'creator');
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([creating].filter(Boolean));
+        restore();
+    }
+});
+
+test('EX01 a reconnected owner remains recorded when native grouping completes', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    let creating;
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const live = new Set(['creator']);
+        const context = (serverInstanceId) =>
+            createActionContext({
+                serverInstanceId,
+                isServerConnected: (id) => live.has(id),
+            });
+        const original = await handler.tabsCreate({}, context('former'));
+        const group = fixture.chrome.tabs.group;
+        fixture.chrome.tabs.group = async (options) => {
+            const id = await group(options);
+            entered.resolve();
+            await gate.promise;
+            return id;
+        };
+        creating = handler.tabsCreate({ sourceTabId: original.id }, context('creator'));
+        const rejected = assert.rejects(
+            creating,
+            (error) => JSON.parse(error.message).error.context.actionStatus === 'partial'
+        );
+        await entered.promise;
+        live.add('former');
+        gate.resolve();
+        await rejected;
+        assert.equal(state.getManagedTabRecord(original.id).groupOwnerId, 'former');
+        assert.equal(state.getManagedTabRecord(6001).groupOwnerId, 'former');
+        assert.equal(state.getManagedTabRecord(6001).trustedGroupId, original.groupId);
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([creating].filter(Boolean));
+        restore();
+    }
+});
+
+test('EX01 completed grouping remains recorded after cancellation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const controller = new AbortController();
+        const group = fixture.chrome.tabs.group;
+        fixture.chrome.tabs.group = async (options) => {
+            const id = await group(options);
+            controller.abort();
+            return id;
+        };
+        await assert.rejects(
+            handler.tabsCreate({}, createActionContext({ serverInstanceId: 'owner', signal: controller.signal })),
+            (error) => JSON.parse(error.message).error.context.actionStatus === 'partial'
+        );
+        const page = fixture.tabs.get(6000);
+        assert.equal(state.getManagedTabRecord(6000).trustedGroupId, page.groupId);
+        assert.equal(state.getManagedTabRecord(6000).groupOwnerId, 'owner');
+    } finally {
+        restore();
+    }
+});
+
+test('EX08 cancellation before queued ownership commit preserves the previous work owner', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const membersRead = createDeferred();
+    const gate = createDeferred();
+    let metadata;
+    let recovery;
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const original = await handler.tabsCreate({}, createActionContext({ serverInstanceId: 'former' }));
+        const set = fixture.chrome.storage.local.set;
+        fixture.chrome.storage.local.set = async (values) => {
+            entered.resolve();
+            await gate.promise;
+            return set(values);
+        };
+        metadata = state.updateManagedTabMetadata(original.id, { note: 'synthetic' });
+        await withinTestDeadline(entered.promise, 'metadata commit dispatched');
+        const query = fixture.chrome.tabs.query;
+        fixture.chrome.tabs.query = async (options) => {
+            const members = await query(options);
+            if (options.groupId === original.groupId) {
+                membersRead.resolve();
+            }
+            return members;
+        };
+        const controller = new AbortController();
+        recovery = handler.prepareWorkGroup(
+            original.id,
+            createActionContext({
+                serverInstanceId: 'new-owner',
+                connectedServerInstanceIds: ['new-owner'],
+                signal: controller.signal,
+            })
+        );
+        const rejected = assert.rejects(recovery, /REQUEST_CANCELLED/);
+        void rejected.catch(() => {});
+        await withinTestDeadline(membersRead.promise, 'work-group members read');
+        await new Promise((resolve) => setImmediate(resolve));
+        controller.abort();
+        await withinTestDeadline(rejected, 'queued ownership wait');
+        gate.resolve();
+        await metadata;
+        assert.equal(state.getManagedTabRecord(original.id).groupOwnerId, 'former');
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([metadata, recovery].filter(Boolean));
+        restore();
+    }
+});
+
+test('EX08 a work owner reconnecting before the queued commit retains its group', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    let metadata;
+    let recovery;
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const original = await handler.tabsCreate({}, createActionContext({ serverInstanceId: 'former' }));
+        const set = fixture.chrome.storage.local.set;
+        fixture.chrome.storage.local.set = async (values) => {
+            entered.resolve();
+            await gate.promise;
+            return set(values);
+        };
+        metadata = state.updateManagedTabMetadata(original.id, { note: 'synthetic' });
+        await entered.promise;
+        const live = new Set(['new-owner']);
+        recovery = handler.prepareWorkGroup(
+            original.id,
+            createActionContext({
+                serverInstanceId: 'new-owner',
+                isServerConnected: (id) => live.has(id),
+            })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        live.add('former');
+        gate.resolve();
+        await Promise.all([metadata, recovery]);
+        assert.equal(state.getManagedTabRecord(original.id).groupOwnerId, 'former');
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([metadata, recovery].filter(Boolean));
+        restore();
+    }
+});
+
+test('EX02 conditional dispatch rechecks page identity after group preparation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    const handler = new ActionHandler();
+    const context = createActionContext();
+    let dispatches = 0;
+    let operation;
+    try {
+        const page = await handler.execute('tabs_create', {}, context);
+        fixture.tabs.get(page.id).frozen = true;
+        fixture.groups.get(page.groupId).collapsed = true;
+        const update = fixture.chrome.tabGroups.update;
+        fixture.chrome.tabGroups.update = async (...args) => {
+            entered.resolve();
+            await gate.promise;
+            return update(...args);
+        };
+        handler.actions.set('click', async () => {
+            ++dispatches;
+            return { success: true };
+        });
+        operation = handler.execute('click', { tabId: page.id, expectedUrl: page.url }, context);
+        const rejected = assert.rejects(operation, /ACTION_PRECONDITION_FAILED/);
+        await entered.promise;
+        fixture.tabs.get(page.id).url = 'https://example.com/other';
+        fixture.documents.set(page.id, 'replacement-document');
+        gate.resolve();
+        await rejected;
+        assert.equal(dispatches, 0);
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([operation].filter(Boolean));
+        await handler.releaseBrowserEventOwner(context.serverInstanceId);
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        for (const id of fixture.tabs.keys()) {
+            await unmarkManagedTab(id);
+        }
+        restore();
+    }
+});
+
+test('EX03 navigation observation stops at cancelled native preparation boundaries', async (t) => {
+    for (const paused of ['attach', 'Page.enable', 'Page.getFrameTree', 'Network.enable']) {
+        await t.test(paused, async () => {
+            const fixture = createTabManagementFixture();
+            const controller = new AbortController();
+            const entered = createDeferred();
+            const gate = createDeferred();
+            const commands = [];
+            let observed = false;
+            const restore = installGlobals({ chrome: fixture.chrome });
+            const check = async (step) => {
+                commands.push(step);
+                if (step === paused) {
+                    entered.resolve();
+                    await gate.promise;
+                }
+            };
+            try {
+                await markManagedTab(5001);
+                fixture.chrome.debugger.sendCommand = async (_target, method) => {
+                    await check(method);
+                    return method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'root' } } } : {};
+                };
+                const log = {
+                    setMainFrameId() {},
+                    markNetworkObserved() {
+                        observed = true;
+                    },
+                    isNetworkObserved: () => observed,
+                };
+                fixture.chrome.debugger.attach = () => check('attach');
+                fixture.chrome.debugger.detach = () => check('detach');
+                const debuggerManager = new DebuggerManager(log);
+                const logs = new LogEventHandler(log, debuggerManager);
+                const navigation = new NavigationHandler(log, (tabId, context) =>
+                    logs.enableNetworkObservation(tabId, context)
+                );
+                const operation = navigation.navigate(
+                    { tabId: 5001, url: 'https://example.com/next', waitUntil: 'networkidle' },
+                    createActionContext({ signal: controller.signal, deadline: Date.now() + 1000 })
+                );
+                void operation.catch(() => {});
+                await withinTestDeadline(entered.promise, paused);
+                const attaching = debuggerManager.pendingAttach.get(5001)?.operation;
+                controller.abort();
+                await assert.rejects(withinTestDeadline(operation, 'navigation cancellation'), /REQUEST_CANCELLED/);
+                assert.equal(commands.at(-1), paused);
+                gate.resolve();
+                if (attaching) {
+                    await withinTestDeadline(attaching, 'late attachment cleanup');
+                    assert.deepEqual(
+                        commands,
+                        paused === 'attach' ? ['attach', 'detach'] : ['attach', 'Page.enable', 'detach']
+                    );
+                    assert.equal(debuggerManager.isAttached(5001), false);
+                } else {
+                    await new Promise((resolve) => setImmediate(resolve));
+                    assert.equal(commands.at(-1), paused);
+                    assert.equal(debuggerManager.isAttached(5001), true);
+                }
+                assert.equal(observed, false);
+                assert.equal(
+                    fixture.calls.some((call) => call.method === 'tabs.update'),
+                    false
+                );
+            } finally {
+                gate.resolve();
+                await unmarkManagedTab(5001);
+                restore();
+            }
+        });
+    }
+});
+
+test('EX03 a live waiter keeps a shared native attachment after the first request expires', async () => {
+    const held = createDeferred();
+    const entered = createDeferred();
+    const commands = [];
+    const restore = installGlobals({
+        chrome: {
+            debugger: {
+                attach: async () => {
+                    commands.push('attach');
+                    entered.resolve();
+                    await held.promise;
+                },
+                detach: async () => {
+                    commands.push('detach');
+                },
+                sendCommand: async (_target, method) => {
+                    commands.push(method);
+                    return {};
+                },
+            },
+        },
+    });
+    const manager = new DebuggerManager({});
+    let first;
+    let second;
+    try {
+        first = manager.ensureAttached(1, createActionContext({ deadline: Date.now() + 100 }));
+        void first.catch(() => {});
+        await withinTestDeadline(entered.promise, 'native attachment');
+        second = manager.ensureAttached(1, createActionContext({ serverInstanceId: 'other' }));
+        await assert.rejects(withinTestDeadline(first, 'attachment deadline'), /TIMEOUT/);
+        assert.equal(manager.isAttached(1), false);
+        held.resolve();
+        await withinTestDeadline(second, 'shared attachment');
+        assert.deepEqual(commands, ['attach', 'Page.enable']);
+        assert.equal(manager.isAttached(1), true);
+    } finally {
+        held.resolve();
+        await Promise.allSettled([first, second].filter(Boolean));
+        restore();
+    }
+});
+
+test('B05 late permissions and undispatched Fetch failures leave ownership available', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const handler = new ActionHandler();
+    const tabsGet = fixture.chrome.tabs.get;
+    const gate = createDeferred();
+    const entered = createDeferred();
+    const commands = [];
+    const tabId = 5001;
+    let connected = true;
+    let oldOperation;
+    const context = createActionContext({ serverInstanceId: 'old', isServerConnected: () => connected });
+    const next = createActionContext({ serverInstanceId: 'next' });
+    const route = { tabId, action: 'route', command: { op: 'add', urlPattern: 'https://example.com/assets/*' } };
+    try {
+        await markManagedTab(tabId);
+        fixture.chrome.tabs.get = async (id) => {
+            const tab = await tabsGet(id);
+            entered.resolve();
+            await gate.promise;
+            return tab;
+        };
+        fixture.chrome.debugger.attach = async () => {
+            commands.push('attach');
+        };
+        fixture.chrome.debugger.sendCommand = async (_target, method) => {
+            commands.push(method);
+            return {};
+        };
+        oldOperation = handler.execute('browser_events', route, context);
+        void oldOperation.catch(() => {});
+        await withinTestDeadline(entered.promise, 'old permission lookup');
+        connected = false;
+        await handler.releaseBrowserEventOwner(context.serverInstanceId);
+        gate.resolve();
+        await assert.rejects(withinTestDeadline(oldOperation, 'late permission'), /connection is no longer active/);
+        assert.deepEqual(commands, []);
+        assert.equal(handler.browserEventHandler.controllers.size, 0);
+        assert.equal(handler.browserEventHandler.fetchOwners.has(tabId), false);
+        await assert.rejects(
+            handler.execute(
+                'browser_events_raw',
+                { tabId, method: 'Fetch.getResponseBody', params: { requestId: 'missing' } },
+                createActionContext({ serverInstanceId: 'unused' })
+            ),
+            /not pending under this page/
+        );
+        assert.deepEqual(commands, []);
+        assert.equal(handler.browserEventHandler.fetchOwners.has(tabId), false);
+        assert.equal((await handler.execute('browser_events', route, next)).fetchEnabled, true);
+        assert.deepEqual(commands, ['attach', 'Page.enable', 'Fetch.enable']);
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([oldOperation].filter(Boolean));
+        await handler.releaseBrowserEventOwner(context.serverInstanceId);
+        await handler.releaseBrowserEventOwner('unused');
+        await handler.releaseBrowserEventOwner(next.serverInstanceId);
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(tabId);
+        restore();
+    }
+});
+
+test('EX04 owner cleanup waits only for the same page and observes cancellation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const handler = new ActionHandler();
+    const gate = createDeferred();
+    const events = handler.browserEventHandler;
+    const context = createActionContext({ serverInstanceId: 'owner' });
+    await markManagedTab(5001);
+    await markManagedTab(5002);
+    handler.actions.set('click', async () => ({ success: true }));
+    const old = events.controller(5001, context);
+    old.dispose = () => gate.promise;
+    const cleanup = events.releaseOwner('owner');
+    const abort = new AbortController();
+    const waiting = events.waitForOwner({ ...context, signal: abort.signal }, 5001);
+    void waiting.catch(() => {});
+    try {
+        const pages = await withinTestDeadline(handler.execute('tabs_list', {}, context), 'tabs_list');
+        assert.equal(pages.length, fixture.tabs.size);
+        await assert.rejects(
+            withinTestDeadline(
+                handler.execute(
+                    'input_key',
+                    { tabId: 5001, type: 'keyDown', key: 'a' },
+                    { ...context, deadline: Date.now() + 30 }
+                ),
+                'same-page input deadline'
+            ),
+            /TIMEOUT/
+        );
+        assert.deepEqual(
+            await withinTestDeadline(handler.execute('click', { tabId: 5002 }, context), 'unrelated page'),
+            { success: true }
+        );
+        const other = events.controller(5002, context);
+        abort.abort();
+        await assert.rejects(withinTestDeadline(waiting, 'owner wait cancellation'), /REQUEST_CANCELLED/);
+        gate.resolve();
+        await withinTestDeadline(cleanup, 'owner cleanup');
+        assert.equal(events.controller(5002, context), other);
+    } finally {
+        abort.abort();
+        gate.resolve();
+        try {
+            await withinTestDeadline(cleanup, 'owner cleanup');
+            await withinTestDeadline(events.releaseOwner('owner'), 'fixture cleanup');
+        } finally {
+            globalThis.clearInterval(handler.logManager.sweepTimer);
+            await unmarkManagedTab(5001);
+            await unmarkManagedTab(5002);
+            forgetPageRevision(5002);
+            restore();
+        }
+    }
+});
+
+test('EX06 frame probes honor request cancellation and deadlines without native acknowledgement', async (t) => {
+    for (const outcome of ['cancel', 'deadline']) {
+        await t.test(outcome, async () => {
+            const controller = new AbortController();
+            const waiting = createDeferred();
+            const cancellation = createDeferred();
+            const cancellationStarted = createDeferred();
+            const released = [];
+            const restore = installGlobals({
+                chrome: {
+                    scripting: { executeScript: async () => [] },
+                    debugger: {
+                        sendCommand: async (_target, method, params) => {
+                            if (method === 'DOM.getFrameOwner') {
+                                return { backendNodeId: 1 };
+                            }
+                            if (method === 'DOM.resolveNode') {
+                                return { object: { objectId: 'owner' } };
+                            }
+                            if (method === 'Runtime.callFunctionOn' && params.objectId === 'owner') {
+                                return { result: { objectId: 'probe' } };
+                            }
+                            if (method === 'Runtime.awaitPromise') {
+                                return waiting.promise;
+                            }
+                            if (method === 'Runtime.callFunctionOn' && params.objectId === 'probe') {
+                                cancellationStarted.resolve();
+                                return cancellation.promise;
+                            }
+                            if (method === 'Runtime.releaseObject') {
+                                released.push(params.objectId);
+                            }
+                            return {};
+                        },
+                    },
+                },
+            });
+            let operation;
+            try {
+                operation = probeCdpFrameOwner(
+                    1,
+                    'synthetic-document',
+                    'synthetic-frame',
+                    undefined,
+                    createActionContext({ signal: controller.signal, deadline: Date.now() + 800 })
+                );
+                void operation.catch(() => {});
+                await withinTestDeadline(cancellationStarted.promise, 'local probe cancellation');
+                if (outcome === 'cancel') {
+                    controller.abort();
+                }
+                await assert.rejects(
+                    withinTestDeadline(operation, 'probe without native acknowledgement'),
+                    outcome === 'cancel' ? /REQUEST_CANCELLED/ : /TIMEOUT/
+                );
+                assert.deepEqual(released, []);
+                waiting.resolve({ result: { value: false } });
+                cancellation.resolve({});
+                await waitUntil(() => released.length === 2);
+                assert.deepEqual(released, ['probe', 'owner']);
+            } finally {
+                waiting.resolve({ result: { value: false } });
+                cancellation.resolve({});
+                await Promise.allSettled([operation].filter(Boolean));
+                await new Promise((resolve) => setImmediate(resolve));
+                restore();
+            }
+        });
+    }
+});
+
+test('R05 late group topology reads do not change a subsequent creation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    const expired = createActionContext({ serverInstanceId: 'owner' });
+    let pending;
+    try {
+        const { state, handler } = await isolatedTabHandler(fixture.chrome);
+        const original = await handler.tabsCreate({}, expired);
+        const query = fixture.chrome.tabs.query;
+        fixture.chrome.tabs.query = async (options) => {
+            fixture.chrome.tabs.query = query;
+            assert.deepEqual(Object.keys(options), []);
+            entered.resolve();
+            await gate.promise;
+            return [];
+        };
+        pending = handler.tabsCreate({ sourceTabId: original.id }, { ...expired, deadline: Date.now() + 200 });
+        const rejected = assert.rejects(pending, /TIMEOUT/);
+        void rejected.catch(() => {});
+        await withinTestDeadline(entered.promise, 'group topology read started');
+        await withinTestDeadline(rejected, 'creation preparation deadline');
+        const subsequent = await withinTestDeadline(
+            handler.tabsCreate({ sourceTabId: original.id }, expired),
+            'new page using original group'
+        );
+        assert.equal(subsequent.groupId, original.groupId);
+        gate.resolve();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(fixture.calls.filter((entry) => entry.method === 'tabs.create').length, 2);
+        assert.equal(state.getManagedTabRecord(original.id).trustedGroupId, original.groupId);
+        assert.equal(state.getManagedTabRecord(subsequent.id).trustedGroupId, original.groupId);
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([pending].filter(Boolean));
+        restore();
+    }
+});
+
+test('R05 work-group preparation stops reads at deadline and awaits dispatched group changes', async (t) => {
+    for (const phase of ['members', 'group', 'update']) {
+        await t.test(phase, async () => {
+            const fixture = createTabManagementFixture();
+            const restore = installGlobals({ chrome: fixture.chrome });
+            const entered = createDeferred();
+            const gate = createDeferred();
+            const handler = new ActionHandler();
+            const context = createActionContext();
+            let pending;
+            let target;
+            let finished = false;
+            let dispatches = 0;
+            try {
+                const page = await handler.execute('tabs_create', {}, context);
+                target = fixture.tabs.get(page.id);
+                target.frozen = true;
+                const group = fixture.groups.get(page.groupId);
+                group.collapsed = true;
+                const groupChanges = () => fixture.calls.filter((entry) => entry.method === 'tabGroups.update');
+                const expectedChanges = groupChanges().length + (phase === 'update' ? 1 : 0);
+                const [owner, method] =
+                    phase === 'members'
+                        ? [fixture.chrome.tabs, 'query']
+                        : [fixture.chrome.tabGroups, phase === 'group' ? 'get' : 'update'];
+                const original = owner[method];
+                owner[method] = async (...args) => {
+                    owner[method] = original;
+                    entered.resolve();
+                    await gate.promise;
+                    return original(...args);
+                };
+                handler.actions.set('click', async () => ({ dispatches: ++dispatches }));
+                pending = handler
+                    .execute('click', { tabId: page.id, deadline: Date.now() + 200 }, context)
+                    .finally(() => {
+                        finished = true;
+                    });
+                const notStarted = (error) => {
+                    const detail = JSON.parse(error.message).error;
+                    assert.equal(detail.code, 'TIMEOUT');
+                    assert.equal(detail.context.actionStatus, 'not_started');
+                    return true;
+                };
+                const rejected = assert.rejects(pending, notStarted);
+                void rejected.catch(() => {});
+                await withinTestDeadline(entered.promise, 'work-group preparation started');
+                if (phase === 'update') {
+                    await assert.rejects(
+                        withinTestDeadline(
+                            handler.execute('click', { tabId: page.id, deadline: Date.now() + 250 }, context),
+                            'same-page queued deadline'
+                        ),
+                        notStarted
+                    );
+                    assert.equal(finished, false);
+                    assert.equal(dispatches, 0);
+                    gate.resolve();
+                }
+                await withinTestDeadline(rejected, 'work-group request expired');
+                assert.equal(dispatches, 0);
+                assert.equal(group.collapsed, phase !== 'update');
+                target.frozen = false;
+                assert.deepEqual(
+                    await withinTestDeadline(handler.execute('click', { tabId: page.id }, context), 'same-page action'),
+                    { dispatches: 1 }
+                );
+                gate.resolve();
+                await new Promise((resolve) => setImmediate(resolve));
+                assert.equal(groupChanges().length, expectedChanges);
+            } finally {
+                gate.resolve();
+                await Promise.allSettled([pending].filter(Boolean));
+                await handler.releaseBrowserEventOwner(context.serverInstanceId);
+                globalThis.clearInterval(handler.logManager.sweepTimer);
+                if (target) {
+                    await unmarkManagedTab(target.id);
+                    forgetPageRevision(target.id);
+                }
+                restore();
+            }
+        });
+    }
+});
+
+test('R05 pending frame clip preparation releases its page lock and cleans only its own probe', async (t) => {
+    for (const [phase, stop] of [
+        ['identity', 'cancel'],
+        ['snapshot', 'deadline'],
+        ['install', 'deadline'],
+        ['start', 'cancel'],
+        ['grant-tab', 'cancel'],
+        ['grant-frame', 'deadline'],
+        ['grant-storage', 'deadline'],
+    ]) {
+        await t.test(`${phase} ${stop}`, async () => {
+            const fixture = createTabManagementFixture();
+            const tabId = 5001;
+            const tab = fixture.tabs.get(tabId);
+            const root = 'document-5001';
+            const child = 'owned-child';
+            const frames = [
+                { frameId: 0, parentFrameId: -1, documentId: root, url: tab.url },
+                { frameId: 3, parentFrameId: 0, parentDocumentId: root, documentId: child, url: 'about:srcdoc' },
+            ];
+            const waiting = createDeferred();
+            const gate = createDeferred();
+            const lateFinished = createDeferred();
+            let lookup = 0;
+            let blocked = false;
+            const probes = new Set();
+            const starts = [];
+            const removed = [];
+            const snapshot = {
+                frames: [
+                    {
+                        index: 0,
+                        acknowledged: true,
+                        contentOffset: { x: 10, y: 20 },
+                        visibleClip: { x: 10, y: 20, width: 40, height: 50 },
+                        translationOnly: true,
+                    },
+                ],
+            };
+            const pause = async (operation, run) => {
+                const delay = !blocked && operation === phase;
+                if (delay) {
+                    blocked = true;
+                    waiting.resolve();
+                    await gate.promise;
+                }
+                try {
+                    return run(delay);
+                } finally {
+                    if (delay) {
+                        lateFinished.resolve();
+                    }
+                }
+            };
+            fixture.chrome.webNavigation.getAllFrames = () =>
+                pause(++lookup === 1 ? 'identity' : 'snapshot', () => frames);
+            const useReadGrant = phase.startsWith('grant-');
+            if (useReadGrant) {
+                const duringVerification =
+                    (name, read) =>
+                    (...args) =>
+                        lookup ? pause(name, () => read(...args)) : read(...args);
+                fixture.chrome.tabs.get = duringVerification('grant-tab', fixture.chrome.tabs.get);
+                fixture.chrome.webNavigation.getFrame = duringVerification(
+                    'grant-frame',
+                    fixture.chrome.webNavigation.getFrame
+                );
+                fixture.chrome.storage.session.get = duringVerification(
+                    'grant-storage',
+                    fixture.chrome.storage.session.get
+                );
+            }
+            const restore = installGlobals({ chrome: fixture.chrome });
+            fixture.chrome.scripting.executeScript = (request) => {
+                const [token] = request.args ?? [];
+                switch (request.func.name) {
+                    case 'installDomHelpers':
+                        return pause('install', () => [{ result: undefined }]);
+                    case 'startDomFrameProbe':
+                        assert.deepEqual(request.target.documentIds, [root]);
+                        starts.push(token);
+                        return pause('start', (late) => {
+                            probes.add(token);
+                            assert.equal(
+                                recordDomFrameProbe({ token, index: 0 }, { tab, frameId: 3, documentId: child })
+                                    .accepted,
+                                !late
+                            );
+                            return [{ result: true }];
+                        });
+                    case 'awaitDomFrameProbe':
+                        assert.ok(probes.has(token));
+                        return Promise.resolve([{ result: snapshot }]);
+                    case 'stopDomFrameProbe':
+                        assert.deepEqual(request.target.documentIds, [root]);
+                        probes.delete(token);
+                        removed.push(token);
+                        return Promise.resolve([]);
+                    default:
+                        assert.equal(request.func.name, 'installFrameProbeListener');
+                        return Promise.resolve([]);
+                }
+            };
+            const handler = new ActionHandler();
+            const abort = new AbortController();
+            const context = createActionContext({ serverInstanceId: `clip-${phase}` });
+            const params = {
+                tabId,
+                frameId: 3,
+                documentId: child,
+                frameContext: {
+                    rootDocumentId: root,
+                    path: [{ extensionFrameId: 3, documentId: child, parentFrameId: 0, parentDocumentId: root }],
+                },
+            };
+            try {
+                if (useReadGrant) {
+                    await setReadGrant(context.serverInstanceId, tabId, true);
+                } else {
+                    await markManagedTab(tabId);
+                }
+                const pending = handler.execute('frame_visible_clip', params, {
+                    ...context,
+                    signal: abort.signal,
+                    deadline: Date.now() + (stop === 'deadline' ? 200 : 2000),
+                });
+                const rejected = assert.rejects(pending, stop === 'deadline' ? /TIMEOUT/ : /REQUEST_CANCELLED/);
+                void rejected.catch(() => {});
+                await withinTestDeadline(waiting.promise, phase);
+                if (stop === 'cancel') {
+                    abort.abort();
+                }
+                await withinTestDeadline(rejected, 'stopped frame clip');
+                const next = await withinTestDeadline(
+                    handler.execute('frame_visible_clip', params, context),
+                    'same-page frame clip'
+                );
+                assert.deepEqual(next, {
+                    visibleClip: snapshot.frames[0].visibleClip,
+                    offset: snapshot.frames[0].contentOffset,
+                });
+                assert.deepEqual(removed, [starts.at(-1)]);
+                gate.resolve();
+                await withinTestDeadline(lateFinished.promise, 'late native response');
+                if (phase === 'start') {
+                    await waitUntil(() => removed.length === 2);
+                    assert.deepEqual(removed, [starts[1], starts[0]]);
+                } else {
+                    assert.equal(starts.length, 1);
+                }
+                assert.equal(probes.size, 0);
+            } finally {
+                abort.abort();
+                gate.resolve();
+                globalThis.clearInterval(handler.logManager.sweepTimer);
+                if (useReadGrant) {
+                    await revokeReadGrants(context.serverInstanceId);
+                } else {
+                    await unmarkManagedTab(tabId);
+                }
+                restore();
+            }
+        });
+    }
+});
+
+test('R05 read grant refresh settles its dispatched storage write after cancellation', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const entered = createDeferred();
+    const gate = createDeferred();
+    const controller = new AbortController();
+    const context = createActionContext({ serverInstanceId: 'grant-refresh', signal: controller.signal });
+    let authorization;
+    let settled = false;
+    try {
+        await setReadGrant(context.serverInstanceId, 5001, true);
+        const [key] = Object.keys(fixture.chrome.storage.sessionValues);
+        fixture.chrome.storage.sessionValues[key][0].revision = 'previous-generation:0';
+        const read = fixture.chrome.storage.session.get;
+        fixture.chrome.storage.session.get = async (...args) => structuredClone(await read(...args));
+        const write = fixture.chrome.storage.session.set;
+        fixture.chrome.storage.session.set = async (values) => {
+            entered.resolve();
+            await gate.promise;
+            await write(values);
+        };
+        authorization = assertReadableTab(5001, context, 'frame_visible_clip').finally(() => {
+            settled = true;
+        });
+        const rejected = assert.rejects(authorization, /REQUEST_CANCELLED/);
+        void rejected.catch(() => {});
+        await withinTestDeadline(entered.promise, 'read grant refresh dispatched');
+        controller.abort();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(settled, false);
+        assert.equal(fixture.chrome.storage.sessionValues[key][0].revision, 'previous-generation:0');
+        gate.resolve();
+        await withinTestDeadline(rejected, 'cancelled read grant refresh');
+        assert.equal(fixture.chrome.storage.sessionValues[key][0].revision, pageRevision(5001));
+    } finally {
+        gate.resolve();
+        await Promise.allSettled([authorization].filter(Boolean));
+        await revokeReadGrants(context.serverInstanceId);
+        restore();
+    }
+});
+
+test('EX02 conditional DOM actions use the checked document for both script phases', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const handler = new ActionHandler();
+    const context = createActionContext();
+    const targets = [];
+    try {
+        await markManagedTab(5001);
+        fixture.chrome.scripting.executeScript = async (request) => {
+            targets.push(request.target);
+            if (targets.length === 1) {
+                fixture.documents.set(5001, 'new-document');
+            }
+            return [{ result: request.func.name === 'installDomHelpers' ? undefined : { success: true } }];
+        };
+        await assert.rejects(
+            handler.execute(
+                'evaluate',
+                {
+                    tabId: 5001,
+                    code: '42',
+                    expectedUrl: fixture.tabs.get(5001).url,
+                },
+                context
+            ),
+            /ACTION_PRECONDITION_FAILED/
+        );
+        assert.equal(targets.length, 1);
+        assert.deepEqual(targets[0].documentIds, ['document-5001']);
+    } finally {
+        await handler.releaseBrowserEventOwner(context.serverInstanceId);
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(5001);
+        restore();
+    }
+});
+
+test('EX02 synthetic input stays with the bound document and rechecks URL and revision', async (t) => {
+    for (const change of [
+        'none',
+        'before-bind',
+        'document',
+        'url',
+        'revision',
+        'dispatch-url',
+        'dispatch-top-url',
+        'dispatch-top-unavailable',
+        'unguarded',
+        'dispatch-deadline',
+        'acknowledgement',
+    ]) {
+        await t.test(change, async () => {
+            const fixture = createTabManagementFixture();
+            const restore = installGlobals({ chrome: fixture.chrome });
+            const tabId = 5001;
+            const frames = fixture.chrome.webNavigation.getFrame;
+            const child = { documentId: 'original-child', url: 'https://example.com/embedded' };
+            const rootUrl = fixture.tabs.get(tabId).url;
+            const targets = [];
+            const events = [];
+            const handler = new ActionHandler();
+            const context = createActionContext();
+            fixture.chrome.webNavigation.getFrame = async (details) =>
+                details.frameId === 3 ? { ...child } : frames(details);
+            try {
+                await markManagedTab(tabId);
+                const revision = pageRevision(tabId);
+                const documentId = child.documentId;
+                const deadline = Date.now() + 4000;
+                if (change === 'before-bind') {
+                    child.documentId = 'replacement-child';
+                }
+                fixture.chrome.scripting.executeScript = async (request) => {
+                    targets.push(request.target);
+                    if (request.func.name === 'installDomHelpers') {
+                        if (change === 'document') {
+                            child.documentId = 'replacement-child';
+                        } else if (change === 'url') {
+                            child.url += '#new';
+                        } else if (change === 'revision') {
+                            advancePageRevision(tabId);
+                        }
+                        return [{ result: undefined }];
+                    }
+                    if (change === 'acknowledgement') {
+                        throw new Error('Input acknowledgement unavailable');
+                    }
+                    const result = vm.runInNewContext(`(${request.func.toString()})(...args)`, {
+                        args: request.args,
+                        location: { href: change === 'dispatch-url' ? `${child.url}#new` : child.url },
+                        window: {
+                            screenX: 0,
+                            screenY: 0,
+                            top: {
+                                get location() {
+                                    if (change === 'dispatch-top-unavailable' || change === 'unguarded') {
+                                        throw new globalThis.DOMException(
+                                            'Top page URL is unreadable',
+                                            'SecurityError'
+                                        );
+                                    }
+                                    return { href: change === 'dispatch-top-url' ? `${rootUrl}#new` : rootUrl };
+                                },
+                            },
+                        },
+                        Date: { now: () => (change === 'dispatch-deadline' ? deadline : Date.now()) },
+                        __mcpDomHelpers: {
+                            deepElementFromPoint: () => ({ dispatchEvent: (event) => events.push(event.type) }),
+                        },
+                        MouseEvent: class {
+                            constructor(type) {
+                                this.type = type;
+                            }
+                        },
+                    });
+                    return [{ result: { ...result } }];
+                };
+                const operation = handler.execute(
+                    'stealth_click',
+                    {
+                        tabId,
+                        frameId: 3,
+                        documentId,
+                        deadline,
+                        x: 10,
+                        y: 20,
+                        ...(change === 'unguarded' ? {} : { expectedUrl: rootUrl }),
+                    },
+                    context
+                );
+                const succeeded = change === 'none' || change === 'unguarded';
+                const dispatched = succeeded || change === 'acknowledgement';
+                if (succeeded) {
+                    assert.deepEqual(await operation, { success: true });
+                } else {
+                    await assert.rejects(operation, (error) => {
+                        if (dispatched) {
+                            assert.match(error.message, /acknowledgement unavailable/);
+                        } else {
+                            const detail = JSON.parse(error.message).error;
+                            assert.equal(
+                                detail.code,
+                                change === 'dispatch-deadline' ? 'TIMEOUT' : 'ACTION_PRECONDITION_FAILED'
+                            );
+                            assert.equal(detail.context.actionExecuted, false);
+                            assert.equal(detail.context.actionStatus, 'not_started');
+                            const mismatch = {
+                                'before-bind': 'documentId',
+                                document: 'documentId',
+                                url: 'url',
+                                revision: 'revision',
+                                'dispatch-url': 'url',
+                                'dispatch-top-url': 'url',
+                            }[change];
+                            assert.deepEqual(detail.context.mismatchedConditions, mismatch ? [mismatch] : undefined);
+                        }
+                        return true;
+                    });
+                }
+                assert.deepEqual(
+                    events,
+                    succeeded ? ['mouseover', 'mouseenter', 'mousemove', 'mousedown', 'mouseup', 'click'] : []
+                );
+                const target = { tabId, documentIds: ['original-child'] };
+                assert.deepEqual(
+                    targets,
+                    change === 'before-bind'
+                        ? []
+                        : dispatched || change.startsWith('dispatch-')
+                          ? [target, target]
+                          : [target]
+                );
+                assert.equal(pageRevision(tabId) !== revision, dispatched || change === 'revision');
+            } finally {
+                await handler.releaseBrowserEventOwner(context.serverInstanceId);
+                globalThis.clearInterval(handler.logManager.sweepTimer);
+                await unmarkManagedTab(tabId);
+                forgetPageRevision(tabId);
+                restore();
+            }
+        });
+    }
+});
+
+test('EX02 conditional typing reports completed input when the document changes', async () => {
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const handler = new ActionHandler();
+    const context = createActionContext();
+    const dispatched = [];
+    try {
+        await markManagedTab(5001);
+        handler.debuggerManager.ensureAttached = async () => {};
+        fixture.chrome.debugger.sendCommand = async (_target, _method, params) => {
+            dispatched.push(params.text);
+            fixture.documents.set(5001, 'next-document');
+            return {};
+        };
+        await assert.rejects(
+            handler.execute(
+                'input_type',
+                {
+                    tabId: 5001,
+                    text: 'ab',
+                    expectedUrl: fixture.tabs.get(5001).url,
+                },
+                context
+            ),
+            (error) => {
+                const result = JSON.parse(error.message).error;
+                assert.equal(result.code, 'ACTION_INTERRUPTED');
+                assert.equal(result.context.actionExecuted, true);
+                assert.equal(result.context.actionStatus, 'partial');
+                return true;
+            }
+        );
+        assert.deepEqual(dispatched, ['a']);
+    } finally {
+        await handler.releaseBrowserEventOwner(context.serverInstanceId);
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(5001);
+        restore();
+    }
+});
+
+test('W03 synthetic DOM clip follows effective visibility and containing blocks', async () => {
+    const tabId = 9021;
+    const tab = { id: tabId };
+    const listeners = new Set();
+    const style = {
+        display: 'block',
+        position: 'static',
+        visibility: 'visible',
+        clipPath: 'none',
+        maskImage: 'none',
+        clip: 'auto',
+        overflowX: 'visible',
+        overflowY: 'visible',
+        contain: 'none',
+        borderRadius: '0px',
+        transform: 'none',
+        rotate: 'none',
+        scale: 'none',
+        offsetPath: 'none',
+        zoom: '1',
+    };
+    const parent = {
+        parentElement: null,
+        clientLeft: 0,
+        clientTop: 0,
+        clientWidth: 50,
+        clientHeight: 50,
+        getRootNode: () => ({}),
+        getBoundingClientRect: () => ({ x: 20, y: 30, width: 50, height: 50 }),
+        getClientRects: () => [parent.getBoundingClientRect()],
+        style: { ...style, overflowX: 'hidden', overflowY: 'auto' },
+    };
+    const childWindow = {
+        postMessage(data) {
+            recordDomFrameProbe({ token: data.token, index: 0 }, { tab, frameId: 3, documentId: 'child' });
+            for (const listener of listeners) {
+                listener({ source: childWindow, data: { ...data, type: 'mcp-frame-probe-ack-v2' } });
+            }
+        },
+    };
+    const frame = {
+        parentElement: parent,
+        clientLeft: 2,
+        clientTop: 2,
+        clientWidth: 76,
+        clientHeight: 76,
+        currentCSSZoom: 1,
+        id: 'frame',
+        tagName: 'IFRAME',
+        contentWindow: childWindow,
+        getRootNode: () => ({}),
+        getBoundingClientRect: () => ({ x: 10, y: 10, width: 80, height: 80 }),
+        getClientRects: () => [frame.getBoundingClientRect()],
+        style: { ...style },
+    };
+    const sandbox = vm.createContext({
+        document: { title: 'synthetic' },
+        location: { href: 'https://example.com/owned' },
+        window: {
+            innerWidth: 200,
+            innerHeight: 200,
+            addEventListener: (_type, fn) => listeners.add(fn),
+            removeEventListener: (_type, fn) => listeners.delete(fn),
+        },
+        CSS: { escape: (value) => value },
+        DOMMatrix: class {
+            is2D = true;
+            a = 1;
+            b = 0;
+            c = 0;
+            d = 1;
+        },
+        getComputedStyle: (node) => node.style,
+        __mcpDomHelpers: { query: () => [frame] },
+        console,
+    });
+    const chrome = {
+        webNavigation: {
+            getAllFrames: async () => [
+                { frameId: 0, parentFrameId: -1, documentId: 'root', url: 'https://example.com/owned' },
+                { frameId: 3, parentFrameId: 0, parentDocumentId: 'root', documentId: 'child', url: 'about:srcdoc' },
+            ],
+        },
+        scripting: {
+            executeScript: async (request) => {
+                if (request.func.name === 'installFrameProbeListener') {
+                    return [];
+                }
+                const fn = vm.runInContext(`(${request.func.toString()})`, sandbox);
+                return [{ result: await fn(...(request.args ?? [])) }];
+            },
+        },
+    };
+    const restore = installGlobals({ chrome });
+    try {
+        const ordinary = await getDomFrameSnapshot(tabId, 0);
+        assert.equal(ordinary.frames[0].frameId, 3);
+        assert.equal(ordinary.frames[0].visibleClip, undefined);
+        const readClip = async () =>
+            globalThis.structuredClone(
+                (await getDomFrameSnapshot(tabId, 0, undefined, 'root', undefined, createActionContext(), true))
+                    .frames[0].visibleClip
+            );
+        const clipped = { x: 20, y: 30, width: 50, height: 50 };
+        const full = { x: 12, y: 12, width: 76, height: 76 };
+        assert.deepEqual(await readClip(), clipped);
+        parent.style.visibility = 'hidden';
+        assert.deepEqual(await readClip(), clipped);
+        frame.style.visibility = 'collapse';
+        assert.deepEqual(await readClip(), { ...full, width: 0, height: 0 });
+        frame.style.visibility = 'visible';
+        parent.style.borderRadius = '5px';
+        frame.style.position = 'absolute';
+        assert.deepEqual(await readClip(), full);
+        parent.style.position = 'relative';
+        assert.equal(await readClip(), null);
+        parent.style.borderRadius = '0px';
+        assert.deepEqual(await readClip(), clipped);
+        frame.style.position = 'fixed';
+        assert.deepEqual(await readClip(), full);
+        parent.style.willChange = 'opacity, transform';
+        assert.deepEqual(await readClip(), clipped);
+        parent.style.display = 'contents';
+        assert.deepEqual(await readClip(), full);
+        parent.style.display = 'block';
+        parent.style.willChange = 'auto';
+        frame.style.position = 'static';
+        frame.parentElement = { ...parent, parentElement: parent, style: { ...style, position: 'absolute' } };
+        parent.style.position = 'static';
+        assert.deepEqual(await readClip(), full);
+        parent.style.contain = 'paint';
+        assert.deepEqual(await readClip(), clipped);
+    } finally {
+        restore();
+    }
+});
+
+test('W02 frame clip returns the current offset and intersection from the original document path', async () => {
+    const tabId = 9020;
+    const tab = { id: tabId, url: 'https://example.com/owned', groupId: -1, windowId: 1 };
+    const frames = [
+        { frameId: 0, parentFrameId: -1, documentId: 'root', url: tab.url },
+        { frameId: 3, parentFrameId: 0, parentDocumentId: 'root', documentId: 'child', url: 'about:srcdoc' },
+        { frameId: 4, parentFrameId: 3, parentDocumentId: 'child', documentId: 'nested', url: 'about:srcdoc' },
+    ];
+    const geometry = new Map([
+        ['root', { offset: { x: 100, y: 70 }, clip: { x: 120, y: 80, width: 80, height: 60 } }],
+        ['child', { offset: { x: 12, y: 22 }, clip: { x: 10, y: 20, width: 60, height: 70 } }],
+    ]);
+    let probeDocument;
+    const chrome = {
+        storage: createStorage(),
+        tabs: { get: async () => tab, query: async () => [tab] },
+        webNavigation: {
+            getFrame: async ({ frameId }) => frames.find((frame) => frame.frameId === frameId),
+            getAllFrames: async () => frames.map((frame) => ({ ...frame })),
+        },
+        debugger: { onDetach: chromeEvent(), onEvent: chromeEvent() },
+        scripting: {
+            executeScript: frameSnapshotFixture(async (request) => {
+                if (request.func.name === 'installFrameProbeListener') {
+                    return [];
+                }
+                const parent = request.target.documentIds[0];
+                const child = frames.find((frame) => frame.parentDocumentId === parent);
+                const token = request.args[0];
+                recordDomFrameProbe(
+                    { token, index: 0 },
+                    { tab, frameId: child.frameId, documentId: probeDocument ?? child.documentId }
+                );
+                const item = geometry.get(parent);
+                return [
+                    {
+                        result: {
+                            parent: { title: null, rect: { x: 0, y: 0, width: 800, height: 600 } },
+                            frames: [
+                                {
+                                    index: 0,
+                                    acknowledged: true,
+                                    url: '',
+                                    title: null,
+                                    name: null,
+                                    selector: '#frame',
+                                    rect: { x: 0, y: 0, width: 100, height: 100 },
+                                    contentOffset: item.offset,
+                                    visibleClip: item.clip,
+                                    translationOnly: true,
+                                    zoom: 1,
+                                },
+                            ],
+                            selectedIndex: 0,
+                            selectionStatus: 'found',
+                        },
+                    },
+                ];
+            }),
+        },
+    };
+    const restore = installGlobals({ chrome });
+    const handler = new ActionHandler();
+    const context = createActionContext({ serverInstanceId: 'read-owner', deadline: Date.now() + 3000 });
+    try {
+        await setReadGrant(context.serverInstanceId, tabId, true);
+        const selected = await handler.execute('resolve_frame', { tabId, frame: ['#one', '#two'] }, context);
+        const params = { tabId, frameId: selected.frameId, documentId: 'nested', frameContext: selected.frameContext };
+        assert.deepEqual(selected.offset, { x: 112, y: 92 });
+        geometry.set('root', { offset: { x: 130, y: 75 }, clip: { x: 150, y: 85, width: 80, height: 60 } });
+        assert.deepEqual(await handler.execute('frame_visible_clip', params, context), {
+            visibleClip: { x: 150, y: 95, width: 50, height: 50 },
+            offset: { x: 142, y: 97 },
+        });
+        probeDocument = 'other-document';
+        await assert.rejects(handler.execute('frame_visible_clip', params, context), /FRAME_GEOMETRY_UNAVAILABLE/);
+        probeDocument = undefined;
+        geometry.get('child').clip.width = 0;
+        const invisible = await handler.execute('frame_visible_clip', params, context);
+        assert.equal(invisible.visibleClip.width, 0);
+        frames[2].documentId = 'replacement';
+        await assert.rejects(handler.execute('frame_visible_clip', params, context), /FRAME_GEOMETRY_UNAVAILABLE/);
+        assert.equal(handler.debuggerManager.isAttached(tabId), false);
+    } finally {
+        await revokeReadGrants(context.serverInstanceId);
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        restore();
+    }
+});
+
+test('EX07 pre-dispatch navigation timeout keeps the page revision', async (t) => {
+    const fixture = await navigationCancellationFixture(t);
+    const gate = fixture.pause('tab', 4);
+    const handler = new ActionHandler();
+    const revision = pageRevision(fixture.tab.id);
+    const outcome = fixture.observe(
+        handler.execute(
+            'navigate',
+            {
+                tabId: fixture.tab.id,
+                url: 'https://example.com/next',
+                timeout: 80,
+            },
+            fixture.context
+        )
+    );
+    await waitUntil(() => gate.entered);
+    const result = await navigationOutcomeSoon(outcome);
+    assert.equal(result.error.actionExecuted, false);
+    assert.equal(pageRevision(fixture.tab.id), revision);
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(fixture.writes, []);
 });

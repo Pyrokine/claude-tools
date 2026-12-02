@@ -16,6 +16,22 @@ export type { SemanticTarget } from './dom-helpers.js'
 
 export type UserActionKind = 'evaluate' | 'input'
 
+const PAGE_CONDITION_FIELDS = ['url', 'revision', 'targetId', 'documentId', 'frameId'] as const
+export type PageConditionField = (typeof PAGE_CONDITION_FIELDS)[number]
+
+export function pageConditionMismatches(
+    expected: Partial<Record<PageConditionField, string | number>>,
+    actual: Partial<Record<PageConditionField, string | number | null>>
+): PageConditionField[] {
+    return PAGE_CONDITION_FIELDS.filter((field) => expected[field] !== undefined && expected[field] !== actual[field])
+}
+
+export function pageConditionFailureMessage(mismatches: readonly PageConditionField[]): string {
+    return mismatches.length
+        ? `页面前置条件不匹配（${mismatches.join('、')}），未执行动作`
+        : '无法确认页面前置条件，未执行动作'
+}
+
 export interface BrowserRequestContext {
     signal?: AbortSignal
     deadline?: number
@@ -51,12 +67,18 @@ export interface GoBackResult {
     title?: string
 }
 
+export interface ScreenshotDocument {
+    root: string
+    frame?: string
+}
+
 export interface ScreenshotOptions {
     fullPage?: boolean
     scale?: number
     format?: 'png' | 'jpeg' | 'webp' | string
     quality?: number
     clip?: { x: number; y: number; width: number; height: number }
+    document?: ScreenshotDocument
 }
 
 export interface ScreenshotResult {
@@ -425,7 +447,8 @@ export interface IBrowserDriver {
     reload(ignoreCache?: boolean, waitUntil?: string, timeout?: number): Promise<void>
 
     // ---- 截图 ----
-    screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult>
+    getScreenshotDocument(timeout?: number): Promise<ScreenshotDocument>
+    screenshot(options?: ScreenshotOptions, timeout?: number): Promise<ScreenshotResult>
 
     // ---- 页面读取 ----
     readPage(options?: ReadPageOptions): Promise<ReadPageResult>
@@ -615,7 +638,10 @@ export class DriverCapabilityError extends Error {
     readonly code = 'DRIVER_CAPABILITY_ERROR'
     readonly suggestion = '请检查当前连接模式、目标页面和工具参数'
 
-    constructor(message: string) {
+    constructor(
+        message: string,
+        readonly context?: Record<string, unknown>
+    ) {
         super(message)
         this.name = 'DriverCapabilityError'
     }
@@ -627,6 +653,7 @@ export class DriverCapabilityError extends Error {
                 code: this.code,
                 message: this.message,
                 suggestion: this.suggestion,
+                ...(this.context ? { context: this.context } : {}),
             },
         }
     }

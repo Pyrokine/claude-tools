@@ -9,60 +9,106 @@ import {
     NetworkEnableSchema,
     NetworkGetSchema,
 } from '../types/schemas'
-import { type ActionContext, assertManagedTab, assertScriptable, getTargetTabId, isRestrictedUrl } from './action-utils'
+import {
+    type ActionContext,
+    assertActionActive,
+    assertManagedTab,
+    assertScriptable,
+    getTargetTabId,
+    isRestrictedUrl,
+} from './action-utils'
 import { DebuggerBlockedError, DebuggerManager } from './debugger-manager'
 import { LogManager } from './log-manager'
 import { getExistingTab } from './page-revision'
 
-function wildcardSegmentMatches(value: string, segment: string, index: number): boolean {
-    if (index + segment.length > value.length) {
-        return false
-    }
-
-    for (let i = 0; i < segment.length; ++i) {
-        const expected = segment[i]
-        if (expected !== '?' && expected !== value[index + i]) {
-            return false
-        }
-    }
-
-    return true
+type NetworkRead = ({ source: 'buffer'; requests: NetworkRequest[] } | { source: 'performance'; clear: boolean }) & {
+    urlPattern?: string
 }
 
-function wildcardSegmentIndexOf(value: string, segment: string, start: number): number {
-    if (!segment.includes('?')) {
-        return value.indexOf(segment, start)
-    }
+// Chrome serializes this function for the isolated page world.
+function readNetworkRecords(options: NetworkRead): NetworkRequest[] {
+    const pattern = options.urlPattern?.toLowerCase()
+    const segments = pattern?.split('*').filter((segment) => segment.length > 0) ?? []
 
-    for (let i = start; i <= value.length - segment.length; ++i) {
-        if (wildcardSegmentMatches(value, segment, i)) {
-            return i
+    function segmentIndex(value: string, segment: string, start: number): number {
+        if (!segment.includes('?')) {
+            return value.indexOf(segment, start)
         }
-    }
-
-    return -1
-}
-
-function matchesUrlPattern(url: string, pattern: string): boolean {
-    const value = url.toLowerCase()
-    const normalizedPattern = pattern.toLowerCase().replace(/\*+/g, '*')
-
-    if (!normalizedPattern.includes('*') && !normalizedPattern.includes('?')) {
-        return value.includes(normalizedPattern)
-    }
-
-    const segments = normalizedPattern.split('*').filter((segment) => segment.length > 0)
-    let position = 0
-
-    for (const segment of segments) {
-        const index = wildcardSegmentIndexOf(value, segment, position)
-        if (index < 0) {
-            return false
+        for (let index = start; index <= value.length - segment.length; ++index) {
+            let i = 0
+            while (i < segment.length && (segment[i] === '?' || segment[i] === value[index + i])) {
+                ++i
+            }
+            if (i === segment.length) {
+                return index
+            }
         }
-        position = index + segment.length
+        return -1
     }
 
-    return true
+    function matches(url: string): boolean {
+        const value = url.toLowerCase()
+        let position = 0
+        for (const segment of segments) {
+            const index = segmentIndex(value, segment, position)
+            if (index < 0) {
+                return false
+            }
+            position = index + segment.length
+        }
+        return true
+    }
+
+    if (options.source === 'buffer') {
+        return pattern ? options.requests.filter((request) => matches(request.url ?? '')) : options.requests
+    }
+
+    const state = window as Window & {
+        __mcpNetworkClearedBefore?: number
+        __mcpNetworkClearedEntries?: Set<PerformanceEntry>
+    }
+    const clearedBefore = state.__mcpNetworkClearedBefore ?? -1
+    const cleared = state.__mcpNetworkClearedEntries
+    // Retain identities only while their entries are present in this document's timeline.
+    const remembered = cleared || (options.clear && pattern) ? new Set<PerformanceEntry>() : undefined
+    const navigation = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[]
+    const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[]
+    const requests = [
+        ...navigation.map((entry) => ({ entry, method: 'GET', type: 'Document' })),
+        ...resources.map((entry) => ({ entry, method: '', type: entry.initiatorType })),
+    ]
+        .filter(({ entry }) => {
+            if (entry.startTime <= clearedBefore) {
+                return false
+            }
+            if (cleared?.has(entry)) {
+                remembered?.add(entry)
+                return false
+            }
+            if (options.clear && pattern && matches(entry.name)) {
+                remembered?.add(entry)
+            }
+            return true
+        })
+        .slice(-1000)
+        .map(({ entry, method, type }) => ({
+            source: 'performance' as const,
+            url: entry.name,
+            method,
+            type,
+            status: entry.responseStatus ?? 0,
+            timestamp: Math.round(entry.startTime + performance.timeOrigin),
+            duration: Math.round(entry.duration),
+        }))
+    if (options.clear && !pattern) {
+        state.__mcpNetworkClearedBefore = performance.now()
+        delete state.__mcpNetworkClearedEntries
+    } else if (remembered?.size) {
+        state.__mcpNetworkClearedEntries = remembered
+    } else {
+        delete state.__mcpNetworkClearedEntries
+    }
+    return requests
 }
 
 export class LogEventHandler {
@@ -77,7 +123,7 @@ export class LogEventHandler {
         const p = ConsoleEnableSchema.parse(params) ?? {}
         const tabId = await this.getManagedTabId(p.tabId, context, 'console_enable')
 
-        return this.withConsoleLock(tabId, () => this.enableConsole(tabId))
+        return this.withConsoleLock(tabId, () => this.enableConsole(tabId, context))
     }
 
     async consoleGet(params: unknown, context: ActionContext): Promise<{ messages: ConsoleMessage[] }> {
@@ -103,7 +149,7 @@ export class LogEventHandler {
         const tabId = await this.getManagedTabId(p.tabId, context, 'network_enable')
 
         try {
-            await this.enableNetworkObservation(tabId)
+            await this.enableNetworkObservation(tabId, context)
         } catch (err) {
             if (!(err instanceof DebuggerBlockedError)) {
                 throw err
@@ -118,14 +164,19 @@ export class LogEventHandler {
         return { success: true }
     }
 
-    async enableNetworkObservation(tabId: number): Promise<void> {
-        await this.debuggerManager.ensureAttached(tabId)
+    async enableNetworkObservation(tabId: number, context?: ActionContext): Promise<void> {
+        assertActionActive(context)
+        await this.debuggerManager.ensureAttached(tabId, context)
+        assertActionActive(context)
         await chrome.debugger.sendCommand({ tabId }, 'Page.enable', {})
+        assertActionActive(context)
         const frameTree = (await chrome.debugger.sendCommand({ tabId }, 'Page.getFrameTree', {})) as {
             frameTree: { frame: { id: string } }
         }
+        assertActionActive(context)
         this.logManager.setMainFrameId(tabId, frameTree.frameTree.frame.id)
         await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {})
+        assertActionActive(context)
         if (!this.debuggerManager.isAttached(tabId)) {
             throw new ExpectedOperationError('Network 观测已中断，无法判断 networkidle')
         }
@@ -136,11 +187,15 @@ export class LogEventHandler {
         const p = NetworkGetSchema.parse(params) ?? {}
         const tabId = await this.getManagedTabId(p.tabId, context, 'network_get')
 
-        let requests = this.logManager.getNetwork(tabId)
-
+        const { clear, urlPattern } = p
         const performanceSource = !this.debuggerManager.isAttached(tabId)
-        if (performanceSource) {
-            const latest = await this.readPerformanceNetwork(tabId, p.clear === true)
+        const latest = performanceSource ? await this.readPerformanceNetwork(tabId, clear === true, urlPattern) : null
+        if (!performanceSource && clear && !isRestrictedUrl((await getExistingTab(tabId)).url)) {
+            await this.readPerformanceNetwork(tabId, true, urlPattern)
+        }
+
+        let requests = this.logManager.getNetwork(tabId)
+        if (latest) {
             const key = (request: NetworkRequest) =>
                 JSON.stringify([request.url, request.type, request.timestamp, request.duration, request.status])
             const previous = new Map<string, NetworkRequest[]>()
@@ -158,20 +213,15 @@ export class LogEventHandler {
             }
             requests = [...requests.filter((item) => item.source !== 'performance'), ...latest].slice(-1000)
             this.logManager.setNetwork(tabId, requests)
-        } else if (p.clear && !isRestrictedUrl((await getExistingTab(tabId)).url)) {
-            await this.readPerformanceNetwork(tabId, true)
         }
 
-        // 按 URL 通配符过滤，* 匹配任意字符，? 匹配单个字符
-        if (p.urlPattern) {
-            requests = requests.filter((r) => matchesUrlPattern(String(r.url ?? ''), p.urlPattern!))
+        const selected = readNetworkRecords({ source: 'buffer', requests, urlPattern })
+        if (clear) {
+            const removed = new Set(selected)
+            this.logManager.setNetwork(tabId, urlPattern ? requests.filter((request) => !removed.has(request)) : [])
         }
 
-        if (p.clear) {
-            this.logManager.setNetwork(tabId, [])
-        }
-
-        return { requests }
+        return { requests: selected }
     }
 
     async networkClear(params: unknown, context: ActionContext): Promise<{ success: boolean }> {
@@ -259,37 +309,17 @@ export class LogEventHandler {
         }
     }
 
-    private async readPerformanceNetwork(tabId: number, clear: boolean): Promise<NetworkRequest[]> {
+    private async readPerformanceNetwork(
+        tabId: number,
+        clear: boolean,
+        urlPattern?: string
+    ): Promise<NetworkRequest[]> {
         await assertScriptable(tabId)
         const results = await chrome.scripting.executeScript({
             target: { tabId, frameIds: [0] },
             world: 'ISOLATED',
-            func: (clear: boolean) => {
-                const state = window as Window & { __mcpNetworkClearedBefore?: number }
-                const clearedBefore = state.__mcpNetworkClearedBefore ?? -1
-                const navigation = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[]
-                const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[]
-                const requests = [
-                    ...navigation.map((entry) => ({ entry, method: 'GET', type: 'Document' })),
-                    ...resources.map((entry) => ({ entry, method: '', type: entry.initiatorType })),
-                ]
-                    .filter(({ entry }) => entry.startTime > clearedBefore)
-                    .slice(-1000)
-                    .map(({ entry, method, type }) => ({
-                        source: 'performance' as const,
-                        url: entry.name,
-                        method,
-                        type,
-                        status: (entry as PerformanceResourceTiming & { responseStatus?: number }).responseStatus ?? 0,
-                        timestamp: Math.round(entry.startTime + performance.timeOrigin),
-                        duration: Math.round(entry.duration),
-                    }))
-                if (clear) {
-                    state.__mcpNetworkClearedBefore = performance.now()
-                }
-                return requests
-            },
-            args: [clear],
+            func: readNetworkRecords,
+            args: [{ source: 'performance', clear, ...(urlPattern ? { urlPattern } : {}) }],
         })
         if (!Array.isArray(results[0]?.result)) {
             throw new ExpectedOperationError('Performance network read did not return request records')
@@ -297,9 +327,9 @@ export class LogEventHandler {
         return results[0].result as NetworkRequest[]
     }
 
-    private async enableConsole(tabId: number): Promise<{ success: boolean }> {
+    private async enableConsole(tabId: number, context: ActionContext): Promise<{ success: boolean }> {
         try {
-            await this.debuggerManager.ensureAttached(tabId)
+            await this.debuggerManager.ensureAttached(tabId, context)
             const binding = `__mcpConsoleHandoff_${crypto.randomUUID().replaceAll('-', '')}`
             const tab = await getExistingTab(tabId)
             let fallbackFrameId: string | undefined

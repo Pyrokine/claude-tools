@@ -237,6 +237,7 @@ test(
             );
             f.files.push(output.output);
             const written = await readFile(output.output, { encoding: 'utf8' });
+            assert.equal(output.logs[0].ref, ref);
             assertCookieMetadata(JSON.parse(written).logs[0], withCookie);
             for (const text of [JSON.stringify(inline), written, JSON.stringify(output)]) {
                 assert.doesNotMatch(text, /synthetic-(?:blocked|exempted|header|associated)(?:-object)?-secret/);
@@ -264,6 +265,59 @@ test(
         );
     }
 );
+
+test('N283 network summary bounds inline URLs and writes the full sanitized snapshot once', async (t) => {
+    const f = await fixture(t);
+    const url = `data:text/plain,${'x'.repeat(5300)}`;
+    const capture = result(await f.manage({ action: 'networkCapture', capture: { op: 'start' } }));
+    assert.equal(capture.success, true);
+    await f.emit('Network.requestWillBeSent', {
+        requestId: 'owned-long',
+        request: { url, method: 'GET' },
+        type: 'Fetch',
+    });
+    await f.emit('Network.loadingFinished', { requestId: 'owned-long' });
+    const summary = result(await f.logs({ type: 'network', view: 'summary' }));
+    const [entry] = summary.logs;
+    assert.equal(entry.url, url.slice(0, 2048));
+    assert.equal(entry.urlLength, url.length);
+    assert.equal(entry.urlTruncated, true);
+    assert.equal(result(await f.logs({ type: 'network' })).eventReferences[0].url, entry.url);
+    const receipt = result(
+        await f.logs({ type: 'network', view: 'summary', output: `tmp:review-events-${randomUUID()}.json` })
+    );
+    f.files.push(receipt.output);
+    assert.equal(receipt.logs, undefined);
+    const file = JSON.parse(await readFile(receipt.output, 'utf8'));
+    assert.equal(file.logs[0].ref, entry.ref);
+    assert.equal(file.logs[0].url, url);
+});
+
+test('R-CH-05 paused and download outputs preserve usable refs', async (t) => {
+    const f = await fixture(t);
+    result(await f.manage({ action: 'route', route: { op: 'add', urlPattern: '*/owned-pause' } }));
+    await f.emit('Fetch.requestPaused', {
+        requestId: 'owned-pause',
+        request: { url: 'https://example.com/owned-pause', method: 'GET' },
+    });
+    result(await f.manage({ action: 'download', download: { op: 'watch' } }));
+    await f.emit('Page.downloadWillBegin', { guid: 'owned-file', frameId: 'review-frame', url: 'blob:owned-file' });
+    await f.emit('Page.downloadProgress', { guid: 'owned-file', state: 'completed' });
+    for (const options of [{ type: 'network', view: 'paused' }, { type: 'download' }]) {
+        const output = result(await f.logs({ ...options, output: `tmp:review-events-${randomUUID()}.json` }));
+        f.files.push(output.output);
+        const file = JSON.parse(await readFile(output.output, 'utf8'));
+        assert.deepEqual(output.logs, file.logs);
+        assert.equal(output.count, 1);
+        const [{ ref }] = output.logs;
+        const followup = result(
+            await (options.view
+                ? f.manage({ action: 'route', route: { op: 'continue', ref } })
+                : f.manage({ action: 'download', download: { op: 'wait', ref } }))
+        );
+        assert.equal((followup.paused ?? followup.download).ref, ref);
+    }
+});
 
 test(
     'C30-05 public dialog handling preserves the new entry for every close/ACK/open frame order',

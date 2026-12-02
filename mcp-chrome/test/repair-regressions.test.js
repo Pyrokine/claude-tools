@@ -29,7 +29,7 @@ test('CH-08 full page capture preserves device metrics on success and failure', 
             async send(method, params) {
                 calls.push({ method, params });
                 if (method === 'Runtime.evaluate') {
-                    return { result: { value: '{"width":390,"height":2000,"devicePixelRatio":2}' } };
+                    return { result: { value: { width: 390, height: 2000, devicePixelRatio: 2 } } };
                 }
                 if (method === 'Page.captureScreenshot') {
                     if (fail) {

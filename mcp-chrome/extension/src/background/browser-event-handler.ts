@@ -5,15 +5,29 @@ import {
     type EventCommand,
     eventRefTarget,
 } from '../../../src/core/browser-events'
+import { StructuredToolError } from '../../../src/core/errors'
+import { DEFAULT_TIMEOUT } from '../../../src/core/types'
 import { ExpectedOperationError } from '../types/expected-errors'
-import { type ActionContext, assertActionActive, assertManagedTab, assertReadableTab } from './action-utils'
+import {
+    type ActionContext,
+    assertActionConnection,
+    assertActionPage,
+    assertManagedTab,
+    assertReadableTab,
+    waitForAction,
+} from './action-utils'
 import type { DebuggerManager } from './debugger-manager'
+
+interface FetchOwner {
+    controller: BrowserEventController
+    pending: number
+}
 
 export class BrowserEventHandler {
     private readonly controllers = new Map<string, BrowserEventController>()
-    private readonly fetchOwners = new Map<number, string>()
-    private readonly ownerReleases = new Map<string, Promise<void>>()
-    private readonly ownerReleaseFailures = new Set<string>()
+    private readonly fetchOwners = new Map<number, FetchOwner>()
+    private readonly controllerReleases = new Map<string, Promise<void>>()
+    private readonly controllerReleaseFailures = new Set<string>()
     constructor(
         private readonly debuggerManager: Pick<
             DebuggerManager,
@@ -25,7 +39,7 @@ export class BrowserEventHandler {
                 if (controller.identity.targetId !== String(tabId)) {
                     continue
                 }
-                if (method.startsWith('Fetch.') && this.fetchOwners.get(tabId) !== controller.identity.owner) {
+                if (method.startsWith('Fetch.') && this.fetchOwners.get(tabId)?.controller !== controller) {
                     continue
                 }
                 controller.handle(method, params, sessionId)
@@ -38,14 +52,15 @@ export class BrowserEventHandler {
     }
 
     controller(tabId: number, context: ActionContext): BrowserEventController {
+        assertActionConnection(context)
         const owner = context.serverInstanceId
         if (!owner) {
             throw new ExpectedOperationError('Browser events require a server instance identity', false)
         }
-        if (this.ownerReleases.has(owner) || this.ownerReleaseFailures.has(owner)) {
+        const key = this.key(tabId, owner)
+        if (this.controllerReleases.has(key) || this.controllerReleaseFailures.has(key)) {
             throw new ExpectedOperationError('Browser event owner cleanup must complete before reuse', false)
         }
-        const key = this.key(tabId, owner)
         let controller = this.controllers.get(key)
         if (!controller) {
             if (this.controllers.size >= 128) {
@@ -56,8 +71,7 @@ export class BrowserEventHandler {
             }
             controller = new BrowserEventController(
                 { backend: 'extension', targetId: String(tabId), owner, generation: crypto.randomUUID() },
-                (method, params, sessionId) =>
-                    chrome.debugger.sendCommand({ tabId, ...(sessionId ? { sessionId } : {}) }, method, params)
+                (method, params, sessionId) => this.sendNative(tabId, method, params, sessionId)
             )
             this.controllers.set(key, controller)
         }
@@ -65,7 +79,6 @@ export class BrowserEventHandler {
     }
 
     async execute(raw: unknown, context: ActionContext): Promise<unknown> {
-        await this.waitForOwner(context)
         const p = raw as { tabId?: number; action?: BrowserEventAction; command?: EventCommand; deadline?: number }
         const parsed = browserEventCommandSchema.parse({ action: p.action, command: p.command })
         let tabId = p.tabId
@@ -80,38 +93,22 @@ export class BrowserEventHandler {
         if (!Number.isSafeInteger(tabId) || tabId! < 0) {
             throw new ExpectedOperationError('Browser events require an explicit tabId or ref', false)
         }
-        assertActionActive(context)
+        const target = tabId!
+        await this.waitForOwner(context, target)
+        assertActionConnection(context)
         if (parsed.action === 'read') {
-            await assertReadableTab(tabId!, context, 'browser_events')
+            await assertReadableTab(target, context, 'browser_events')
         } else {
-            await assertManagedTab(tabId!, context, 'browser_events')
-        }
-        const controller = this.controller(tabId!, context)
-        if (parsed.action !== 'read') {
-            this.claimFetch(tabId!, context, parsed.action)
-            await this.debuggerManager.ensureAttached(tabId!)
-        }
-        assertActionActive(context)
-        const abort = () => {
-            void controller.abortPending('request cancelled')
-        }
-        context.signal?.addEventListener('abort', abort, { once: true })
-        try {
-            const result = await controller.command(parsed.action, parsed.command as EventCommand, context.signal, () =>
-                assertActionActive(context)
-            )
-            if (!result.fetchEnabled && this.fetchOwners.get(tabId!) === context.serverInstanceId) {
-                this.fetchOwners.delete(tabId!)
+            await waitForAction(assertManagedTab(target, context, 'browser_events'), context)
+            assertActionConnection(context)
+            if (this.usesFetch(parsed.action)) {
+                this.assertFetchOwner(target, context)
             }
-            return result
-        } catch (error) {
-            if (context.signal?.aborted) {
-                await controller.abortPending('request cancelled')
-            }
-            throw error
-        } finally {
-            context.signal?.removeEventListener('abort', abort)
+            await this.debuggerManager.ensureAttached(target, context)
         }
+        return this.withController(target, context, parsed.action, (controller, assertActive) =>
+            controller.command(parsed.action, parsed.command as EventCommand, context.signal, assertActive)
+        )
     }
 
     async rawFetch(
@@ -120,18 +117,16 @@ export class BrowserEventHandler {
         params: Record<string, unknown> | undefined,
         context: ActionContext
     ): Promise<unknown> {
-        await this.waitForOwner(context)
-        this.claimFetch(tabId, context, 'raw')
-        const result = await this.controller(tabId, context).rawFetch(method, params, () => assertActionActive(context))
-        if (method === 'Fetch.disable') {
-            this.fetchOwners.delete(tabId)
-        }
-        return result
+        await this.waitForOwner(context, tabId)
+        await assertActionPage(context, tabId)
+        return this.withController(tabId, context, 'raw', (controller, assertActive) =>
+            controller.rawFetch(method, params, assertActive)
+        )
     }
 
     async suspendTab(tabId: number, reason: string, owner?: string | null): Promise<Record<string, unknown>> {
         const fetchOwner = this.fetchOwners.get(tabId)
-        if (owner && fetchOwner && fetchOwner !== owner) {
+        if (owner && fetchOwner && fetchOwner.controller.identity.owner !== owner) {
             return {
                 targetId: String(tabId),
                 suspended: false,
@@ -147,7 +142,7 @@ export class BrowserEventHandler {
             }
         }
         const suspended = states.every((state) => state.suspended === true)
-        if (suspended && (!owner || fetchOwner === owner)) {
+        if (suspended && fetchOwner && !fetchOwner.pending && this.fetchOwners.get(tabId) === fetchOwner) {
             this.fetchOwners.delete(tabId)
         }
         return {
@@ -175,79 +170,172 @@ export class BrowserEventHandler {
                     )
                 if (this.controllers.get(key) === controller) {
                     this.controllers.delete(key)
-                }
-                const owner = controller.identity.owner
-                if (![...this.controllers.values()].some((current) => current.identity.owner === owner)) {
-                    this.ownerReleaseFailures.delete(owner)
-                }
-            }
-        }
-        if (![...this.controllers.values()].some((controller) => controller.identity.targetId === String(tabId))) {
-            this.fetchOwners.delete(tabId)
-        }
-    }
-
-    async waitForOwner(context: ActionContext): Promise<void> {
-        assertActionActive(context)
-        const owner = context.serverInstanceId
-        if (owner && this.ownerReleaseFailures.has(owner) && !this.ownerReleases.has(owner)) {
-            await this.releaseOwner(owner)
-        }
-        const pending = owner && this.ownerReleases.get(owner)
-        if (pending) {
-            await pending
-        }
-        assertActionActive(context)
-    }
-
-    releaseOwner(owner: string): Promise<void> {
-        const previous = this.ownerReleases.get(owner) ?? Promise.resolve()
-        const disposeControllers = async () => {
-            for (const [key, controller] of [...this.controllers]) {
-                if (controller.identity.owner === owner) {
-                    await controller.dispose('server disconnected')
-                    if (this.controllers.get(key) !== controller) {
-                        continue
-                    }
-                    this.controllers.delete(key)
-                    const tabId = Number(controller.identity.targetId)
-                    if (this.fetchOwners.get(tabId) === owner) {
+                    if (this.fetchOwners.get(tabId)?.controller === controller) {
                         this.fetchOwners.delete(tabId)
                     }
                 }
+                this.controllerReleaseFailures.delete(key)
             }
         }
-        const cleanup = previous.then(disposeControllers, disposeControllers)
-        this.ownerReleases.set(owner, cleanup)
+    }
+
+    async waitForOwner(context: ActionContext, tabId?: number): Promise<void> {
+        assertActionConnection(context)
+        const owner = context.serverInstanceId
+        if (!owner) {
+            return
+        }
+        const keys =
+            tabId === undefined
+                ? [...this.controllers]
+                      .filter(([, controller]) => controller.identity.owner === owner)
+                      .map(([key]) => key)
+                : [this.key(tabId, owner)]
+        const pending = keys.flatMap((key) => {
+            const controller = this.controllers.get(key)
+            if (controller && this.controllerReleaseFailures.has(key) && !this.controllerReleases.has(key)) {
+                return [this.releaseController(key, controller)]
+            }
+            const release = this.controllerReleases.get(key)
+            return release ? [release] : []
+        })
+        if (!pending.length) {
+            return
+        }
+        await waitForAction(Promise.all(pending), context)
+        assertActionConnection(context)
+    }
+
+    async releaseOwner(owner: string): Promise<void> {
+        const releases = [...this.controllers]
+            .filter(([, controller]) => controller.identity.owner === owner)
+            .map(([key, controller]) => this.releaseController(key, controller))
+        const results = await Promise.allSettled(releases)
+        const failure = results.find((result) => result.status === 'rejected')
+        if (failure?.status === 'rejected') {
+            throw failure.reason
+        }
+    }
+
+    private releaseController(key: string, controller: BrowserEventController): Promise<void> {
+        const pending = this.controllerReleases.get(key)
+        if (pending) {
+            return pending
+        }
+        const cleanup = controller.dispose('server disconnected').then(() => {
+            if (this.controllers.get(key) === controller) {
+                this.controllers.delete(key)
+                const tabId = Number(controller.identity.targetId)
+                if (this.fetchOwners.get(tabId)?.controller === controller) {
+                    this.fetchOwners.delete(tabId)
+                }
+            }
+        })
+        this.controllerReleases.set(key, cleanup)
         void cleanup.then(
             () => {
-                if (this.ownerReleases.get(owner) === cleanup) {
-                    this.ownerReleases.delete(owner)
-                    this.ownerReleaseFailures.delete(owner)
+                if (this.controllerReleases.get(key) === cleanup) {
+                    this.controllerReleases.delete(key)
+                    this.controllerReleaseFailures.delete(key)
                 }
             },
             () => {
-                if (this.ownerReleases.get(owner) === cleanup) {
-                    this.ownerReleases.delete(owner)
-                    this.ownerReleaseFailures.add(owner)
+                if (this.controllerReleases.get(key) === cleanup) {
+                    this.controllerReleases.delete(key)
+                    this.controllerReleaseFailures.add(key)
                 }
             }
         )
         return cleanup
     }
 
+    private async sendNative(
+        tabId: number,
+        method: string,
+        params?: Record<string, unknown>,
+        sessionId?: string
+    ): Promise<unknown> {
+        const result = chrome.debugger.sendCommand({ tabId, ...(sessionId ? { sessionId } : {}) }, method, params)
+        if (!method.startsWith('Fetch.') && method !== 'Page.enable') {
+            return result
+        }
+        // A dispatched command keeps its own acknowledgement deadline after RPC cancellation.
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+            return await Promise.race([
+                result,
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => {
+                        reject(
+                            new StructuredToolError(
+                                'EXECUTION_RESULT_UNKNOWN',
+                                `Native acknowledgement timed out: ${method}`,
+                                'Check the current browser event state before issuing another command',
+                                {
+                                    targetId: String(tabId),
+                                    nativeSessionId: sessionId,
+                                    method,
+                                    actionExecuted: 'unknown',
+                                    actionStatus: 'unknown',
+                                    retryable: false,
+                                }
+                            )
+                        )
+                    }, DEFAULT_TIMEOUT)
+                }),
+            ])
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+
     private key(tabId: number, owner: string): string {
         return `${tabId}\0${owner}`
     }
 
-    private claimFetch(tabId: number, context: ActionContext, action: string): void {
-        if (!['route', 'httpAuth', 'download', 'raw'].includes(action)) {
-            return
-        }
+    private usesFetch(action: string): boolean {
+        return ['route', 'httpAuth', 'download', 'raw'].includes(action)
+    }
+
+    private assertFetchOwner(tabId: number, context: ActionContext): void {
         const owner = this.fetchOwners.get(tabId)
-        if (owner && owner !== context.serverInstanceId) {
+        if (owner && owner.controller.identity.owner !== context.serverInstanceId) {
             throw new ExpectedOperationError('Fetch is controlled by another server instance on this page', false)
         }
-        this.fetchOwners.set(tabId, context.serverInstanceId!)
+    }
+
+    private async withController<T>(
+        tabId: number,
+        context: ActionContext,
+        action: string,
+        run: (controller: BrowserEventController, assertActive: () => void) => Promise<T>
+    ): Promise<T> {
+        assertActionConnection(context)
+        const usesFetch = this.usesFetch(action)
+        if (usesFetch) {
+            this.assertFetchOwner(tabId, context)
+        }
+        const controller = this.controller(tabId, context)
+        const key = this.key(tabId, controller.identity.owner)
+        const assertActive = () => {
+            assertActionConnection(context)
+            if (this.controllers.get(key) !== controller || this.controllerReleases.has(key)) {
+                throw new ExpectedOperationError('Browser event owner changed before dispatch', false)
+            }
+        }
+        if (!usesFetch) {
+            return run(controller, assertActive)
+        }
+        const fetch = this.fetchOwners.get(tabId) ?? { controller, pending: 0 }
+        this.fetchOwners.set(tabId, fetch)
+        fetch.pending++
+        try {
+            return await run(controller, assertActive)
+        } finally {
+            fetch.pending--
+            if (!fetch.pending && !controller.hasFetchState && this.fetchOwners.get(tabId) === fetch) {
+                this.fetchOwners.delete(tabId)
+            }
+        }
     }
 }

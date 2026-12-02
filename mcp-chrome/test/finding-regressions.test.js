@@ -462,6 +462,7 @@ async function withPageFixture(mode, run) {
             }
             return { targetId, url: `https://example.com/${targetId}`, revision: `r${targetId}` };
         },
+        getScreenshotDocument: async () => ({ root: `owned-document-${state.current}` }),
         setPageCondition() {},
         checkActionability: async () => ({ success: true }),
         createLocator(target, options) {
@@ -599,6 +600,70 @@ test('CF navigation returns live metadata after verification without replaying t
             });
         }
     }
+});
+
+test('C24 refresh reports the original-value comparisons that failed without dispatching', async (t) => {
+    for (const mode of ['extension', 'cdp']) {
+        await t.test(mode, async () => {
+            await withPageFixture(mode, async ({ unified, driver }) => {
+                const targetId = '101';
+                const url = 'https://example.com/101?token=second';
+                const otherUrl = 'https://example.com/101?token=before';
+                const revision = 'current-r1';
+                const restoreDriver = patchProperties(mode === 'extension' ? driver : getSession(), {
+                    getPageSnapshot: async () => ({ targetId, url, revision }),
+                });
+                let reloads = 0;
+                const restore = patchProperties(unified, { reload: async () => ++reloads });
+                try {
+                    const browse = registeredTool(registerBrowseTool);
+                    for (const [expectedUrl, expectedRevision, mismatches] of [
+                        [otherUrl, revision, ['url']],
+                        [url, 'stale', ['revision']],
+                        [otherUrl, 'stale', ['url', 'revision']],
+                    ]) {
+                        const response = await browse({ action: 'refresh', targetId, expectedUrl, expectedRevision });
+                        const { error } = JSON.parse(response.content[0].text);
+                        assert.equal(response.isError, true);
+                        assert.equal(error.code, 'ACTION_PRECONDITION_FAILED');
+                        assert.equal(error.context.actionExecuted, false);
+                        assert.deepEqual(error.context.mismatchedConditions, mismatches);
+                        assert.equal(error.context.expectedUrl, error.context.actualUrl);
+                        assert.equal(error.context.actualUrl, 'https://example.com/101?token=[REDACTED]');
+                    }
+                    assert.equal(reloads, 0);
+                } finally {
+                    restore();
+                    restoreDriver();
+                }
+            });
+        });
+    }
+});
+
+test('C24 Extension bridge preserves its capability code for unequal or unavailable targets', async (t) => {
+    const bridge = new ExtensionBridge();
+    const server = bridge.httpServer;
+    const sent = [];
+    server.clientSocket = { readyState: 1, send: (message) => sent.push(message) };
+    t.mock.method(server, 'isConnected', () => true);
+    bridge.setPageCondition({ targetId: '101', expectedRevision: 'r1' });
+    for (const [tabId, mismatches] of [
+        [202, ['targetId']],
+        [undefined, undefined],
+    ]) {
+        await assert.rejects(
+            () => server.sendCommand('reload', { tabId }, 100),
+            (error) => {
+                const { context } = JSON.parse(formatErrorResponse(error).content[0].text).error;
+                assert.equal(error.code, 'DRIVER_CAPABILITY_ERROR');
+                assert.deepEqual(context.mismatchedConditions, mismatches);
+                assert.equal(context.actionExecuted, false);
+                return true;
+            }
+        );
+    }
+    assert.deepEqual(sent, []);
 });
 
 test('CF navigation keeps origin-response pending while returning the current page metadata', async () => {
@@ -1257,12 +1322,17 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
         let frame;
         let diagnosticReads = 0;
         let visibilityReads = 0;
+        let clock = Date.now();
+        const restoreClock = patchProperties(Date, { now: () => clock });
         const cdp = {
-            async send(method) {
+            async send(method, _params, _sessionId, timeout) {
                 if (method === 'Runtime.evaluate') {
                     return { result: { objectId: 'query-result' } };
                 }
                 if (method === 'Runtime.getProperties') {
+                    assert.ok(timeout > 0 && timeout <= 500);
+                    // Leave one millisecond of the Locator budget for its result and diagnostics.
+                    clock += timeout - 1;
                     return {
                         result: [
                             { name: 'count', value: { value: 15 } },
@@ -1291,6 +1361,9 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
             },
         });
         const restore = patchProperties(unified, {
+            wait: async (ms) => {
+                clock += ms;
+            },
             withFrame: async (requested, run) => {
                 frame = requested;
                 try {
@@ -1327,7 +1400,7 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
                 const body = JSON.parse(response.content[0].text);
                 assert.equal(body.error.code, code, response.content[0].text);
                 assert.equal(body.hint, undefined, 'locator failures must not suggest changing window focus');
-                assert.equal(body.error.context.matchCount, 15);
+                assert.equal(body.error.context.matchCount, 15, `${register.name}: ${response.content[0].text}`);
                 assert.equal(body.error.context.nth, 30);
                 assert.equal(body.error.context.tabId, '202');
                 assert.equal(body.error.context.frame, 2);
@@ -1336,6 +1409,8 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
                 assert.equal(body.error.context.candidates.length, 1);
                 assert.equal(body.error.context.lastLocatorState, 'index_out_of_range');
                 assert.ok(Date.now() - started < 750, 'diagnostics must share the original deadline');
+                assert.ok(Date.now() - started <= 500);
+                assert.equal(frame, undefined);
                 assert.equal(state.current, '101');
             }
             assert.equal(diagnosticReads, 3);
@@ -1343,8 +1418,117 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
         } finally {
             restore();
             restoreSession();
+            restoreClock();
         }
     });
+});
+
+test('F3 wait preserves observed diagnostics at deadline without replacing early budget or cancellation errors', async (t) => {
+    for (const mode of ['cdp', 'extension']) {
+        for (const outcome of ['expired', 'early-budget', 'cancelled']) {
+            await t.test(`${mode} ${outcome}`, async () => {
+                await withPageFixture(mode, async ({ unified, state }) => {
+                    let clock = Date.now();
+                    let frame;
+                    let reads = 0;
+                    let waits = 0;
+                    let diagnosticReads = 0;
+                    let crossed = false;
+                    const controller = new AbortController();
+                    const failure = setErrorSource(
+                        new TimeoutError(`owned-${outcome}`),
+                        outcome === 'cancelled' ? 'cancelled' : 'budget'
+                    );
+                    const target = { css: 'button', nth: 30 };
+                    const observation = { matchCount: 15, lastLocatorState: 'index_out_of_range' };
+                    const matches = Array.from({ length: 15 }, () => ({ tag: 'button', text: 'candidate' }));
+                    const assertRequestActive = unified.assertRequestActive;
+                    const restoreClock = patchProperties(Date, { now: () => clock });
+                    const restoreSession = patchProperties(getSession(), {
+                        createLocator: (_target, options) => ({
+                            lastObservation: observation,
+                            evaluateOn: async () => {
+                                ++reads;
+                                throw new ElementNotFoundError(target, options.timeout, [], undefined, observation);
+                            },
+                        }),
+                        evaluate: async () => {
+                            ++diagnosticReads;
+                            assert.equal(state.current, '202');
+                            assert.equal(frame, 2);
+                            return { candidates: matches.slice(0, 10), activeElement: null };
+                        },
+                    });
+                    const restore = patchProperties(unified, {
+                        assertRequestActive(scope = unified.tabLockContext.getStore()) {
+                            if (waits === 1 && !crossed) {
+                                crossed = true;
+                                if (outcome === 'expired') {
+                                    clock = scope.deadline;
+                                } else if (outcome === 'cancelled') {
+                                    controller.abort(failure);
+                                } else {
+                                    scope.budgetError = failure;
+                                }
+                            }
+                            return assertRequestActive.call(this, scope);
+                        },
+                        wait: async (ms) => {
+                            clock += ms;
+                            ++waits;
+                        },
+                        withFrame: async (requested, run) => {
+                            frame = requested;
+                            try {
+                                return await run();
+                            } finally {
+                                frame = undefined;
+                            }
+                        },
+                        isExtensionConnected: () => true,
+                        find: async () => {
+                            ++reads;
+                            return matches;
+                        },
+                        getLiveState: async () => ({ url: 'https://example.com/202', managed: mode === 'extension' }),
+                    });
+                    try {
+                        const started = Date.now();
+                        const response = await registeredTool(registerWaitTool)(
+                            { for: 'element', target, targetId: '202', frame: 2, timeout: 500 },
+                            { signal: controller.signal }
+                        );
+                        const body = JSON.parse(response.content[0].text);
+                        assert.equal(response.isError, true);
+                        assert.equal(crossed, true);
+                        if (outcome === 'expired') {
+                            assert.equal(body.error.code, 'TIMEOUT');
+                            assert.equal(body.error.context.matchCount, 15, response.content[0].text);
+                            assert.equal(body.error.context.nth, 30);
+                            assert.equal(body.error.context.tabId, '202');
+                            assert.equal(body.error.context.frame, 2);
+                            assert.equal(body.error.context.candidates.length, 10);
+                            assert.equal(body.error.context.timeout, 500);
+                            assert.equal(Date.now() - started, 500);
+                        } else {
+                            assert.equal(body.error.message, failure.message, response.content[0].text);
+                            assert.equal(Date.now() - started, 100);
+                        }
+                        assert.equal(reads, 1);
+                        assert.equal(waits, 1);
+                        assert.equal(diagnosticReads, mode === 'cdp' ? 1 : 0);
+                        assert.equal(frame, undefined);
+                        assert.equal(state.current, '101');
+                        assert.deepEqual(state.dispatched, []);
+                    } finally {
+                        restore();
+                        restoreSession();
+                        restoreClock();
+                    }
+                });
+            });
+        }
+    }
 });
 
 test('F3 diagnostic failures preserve primary errors, privacy, and the original deadline', async () => {
@@ -2574,6 +2758,109 @@ test('target-index CDP targeted screenshots wait within the request budget and c
     }
 });
 
+test('target-index CDP targeted HTML with images waits only with an explicit budget', async (t) => {
+    for (const outcome of ['delayed', 'missing', 'no-timeout']) {
+        await t.test(outcome, async () =>
+            withPageFixture('cdp', async ({ unified }) => {
+                const selector = '.owned-late';
+                const frame = '#owned-frame';
+                const target = { css: selector, nth: outcome === 'missing' ? 30 : 79 };
+                const selected = {
+                    refId: '',
+                    tag: 'div',
+                    text: 'owned-79',
+                    rect: { x: 4, y: 6, width: 10, height: 8 },
+                };
+                const html = '<div id="owned-79"><img alt="selected image"></div>';
+                const images = [{ index: 0, src: 'https://example.com/image.png', alt: 'selected image' }];
+                let now = 50000;
+                let frameId = 0;
+                let polls = 0;
+                const queries = [];
+                const reads = [];
+                const restoreClock = patchProperties(Date, { now: () => now });
+                const restoreSession = patchProperties(getSession(), {
+                    resolveFrame: async (requested) => {
+                        assert.equal(requested, frame);
+                        return { frameId: 7, offset: null };
+                    },
+                    getCurrentFrameId: () => frameId,
+                    setCurrentFrameId: (value) => {
+                        frameId = value;
+                    },
+                });
+                const restore = patchProperties(unified, {
+                    find: async (requested, _text, _xpath, budget, _semantic, nth, coordinateSpace) => {
+                        assert.equal(requested, selector);
+                        assert.equal(frameId, 7);
+                        assert.equal(coordinateSpace, 'frame');
+                        queries.push([nth, budget]);
+                        if (outcome === 'missing') {
+                            now += budget;
+                            return nth === undefined ? Array.from({ length: 15 }, () => selected) : [];
+                        }
+                        if (nth === undefined) {
+                            if (polls++ === 0) {
+                                now += 400;
+                            }
+                            return Array.from({ length: 50 }, () => selected);
+                        }
+                        return nth === 79 && polls >= 2 ? [selected] : [];
+                    },
+                    evaluate: async (_source, _mode, budget, args) => {
+                        assert.equal(frameId, 7);
+                        reads.push([budget, args]);
+                        return { html, images };
+                    },
+                });
+                try {
+                    const response = await registeredTool(registerExtractTool)({
+                        type: 'html',
+                        images: 'info',
+                        target,
+                        frame,
+                        ...(outcome === 'no-timeout' ? {} : { timeout: 1000 }),
+                    });
+                    const body = JSON.parse(response.content[0].text);
+                    if (outcome === 'delayed') {
+                        assert.equal(body.success, true, response.content[0].text);
+                        assert.equal(body.content, html);
+                        assert.deepEqual(body.images, images);
+                        assert.deepEqual(queries, [
+                            [undefined, 1000],
+                            [79, 600],
+                            [undefined, 600],
+                            [79, 600],
+                            [79, 480],
+                        ]);
+                        assert.deepEqual(reads, [[480, [selector, null, null, 79, null]]]);
+                    } else {
+                        assert.equal(response.isError, true, response.content[0].text);
+                        assert.deepEqual(reads, []);
+                        if (outcome === 'no-timeout') {
+                            assert.equal(body.error.code, 'TARGET_NOT_FOUND');
+                            assert.equal(queries.length, 1);
+                            assert.equal(queries[0][0], 79);
+                        } else {
+                            assert.equal(body.error.code, 'TARGET_TIMEOUT', response.content[0].text);
+                            assert.equal(body.error.context.nth, 30);
+                            assert.equal(body.error.context.frame, frame);
+                            assert.equal(body.error.context.matchCount, 15);
+                            assert.equal(body.error.context.candidates.length, 10);
+                            assert.deepEqual(queries, [[undefined, 1000]]);
+                        }
+                    }
+                    assert.equal(frameId, 0);
+                } finally {
+                    restore();
+                    restoreSession();
+                    restoreClock();
+                }
+            })
+        );
+    }
+});
+
 test('C-R9 CDP invalid selector preserves its type and stops locator retries', async () => {
     let queries = 0;
     const locator = new Locator(
@@ -2929,11 +3216,36 @@ test('CS-N04 key RPCs carry remaining budgets and late acknowledgements retain u
     }
 });
 
-test('DOC-C01 manage rejects activate outside movePage before page creation or mutation', async () => {
+test('DOC-C01 manage only accepts activate on movePage and keeps explicit background moves', async () => {
     const manage = registeredTool(registerManageTool);
     for (const action of ['newPage', 'updatePage', 'newWindow', 'groupPages']) {
         assert.throws(() => manage({ action, activate: false }), /不支持 activate/);
     }
+    await withPageFixture('extension', async ({ driver }) => {
+        const bridge = new ExtensionBridge();
+        const moves = [];
+        bridge.httpServer.sendCommand = async (action, params) => {
+            assert.equal(action, 'tabs_move');
+            moves.push(params);
+            return { targetId: '202', windowId: 12 };
+        };
+        const restore = patchProperties(driver, { movePage: bridge.movePage.bind(bridge) });
+        try {
+            const response = await manage({
+                action: 'movePage',
+                targetId: '202',
+                windowId: 12,
+                index: 2,
+                activate: false,
+            });
+            assert.equal(response.isError, undefined, response.content[0].text);
+            const body = JSON.parse(response.content[0].text);
+            assert.equal(body.affected.targetId, '202');
+            assert.deepEqual(moves, [{ tabId: 202, windowId: 12, index: 2, active: false }]);
+        } finally {
+            restore();
+        }
+    });
 });
 
 test(
@@ -3114,12 +3426,25 @@ test('ER-06 native result serialization survives Extension transport and action 
     assert.ok(nativeFailure instanceof CDPError);
     assert.equal(server.messageHandlers.size, 0);
     assert.deepEqual(JSON.parse(formatErrorResponse(nativeFailure).content[0].text), detail);
-    assert.deepEqual(classifyEvaluateFailure(nativeFailure), {
-        actionExecuted: true,
+    const executed = { actionExecuted: true, actionStatus: 'unknown', retryable: false, failureStage: 'action' };
+    assert.deepEqual(classifyEvaluateFailure(nativeFailure), executed);
+    const frameFailure = new CDPError(detail.error.message, {
+        ...detail.error.context,
+        actionExecuted: 'unknown',
         actionStatus: 'unknown',
-        retryable: false,
         failureStage: 'action',
+        retryable: false,
     });
+    assert.deepEqual(classifyEvaluateFailure(frameFailure), executed);
+    assert.deepEqual(classifyEvaluateFailure(setErrorSource(frameFailure, 'context')), executed);
+    const staleFrame = setErrorSource(
+        new CDPError('Runtime.evaluate: Execution context was destroyed', {
+            ...detail.error.context,
+            reason: 'target_unavailable',
+        }),
+        'context'
+    );
+    assert.deepEqual(classifyEvaluateFailure(staleFrame), { ...executed, actionExecuted: 'unknown' });
     const evaluate = registeredTool(registerEvaluateTool);
     const manage = registeredTool(registerManageTool);
     await withPageFixture('extension', async ({ unified }) => {
@@ -3815,13 +4140,18 @@ test('C-P6 Challenge click preparation cannot dispatch after its caller budget e
     }
 });
 
-for (const mode of ['extension', 'cdp']) {
-    test(`M16-C06 ${mode} incomplete inspection stays unverified despite ordinary title and headers`, async () => {
+for (const [mode, source] of [
+    ['extension', 'protocol'],
+    ['cdp', 'protocol'],
+    ['extension', 'budget'],
+    ['cdp', 'budget'],
+]) {
+    test(`M16-C06 ${mode}/${source} ordinary page stays unverified when inspection times out`, async () => {
         let now = 0;
         let inspections = 0;
         const failure = setErrorSource(
             new TimeoutError('owned sub-inspection deadline', { actionExecuted: false }),
-            'protocol'
+            source
         );
         const inspect = async () => {
             ++inspections;
@@ -3850,13 +4180,87 @@ for (const mode of ['extension', 'cdp']) {
                 assert.equal(error.context.actionExecuted, true);
                 assert.equal(error.context.verificationStatus, 'unavailable');
                 assert.equal(error.context.challengeState, 'unverified');
+                assert.equal(error.context.verificationActionExecuted, false);
                 assert.equal(error.cause, failure);
                 return true;
             }
         );
-        assert.ok(inspections > 1);
+        if (source === 'budget') {
+            assert.equal(inspections, 1);
+            assert.equal(now, 0);
+        } else {
+            assert.ok(inspections > 1);
+        }
     });
 }
+
+test('M16-C06 public tools keep completed actions when ordinary page inspection expires', async (t) => {
+    for (const mode of ['extension', 'cdp']) {
+        for (const operation of ['open', 'evaluate']) {
+            await t.test(`${mode}/${operation}`, async () => {
+                await withPageFixture(mode, async ({ unified }) => {
+                    let dispatched = 0;
+                    let failedInspections = 0;
+                    let headerReads = 0;
+                    const ordinaryPage = { title: 'Owned page', url: 'https://example.com/ordinary', inspected: true };
+                    const inspect = async () => {
+                        if (dispatched === 0) {
+                            return ordinaryPage;
+                        }
+                        ++failedInspections;
+                        throw setErrorSource(new TimeoutError('owned page inspection timed out'), 'protocol');
+                    };
+                    const restore = patchProperties(unified, {
+                        getChallengeState: async () => {
+                            ++headerReads;
+                            return null;
+                        },
+                        getLiveState: async () => ordinaryPage,
+                        inspectChallenge: inspect,
+                        async navigate() {
+                            assert.equal(operation, 'open');
+                            ++dispatched;
+                        },
+                        async evaluate(script) {
+                            if (script === CHALLENGE_INSPECT_SCRIPT) {
+                                return inspect();
+                            }
+                            assert.equal(operation, 'evaluate');
+                            assert.equal(script, 'owned-action');
+                            ++dispatched;
+                            return 1;
+                        },
+                    });
+                    try {
+                        const response =
+                            operation === 'open'
+                                ? await registeredTool(registerBrowseTool)({
+                                      action: 'open',
+                                      url: ordinaryPage.url,
+                                      timeout: 250,
+                                  })
+                                : await registeredTool(registerEvaluateTool)({ script: 'owned-action', timeout: 250 });
+                        const body = JSON.parse(response.content[0].text);
+                        assert.equal(response.isError, true, response.content[0].text);
+                        assert.equal(body.error.code, 'TIMEOUT');
+                        assert.equal(body.actionExecuted, true, response.content[0].text);
+                        assert.equal(body.actionStatus, 'completed');
+                        assert.equal(body.error.context.actionStatus, 'completed');
+                        assert.equal(body.failureStage, 'challenge_inspection');
+                        assert.equal(body.verificationStatus, 'unavailable');
+                        assert.equal(body.challengeState, 'unverified');
+                        assert.equal(body.autoRetry, false);
+                        assert.equal(body.retryable, false);
+                        assert.equal(dispatched, 1);
+                        assert.ok(headerReads > 0 && failedInspections > 0);
+                    } finally {
+                        restore();
+                    }
+                });
+            });
+        }
+    }
+});
 
 test('M16-C06 a later successful read resolves within the original request budget', async () => {
     let now = 0;
@@ -4675,7 +5079,7 @@ test('C10 mouse movement forwards remaining preparation and RPC budgets', async 
         await t.test(`rpc-${method}`, async () => {
             const bridge = Object.create(ExtensionBridge.prototype);
             bridge.currentTabId = 101;
-            bridge.currentFrameId = 3;
+            bridge.setCurrentFrameId(3, 'fixture-frame-document');
             const calls = [];
             bridge.httpServer = {
                 async sendCommand(action, params, timeout) {
@@ -4696,6 +5100,7 @@ test('C10 mouse movement forwards remaining preparation and RPC budgets', async 
             assert.ok(calls[0].params.deadline <= Date.now() + 100);
             if (method === 'stealthMouse') {
                 assert.equal(calls[0].params.frameId, 3);
+                assert.equal(calls[0].params.documentId, 'fixture-frame-document');
             }
             await assert.rejects(() => bridge[method]('mousemove', 12, 34, undefined, 0), /timeout/i);
             assert.equal(calls.length, 1);
@@ -5552,7 +5957,7 @@ test('C10 typing RPC uses the caller budget and an execution deadline', async (t
         await t.test(method, async () => {
             const bridge = new ExtensionBridge();
             bridge.currentTabId = 101;
-            bridge.currentFrameId = 3;
+            bridge.setCurrentFrameId(3, 'fixture-frame-document');
             const calls = [];
             const restore = patchProperties(bridge.httpServer, {
                 sendCommand: async (action, params, timeout) => {
@@ -5571,6 +5976,7 @@ test('C10 typing RPC uses the caller budget and an execution deadline', async (t
                 assert.equal(calls[0].params.text, 'owned');
                 if (method === 'stealthType') {
                     assert.equal(calls[0].params.frameId, 3);
+                    assert.equal(calls[0].params.documentId, 'fixture-frame-document');
                 }
             } finally {
                 restore();
@@ -6310,6 +6716,20 @@ test('C3 list summaries, full details and filters share one topology without inl
             );
             assert.equal((await run({ targetIds: ['202'], managedOnly: true })).targets.length, 0);
             assert.equal(topologyCalls, 5);
+            driver.adoptPage = async (id) => ({
+                managedAfter: true,
+                target: {
+                    ...targets.find((tab) => tab.targetId === id),
+                    favIconUrl: `DATA:image/png;base64,${'x'.repeat(75000)}`,
+                },
+            });
+            const adopted = await registeredTool(registerManageTool)({ action: 'adoptPage', targetId: '202' });
+            assert.equal(adopted.isError, undefined, adopted.content[0].text);
+            const receipt = JSON.parse(adopted.content[0].text);
+            assert.equal(receipt.managedAfter, true);
+            assert.equal(receipt.target.favIconInline, true);
+            assert.equal(receipt.target.favIconUrl, undefined);
+            assert.ok(adopted.content[0].text.length < 4000);
         } finally {
             restore();
         }
@@ -6637,7 +7057,7 @@ test('C-R4 state injection preserves s characters and normalizes actual whitespa
             getRootNode: () => document,
         });
     }
-    const getComputedStyle = () => ({ visibility: 'visible', display: 'block' });
+    const getComputedStyle = (element) => ({ visibility: 'visible', display: 'block', opacity: element.opacity });
     const realm = createContext({
         Element,
         document,
@@ -6649,6 +7069,26 @@ test('C-R4 state injection preserves s characters and normalizes actual whitespa
     try {
         assert.deepEqual(
             Array.from(await session.collectInteractiveElements(), (item) => item.name),
+            ['Class TestId accessible button', 'spaces']
+        );
+        const ancestor = { opacity: '0', getRootNode: () => document };
+        document.childNodes = [
+            ...Array.from({ length: 110 }, (_, index) =>
+                Object.assign(new Element('candidate'), elements[0], {
+                    id: `transparent-${index}`,
+                    parentElement: ancestor,
+                })
+            ),
+            ...elements,
+        ];
+        const crowded = await session.collectInteractiveElements();
+        assert.equal(crowded.length, 100);
+        assert.equal(crowded[0].visible, false);
+        assert.deepEqual(
+            Array.from(
+                crowded.filter((item) => item.visible),
+                (item) => item.name
+            ),
             ['Class TestId accessible button', 'spaces']
         );
     } finally {
@@ -11711,7 +12151,25 @@ test('C3 CDP preconditions reject before history navigation or raw CDP commands'
     try {
         const before = await session.getPageSnapshot('t1');
         session.setPageCondition({ targetId: 't1', expectedRevision: 'stale' });
-        await assert.rejects(() => session.send('Page.navigateToHistoryEntry', { entryId: 1 }), PagePreconditionError);
+        await assert.rejects(
+            () => session.send('Page.navigateToHistoryEntry', { entryId: 1 }),
+            (error) => {
+                assert.ok(error instanceof PagePreconditionError);
+                assert.deepEqual(error.context.mismatchedConditions, ['revision']);
+                assert.equal(error.context.actionExecuted, false);
+                return true;
+            }
+        );
+        session.setPageCondition({ targetId: 't2', expectedRevision: 'stale' });
+        await assert.rejects(
+            () => session.debuggerSend('DOM.setAttributeValue', {}),
+            (error) => {
+                assert.ok(error instanceof PagePreconditionError);
+                assert.deepEqual(error.context.mismatchedConditions, ['targetId']);
+                assert.equal(error.context.actualTargetId, 't1');
+                return true;
+            }
+        );
         assert.deepEqual(sent, []);
         session.setPageCondition({
             targetId: 't1',
@@ -12532,7 +12990,55 @@ test('C7 screenshot and PNG comparison reject excessive dimensions and encoded i
     );
 });
 
-test('C7 screenshot resolves point targets and does not add iframe offset twice', async () => {
+test('M23-C01 CDP checks physical dimensions before each capture mode', async () => {
+    const session = getSession();
+    const size = { width: 1920, height: 1080, devicePixelRatio: 3 };
+    let pageScale = 1;
+    const clip = { x: 0, y: 0, width: size.width, height: size.height };
+    const captures = [];
+    const restore = patchProperties(session, {
+        ensureSession() {},
+        async send(method, params) {
+            if (method === 'Runtime.evaluate') {
+                return { result: { value: size } };
+            }
+            if (method === 'Page.getLayoutMetrics') {
+                return { cssVisualViewport: { clientWidth: size.width, clientHeight: size.height, scale: pageScale } };
+            }
+            assert.equal(method, 'Page.captureScreenshot');
+            captures.push(params);
+            return { data: makeRgbaPng(Buffer.alloc(5)).toString('base64') };
+        },
+    });
+    try {
+        for (const options of [{}, { clip }, { fullPage: true }]) {
+            await assert.rejects(session.screenshot(options), (error) => {
+                assert.equal(error.code, 'SCREENSHOT_BUDGET_EXCEEDED');
+                assert.equal(error.context.actionExecuted, false);
+                assert.equal(error.context.width, size.width * size.devicePixelRatio);
+                assert.equal(error.context.height, size.height * size.devicePixelRatio);
+                return true;
+            });
+        }
+        assert.equal(captures.length, 0);
+        await session.screenshot({ clip, scale: 0.5 });
+        assert.deepEqual(
+            captures.map((params) => params.clip),
+            [{ ...clip, scale: 0.5 }]
+        );
+        size.devicePixelRatio = 2;
+        await session.screenshot();
+        Object.assign(size, { width: 980, height: 2121, devicePixelRatio: 3 });
+        pageScale = 0.4;
+        await session.screenshot();
+        assert.equal(captures.length, 3);
+        assert.ok(captures.slice(1).every((params) => params.clip === undefined));
+    } finally {
+        restore();
+    }
+});
+
+test('C7 screenshot resolves points and uses the current frame layout after a same-document move', async () => {
     const session = getUnifiedSession();
     const png = makeRgbaPng(Buffer.from([0, 0, 0, 0, 255])).toString('base64');
     let mode = 'extension';
@@ -12552,7 +13058,13 @@ test('C7 screenshot resolves point targets and does not add iframe offset twice'
             return [{ refId: 'point', tag: 'div', text: '', rect: { x: 30, y: 40, width: 10, height: 10 } }];
         },
         getFrameOffset: () => ({ x: 100, y: 80 }),
+        getFrameScreenshotGeometry: async () => ({
+            offset: { x: 110, y: 85 },
+            visibleClip: { x: 110, y: 85, width: 100, height: 100 },
+        }),
+        getScreenshotDocument: async () => ({ root: 'owned-point' }),
         screenshot: async (options) => {
+            assert.deepEqual(options.document, { root: 'owned-point' });
             captured = options.clip;
             return { data: png, format: 'png' };
         },
@@ -12575,6 +13087,7 @@ test('C7 screenshot resolves point targets and does not add iframe offset twice'
         let schema;
         registerExtractTool({
             registerTool(_name, options, callback) {
+                assert.match(options.description, /Extension 截图要求页面可见/);
                 handler = callback;
                 schema = options.inputSchema;
             },
@@ -12584,7 +13097,7 @@ test('C7 screenshot resolves point targets and does not add iframe offset twice'
             assert.equal(JSON.parse(response.content[0].text).success, true);
         };
         await run({ frame: 'iframe#child', target: { css: '#item' } });
-        assert.deepEqual(captured, { x: 120, y: 90, width: 10, height: 10 });
+        assert.deepEqual(captured, { x: 130, y: 95, width: 10, height: 10 });
         await run({ target: { x: 30, y: 40 } });
         assert.deepEqual(point, { x: 30, y: 40 });
         assert.deepEqual(captured, { x: 30, y: 40, width: 10, height: 10 });
@@ -12599,6 +13112,181 @@ test('C7 screenshot resolves point targets and does not add iframe offset twice'
                 delete session[key];
             }
         }
+    }
+});
+
+test('M23-C01 extract validates encoded dimensions before returning or saving an image', async () => {
+    await withPageFixture('extension', async ({ driver }) => {
+        const png = makeRgbaPng(Buffer.alloc(26), 3, 2).toString('base64');
+        const jpeg =
+            '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAACAAMDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAFCP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADSVWEf/2Q==';
+        const webp = 'UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoDAAIAAgA0JaACdAFAAAD++sQ//0JP/+CT//gk/dPxhNJHYAA=';
+        const tinyWebp = 'UklGRhQAAABXRUJQVlA4TAgAAAAvAAAAEIiICA==';
+        const client = new Client({ name: 'screenshot-budget-test-client', version: '1.0.0' });
+        const server = new McpServer({ name: 'screenshot-budget-test', version: '1.0.0' });
+        registerExtractTool(server);
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        const file = `tmp:screenshot-budget-${randomUUID()}.webp`;
+        const { absolutePath } = await resolveScopedOutputPath(file, 'mcp-chrome');
+        const call = (args) => client.callTool({ name: 'extract', arguments: { type: 'screenshot', ...args } });
+        try {
+            await server.connect(serverTransport);
+            await client.connect(clientTransport);
+            for (const [format, data, dimensions] of [
+                ['png', png, [3, 2]],
+                ['jpeg', jpeg, [3, 2]],
+                ['webp', webp, [3, 2]],
+                ['webp', tinyWebp, [1, 1]],
+            ]) {
+                driver.screenshot = async () => ({ data, format });
+                const response = await call({ format });
+                assert.notEqual(response.isError, true, response.content[0].text);
+                const { metadata } = JSON.parse(response.content[0].text);
+                assert.equal(metadata.dimensionSource, 'encoded');
+                assert.deepEqual([metadata.width, metadata.height], dimensions);
+                assert.equal(response.content[1].data, data);
+            }
+            driver.screenshot = async () => ({ data: tinyWebp, format: 'webp' });
+            const saved = await call({ format: 'webp', output: file });
+            assert.notEqual(saved.isError, true, saved.content[0].text);
+            assert.equal((await readFile(absolutePath)).toString('base64'), tinyWebp);
+
+            await writePrivateFile(absolutePath, 'original output');
+            const width = 16_385;
+            const overBudget = makeRgbaPng(Buffer.alloc(1 + 4 * width), width, 1).toString('base64');
+            const truncatedWebp = Buffer.from(tinyWebp, 'base64').subarray(0, -1).toString('base64');
+            for (const [format, data, code] of [
+                ['png', overBudget, 'SCREENSHOT_BUDGET_EXCEEDED'],
+                ['png', 'AA==', 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['webp', truncatedWebp, 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+            ]) {
+                driver.screenshot = async () => ({ data, format });
+                for (const output of [undefined, file]) {
+                    const response = await call({ format, output });
+                    assert.equal(response.isError, true);
+                    const { error } = JSON.parse(response.content[0].text);
+                    assert.equal(error.code, code);
+                    assert.equal(error.context.actionExecuted, true);
+                    assert.equal(error.context.actionStatus, 'completed');
+                    assert.equal(error.context.failureStage, 'output');
+                    assert.equal(response.content.length, 1);
+                }
+            }
+            assert.equal(await readFile(absolutePath, 'utf8'), 'original output');
+        } finally {
+            await client.close();
+            await server.close();
+            await rm(absolutePath, { force: true });
+        }
+    });
+});
+
+test('R-CH-02 server keeps the captured document through inline and file publication', async () => {
+    await withPageFixture('extension', async ({ unified, driver }) => {
+        const bridge = new ExtensionBridge();
+        bridge.setCurrentTargetId('101');
+        const data = makeRgbaPng(Buffer.from([0, 0, 0, 0, 255])).toString('base64');
+        const calls = [];
+        let document = { root: 'owned-root-before' };
+        bridge.httpServer.sendCommand = async (action, params, timeout) => {
+            assert.equal(params.tabId, 101);
+            assert.ok(timeout > 0 && timeout <= 30_000);
+            calls.push(action);
+            if (action === 'screenshot_document') {
+                return document;
+            }
+            assert.equal(action, 'screenshot');
+            assert.deepEqual(params.document, { root: 'owned-root-before' });
+            document = { root: 'owned-root-after' };
+            return { data, format: 'png' };
+        };
+        driver.getScreenshotDocument = bridge.getScreenshotDocument.bind(bridge);
+        driver.screenshot = bridge.screenshot.bind(bridge);
+        const restore = patchProperties(unified, {
+            evaluate: async () => ({ rect: { x: 4, y: 6, width: 10, height: 8 }, clipped: false }),
+            find: async () => [{ rect: { x: 4, y: 6, width: 10, height: 8 } }],
+            getPageScrollOffset: async () => ({ x: 0, y: 0 }),
+        });
+        const file = `tmp:owned-doc-${randomUUID()}.png`;
+        const { absolutePath } = await resolveScopedOutputPath(file, 'mcp-chrome');
+        try {
+            await writePrivateFile(absolutePath, 'original output');
+            for (const output of [undefined, file]) {
+                document = { root: 'owned-root-before' };
+                calls.length = 0;
+                const response = await registeredTool(registerExtractTool)({
+                    type: 'screenshot',
+                    target: { css: '#owned' },
+                    output,
+                });
+                assert.equal(response.isError, true);
+                assert.equal(JSON.parse(response.content[0].text).error.code, 'SCREENSHOT_DOCUMENT_CHANGED');
+                assert.equal(
+                    response.content.some((entry) => entry.type === 'image'),
+                    false
+                );
+                assert.deepEqual(calls, ['screenshot_document', 'screenshot', 'screenshot_document']);
+            }
+            assert.equal(await readFile(absolutePath, 'utf8'), 'original output');
+            const siblings = await readdir(dirname(absolutePath));
+            assert.ok(!siblings.some((name) => name.startsWith(`.${basename(absolutePath)}.tmp-`)));
+        } finally {
+            restore();
+            await rm(absolutePath, { force: true });
+        }
+    });
+});
+
+test('R-CH-02 CDP capture checks the root loader before dispatch and after the native reply', async () => {
+    const session = getSession();
+    let loaderId = 'original';
+    let dispatched = 0;
+    const context = { id: 7, frameId: 'owned-iframe', isDefault: true };
+    const contexts = new Map([['child-session', [context]]]);
+    const restore = patchProperties(session, {
+        ensureSession() {},
+        sessionId: 'owned-session',
+        currentTargetId: 'owned-page',
+        selectedFrame: 1,
+        frameScopes: new Map([[1, { targetId: 'owned-page', owners: [{ context, sessionId: 'child-session' }] }]]),
+        contexts,
+        async send(method) {
+            if (method === 'Page.getFrameTree') {
+                return { frameTree: { frame: { id: 'same-frame', loaderId } } };
+            }
+            if (method === 'Runtime.evaluate') {
+                assert.equal(session.getCurrentFrameId(), 0);
+                return { result: { value: { devicePixelRatio: 1 } } };
+            }
+            assert.equal(method, 'Page.captureScreenshot');
+            assert.equal(session.getCurrentFrameId(), 1);
+            ++dispatched;
+            loaderId = 'replacement';
+            return { data: 'AA==' };
+        },
+    });
+    try {
+        const document = await session.getScreenshotDocument(1000);
+        const options = { clip: { x: 2, y: 5, width: 10, height: 8 }, document };
+        await assert.rejects(
+            session.screenshot(options, 1000),
+            (error) => error.code === 'SCREENSHOT_DOCUMENT_CHANGED'
+        );
+        assert.equal(dispatched, 1);
+        await assert.rejects(
+            session.screenshot(options, 1000),
+            (error) => error.code === 'SCREENSHOT_DOCUMENT_CHANGED'
+        );
+        assert.equal(dispatched, 1);
+        loaderId = 'original';
+        contexts.set('child-session', [{ ...context }]);
+        await assert.rejects(
+            session.screenshot(options, 1000),
+            (error) => error.code === 'SCREENSHOT_DOCUMENT_CHANGED'
+        );
+        assert.equal(dispatched, 1);
+    } finally {
+        restore();
     }
 });
 
@@ -12678,7 +13366,7 @@ $a = Get-Acl -LiteralPath $env:MCP_CHROME_PRIVATE_PATH
 $everyone = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
 $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($everyone, 'ReadData', 'Allow')
 $a.AddAccessRule($rule)
-Set-Acl -LiteralPath $env:MCP_CHROME_PRIVATE_PATH -AclObject $a
+[IO.File]::SetAccessControl($env:MCP_CHROME_PRIVATE_PATH, $a)
 $a = Get-Acl -LiteralPath $env:MCP_CHROME_PRIVATE_PATH
 if (@($a.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
     Where-Object { $_.IdentityReference.Value -eq $everyone.Value }).Count -ne 1) {

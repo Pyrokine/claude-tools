@@ -1,3 +1,8 @@
+import {
+    pageConditionFailureMessage,
+    type PageConditionField,
+    pageConditionMismatches,
+} from '../../../src/core/browser-driver.js'
 import { ExpectedOperationError } from '../types/expected-errors'
 
 const epoch = crypto.randomUUID()
@@ -32,31 +37,43 @@ export async function pageSnapshot(tabId: number): Promise<{ targetId: string; u
     return { targetId: String(tabId), url: tab.url ?? '', revision: pageRevision(tabId) }
 }
 
+export function pageConditionError(
+    tabId: number,
+    mismatches: PageConditionField[] = [],
+    context?: Record<string, unknown>
+): ExpectedOperationError {
+    return new ExpectedOperationError(
+        JSON.stringify({
+            error: {
+                code: 'ACTION_PRECONDITION_FAILED',
+                message: pageConditionFailureMessage(mismatches),
+                context: {
+                    targetId: String(tabId),
+                    ...context,
+                    ...(mismatches.length ? { mismatchedConditions: mismatches } : {}),
+                    actionExecuted: false,
+                    actionStatus: 'not_started',
+                    retryable: false,
+                },
+            },
+        }),
+        false
+    )
+}
+
 export async function assertPageCondition(
     tabId: number,
     expectedUrl?: string,
     expectedRevision?: string
 ): Promise<void> {
     const current = await pageSnapshot(tabId)
-    if (
-        (expectedUrl !== undefined && expectedUrl !== current.url) ||
-        (expectedRevision !== undefined && expectedRevision !== current.revision)
-    ) {
-        throw new ExpectedOperationError(
-            JSON.stringify({
-                error: {
-                    code: 'ACTION_PRECONDITION_FAILED',
-                    message: '页面 URL 或 revision 已变化，未执行动作',
-                    context: {
-                        targetId: current.targetId,
-                        expectedUrl: expectedUrl ?? null,
-                        expectedRevision: expectedRevision ?? null,
-                        actualUrl: current.url,
-                        actualRevision: current.revision,
-                        actionExecuted: false,
-                    },
-                },
-            })
-        )
+    const mismatches = pageConditionMismatches({ url: expectedUrl, revision: expectedRevision }, current)
+    if (mismatches.length) {
+        throw pageConditionError(tabId, mismatches, {
+            expectedUrl: expectedUrl ?? null,
+            expectedRevision: expectedRevision ?? null,
+            actualUrl: current.url,
+            actualRevision: current.revision,
+        })
     }
 }

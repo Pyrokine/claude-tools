@@ -310,7 +310,26 @@ test('C31F10 SDK metadata isolates pending conditions across requests', { timeou
                         return value;
                     });
                     await waitForEntry(row.manageEntered, meta);
-                    await Promise.race([meta, new Promise((resolve) => setTimeout(resolve, 30))]);
+                    if (row.conditionalMetadata) {
+                        await new Promise((resolve) => setTimeout(resolve, 30));
+                        assert.equal(row.metadataCompletedBeforeRelease, undefined);
+                    } else {
+                        let timer;
+                        try {
+                            await Promise.race([
+                                meta,
+                                new Promise((_, reject) => {
+                                    timer = setTimeout(
+                                        () => reject(new Error('Metadata did not complete before release')),
+                                        1000
+                                    );
+                                }),
+                            ]);
+                        } finally {
+                            clearTimeout(timer);
+                        }
+                        assert.equal(row.metadataCompletedBeforeRelease, true);
+                    }
                 }
                 row.afterConcurrentMetadata = {
                     target: bridge.getCurrentTargetId(),

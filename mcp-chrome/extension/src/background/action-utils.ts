@@ -4,10 +4,11 @@
  * 纯工具函数，不依赖任何实例状态，可被多个 handler 模块直接 import 使用
  */
 
+import { pageConditionMismatches } from '../../../src/core/browser-driver.js'
 import { installDomHelpers } from '../../../src/core/dom-helpers.js'
 import type { FrameProbeMessage } from '../types'
 import { ExpectedOperationError } from '../types/expected-errors'
-import { getExistingTab, pageRevision } from './page-revision'
+import { assertPageCondition, getExistingTab, pageConditionError, pageRevision } from './page-revision'
 import { installFrameProbeListener } from './page-scripts'
 import { readGrantDocumentId } from './read-grants'
 import { getManagedTabMetadata, isManagedTab } from './tab-state'
@@ -17,12 +18,15 @@ export interface ActionContext {
     mcpWindowId: number | null
     serverInstanceId?: string | null
     connectedServerInstanceIds?: readonly string[]
+    isServerConnected?: (serverInstanceId: string) => boolean
+    pageCondition?: { tabId: number; expectedUrl?: string; expectedRevision?: string; documentId: string }
+    stealthTarget?: { tabId: number; frameId: number; documentId: string; url: string; revision: string }
     signal?: AbortSignal
     deadline?: number
 }
 
 export function assertActionActive(
-    context: ActionContext | undefined,
+    context: Pick<ActionContext, 'signal' | 'deadline'> | undefined,
     progress?: { action: string; targetId?: string; windowId?: number; groupId?: number }
 ): void {
     if (context && (context.signal?.aborted || (context.deadline !== undefined && Date.now() >= context.deadline))) {
@@ -47,6 +51,110 @@ export function assertActionActive(
             }),
             progress ? undefined : false
         )
+    }
+}
+
+export function assertActionConnection(context: ActionContext | undefined): void {
+    assertActionActive(context)
+    if (context?.serverInstanceId && context.isServerConnected?.(context.serverInstanceId) === false) {
+        throw new ExpectedOperationError('Request connection is no longer active', false)
+    }
+}
+
+export async function waitForAction<T>(
+    operation: Promise<T>,
+    context?: Pick<ActionContext, 'signal' | 'deadline'>
+): Promise<T> {
+    if (!context?.signal && context?.deadline === undefined) {
+        return operation
+    }
+    const { signal, deadline } = context
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+        const stopped = new Promise<never>((_, reject) => {
+            onAbort = () => {
+                try {
+                    assertActionActive(context)
+                } catch (error) {
+                    reject(error)
+                }
+            }
+            signal?.addEventListener('abort', onAbort, { once: true })
+            onAbort()
+            if (deadline !== undefined && !signal?.aborted) {
+                const expire = () => {
+                    const remaining = deadline - Date.now()
+                    if (remaining > 0) {
+                        timer = setTimeout(expire, Math.min(remaining, 2_147_483_647))
+                    } else {
+                        onAbort?.()
+                    }
+                }
+                expire()
+            }
+        })
+        const result = await Promise.race([operation, stopped])
+        assertActionActive(context)
+        return result
+    } finally {
+        clearTimeout(timer)
+        if (onAbort) {
+            signal?.removeEventListener('abort', onAbort)
+        }
+    }
+}
+
+export async function withActionLocks<T>(
+    locks: Map<number, Promise<void>>,
+    ids: number[],
+    action: () => Promise<T>,
+    context?: ActionContext
+): Promise<T> {
+    const lockIds = [...new Set(ids)]
+    const previous = Promise.all(lockIds.map((id) => locks.get(id)))
+    const operation = waitForAction(previous, context).then(() => {
+        assertActionActive(context)
+        return action()
+    })
+    // An expired request returns promptly without releasing its predecessors' locks.
+    const settled = Promise.allSettled([previous, operation]).then(() => {})
+    for (const id of lockIds) {
+        locks.set(id, settled)
+    }
+    void settled.then(() => {
+        for (const id of lockIds) {
+            if (locks.get(id) === settled) {
+                locks.delete(id)
+            }
+        }
+    })
+    return operation
+}
+
+export async function assertActionPage(context: ActionContext | undefined, tabId: number): Promise<void> {
+    const condition = context?.pageCondition
+    if (!condition) {
+        return
+    }
+    if (condition.tabId !== tabId) {
+        throw pageConditionError(tabId, ['targetId'], { expectedTargetId: String(condition.tabId) })
+    }
+    await waitForAction(assertPageCondition(tabId, condition.expectedUrl, condition.expectedRevision), context)
+    const frame = await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context).catch(() => {
+        assertActionActive(context)
+        throw pageConditionError(tabId)
+    })
+    assertActionActive(context)
+    if (!frame?.documentId) {
+        throw pageConditionError(tabId)
+    }
+    const mismatches = pageConditionMismatches(
+        { documentId: condition.documentId, url: condition.expectedUrl, revision: condition.expectedRevision },
+        { documentId: frame.documentId, url: frame.url, revision: pageRevision(tabId) }
+    )
+    if (mismatches.length) {
+        throw pageConditionError(tabId, mismatches)
     }
 }
 
@@ -141,16 +249,26 @@ export async function assertManagedTab(
     return tab
 }
 
+export function readActionGrantDocumentId(tabId: number, context: ActionContext): Promise<string | null> {
+    return readGrantDocumentId(
+        context.serverInstanceId,
+        tabId,
+        () => assertActionActive(context),
+        (read) => waitForAction(read, context)
+    )
+}
+
 export async function assertReadableTab(
     tabId: number,
     context: ActionContext,
     operation: string
 ): Promise<{ tab: chrome.tabs.Tab; documentId?: string }> {
-    const tab = await getExistingTab(tabId)
+    assertActionActive(context)
+    const tab = await waitForAction(getExistingTab(tabId), context)
     if (isManagedTab(tab)) {
         return { tab }
     }
-    const documentId = await readGrantDocumentId(context.serverInstanceId, tabId, () => assertActionActive(context))
+    const documentId = await readActionGrantDocumentId(tabId, context)
     if (documentId) {
         return { tab, documentId }
     }
@@ -166,12 +284,14 @@ export type DomFrameSelectionStatus =
 export interface DomFrameSnapshotFrame {
     index: number
     frameId: number | null
+    documentId?: string
     candidateFrameIds: number[]
     url: string
     title: string | null
     name: string | null
     selector: string | null
     rect: { x: number; y: number; width: number; height: number }
+    visibleClip?: { x: number; y: number; width: number; height: number } | null
     contentOffset: { x: number; y: number }
     translationOnly: boolean
     zoom: number
@@ -219,15 +339,12 @@ async function waitForFrameProbe<T>(
         if (!stopped) {
             stopped = true
             void cancel().catch((error: unknown) => rejectCancellation(error))
-            try {
-                assertActionActive(context)
-            } catch (error) {
-                rejectCancellation(error)
-            }
         }
     }
-    const expiresAt = Math.min(Date.now() + FRAME_PROBE_TIMEOUT_MS, context?.deadline ?? Infinity)
-    let timer: ReturnType<typeof setTimeout>
+    // Allow the native cancellation to settle the probe, but bound the wait independently of its acknowledgement.
+    const expiresAt = Date.now() + FRAME_PROBE_TIMEOUT_MS
+    const deadline = context?.deadline ?? expiresAt + FRAME_PROBE_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
     const onTimeout = () => {
         if (stopped) {
             return
@@ -239,23 +356,25 @@ async function waitForFrameProbe<T>(
             stop()
         }
     }
-    timer = setTimeout(onTimeout, Math.max(0, expiresAt - Date.now()))
-    context?.signal?.addEventListener('abort', stop, { once: true })
-    if (context?.signal?.aborted) {
-        stop()
+    if (expiresAt < deadline) {
+        timer = setTimeout(onTimeout, Math.max(0, expiresAt - Date.now()))
     }
     let consumed = false
     try {
-        const result = await Promise.race([operation, cancellationFailure])
-        assertActionActive(context)
+        const result = await waitForAction(Promise.race([operation, cancellationFailure]), {
+            signal: context?.signal,
+            deadline,
+        })
         consumed = true
         return result
     } catch (error) {
+        if (context?.signal?.aborted || Date.now() >= deadline) {
+            stop()
+        }
         assertActionActive(context)
         throw error
     } finally {
         clearTimeout(timer)
-        context?.signal?.removeEventListener('abort', stop)
         if (!consumed && cleanupLateResult) {
             void operation
                 .then(cleanupLateResult, () => {})
@@ -266,10 +385,21 @@ async function waitForFrameProbe<T>(
     }
 }
 
+async function finishFrameProbeCleanup(operation: Promise<unknown>, context?: ActionContext): Promise<void> {
+    const observed = operation.catch((error: unknown) => console.debug('[MCP] Frame probe cleanup failed', error))
+    const deadline = Math.min(context?.deadline ?? Infinity, Date.now() + FRAME_PROBE_TIMEOUT_MS)
+    if (!context?.signal?.aborted && Date.now() < deadline) {
+        await waitForAction(observed, { signal: context?.signal, deadline }).catch((error: unknown) => {
+            console.debug('[MCP] Frame probe cleanup acknowledgement delayed', error)
+        })
+    }
+}
+
 interface PendingDomFrameProbe {
     tabId: number
     frameIdsByIndex: Map<number, number[]>
     documentId?: string
+    childDocuments?: ReadonlyMap<number, string>
 }
 
 const pendingDomFrameProbes = new Map<string, PendingDomFrameProbe>()
@@ -285,6 +415,8 @@ export function recordDomFrameProbe(
         sender.frameId === undefined ||
         sender.frameId === 0 ||
         (pending.documentId !== undefined && sender.documentId !== pending.documentId) ||
+        (pending.childDocuments &&
+            (!sender.documentId || sender.documentId !== pending.childDocuments.get(sender.frameId))) ||
         !Number.isInteger(message.index) ||
         message.index < 0
     ) {
@@ -424,11 +556,7 @@ export async function probeCdpFrameOwner(
             await releaseProbe(promiseObjectId)
             await releaseObject(objectId)
         }
-        if (context?.signal?.aborted || (context?.deadline !== undefined && Date.now() >= context.deadline)) {
-            void cleanup()
-        } else {
-            await cleanup()
-        }
+        await finishFrameProbeCleanup(cleanup(), context)
     }
 }
 
@@ -444,10 +572,11 @@ export async function getDomFrameSnapshot(
     selection?: string | number,
     documentId?: string,
     expectedUrl?: string,
-    context?: ActionContext
+    context?: ActionContext,
+    includeVisibleClip = false
 ): Promise<DomFrameSnapshot> {
     assertActionActive(context)
-    const chromeFrames = await chrome.webNavigation.getAllFrames({ tabId })
+    const chromeFrames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
     const parentFrame = chromeFrames?.find((frame) => frame.frameId === parentFrameId)
     if (
         documentId &&
@@ -459,7 +588,7 @@ export async function getDomFrameSnapshot(
         throw new ExpectedOperationError(`无法读取 parent frame ${parentFrameId} 的 documentId`)
     }
     const unavailableFrames: NonNullable<DomFrameSnapshot['unavailableFrames']> = []
-    const verifiedFrameIds = new Set<number>()
+    const verifiedFrameDocuments = new Map<number, string>()
     const childFrames = chromeFrames.filter(
         (frame) =>
             frame.parentFrameId === parentFrameId &&
@@ -486,7 +615,7 @@ export async function getDomFrameSnapshot(
                         ),
                     context
                 )
-                verifiedFrameIds.add(frame.frameId)
+                verifiedFrameDocuments.set(frame.frameId, frame.documentId)
             } catch (error) {
                 unavailableFrames.push({
                     frameId: frame.frameId,
@@ -499,7 +628,11 @@ export async function getDomFrameSnapshot(
     )
     assertActionActive(context)
     const token = crypto.randomUUID()
-    const pendingProbe: PendingDomFrameProbe = { tabId, frameIdsByIndex: new Map() }
+    const pendingProbe: PendingDomFrameProbe = {
+        tabId,
+        frameIdsByIndex: new Map(),
+        childDocuments: verifiedFrameDocuments,
+    }
     pendingDomFrameProbes.set(token, pendingProbe)
 
     const target = { tabId, documentIds: [parentFrame.documentId] }
@@ -519,24 +652,28 @@ export async function getDomFrameSnapshot(
             },
             args: [token, remove],
         })
-    let probeStarted = false
+    let start: Promise<chrome.scripting.InjectionResult[]> | undefined
     try {
-        const setup = await chrome.scripting.executeScript({ target, injectImmediately: true, func: installDomHelpers })
+        const setup = await waitForAction(
+            chrome.scripting.executeScript({ target, injectImmediately: true, func: installDomHelpers }),
+            context
+        )
         if (!setup[0] || (setup[0] as { error?: unknown }).error) {
             throw new ExpectedOperationError('无法准备 frame DOM 查询，未读取子页面')
         }
         assertActionActive(context)
-        const started = await chrome.scripting.executeScript({
+        start = chrome.scripting.executeScript({
             target,
             injectImmediately: true,
             func: function startDomFrameProbe(
                 probeToken: string,
                 requestedSelection: string | number | null,
-                url?: string
+                url?: string | null,
+                includeClip = false
             ) {
                 const cancellations: Array<() => void> = []
                 const result = (async (): Promise<DomFrameProbeResult> => {
-                    if (url !== undefined && location.href !== url) {
+                    if (typeof url === 'string' && location.href !== url) {
                         throw new Error('页面 URL 已变化，未读取')
                     }
                     const iframes = globalThis.__mcpDomHelpers!.query({
@@ -611,8 +748,124 @@ export async function getDomFrameSnapshot(
                         )
                     )
 
-                    if (url !== undefined && location.href !== url) {
+                    if (typeof url === 'string' && location.href !== url) {
                         throw new Error('页面 URL 已变化，未读取')
+                    }
+                    const parentOf = (node: Element): Element | null =>
+                        node.assignedSlot ?? node.parentElement ?? (node.getRootNode() as ShadowRoot).host ?? null
+                    const visibleClip = (frame: HTMLIFrameElement, content: DomFrameSnapshotFrame['rect']) => {
+                        let left = Math.max(0, content.x)
+                        let top = Math.max(0, content.y)
+                        let right = Math.min(window.innerWidth, content.x + content.width)
+                        let bottom = Math.min(window.innerHeight, content.y + content.height)
+                        const hidden = { x: left, y: top, width: 0, height: 0 }
+                        const clips = (overflow: string) => /^(?:hidden|clip|scroll|auto)$/.test(overflow)
+                        const positioned = (position: string) => position === 'absolute' || position === 'fixed'
+                        const transformHint = /^(transform|translate|rotate|scale|perspective|contain|offset-path)$/
+                        const isSet = (value: string) => !!value && value !== 'none'
+                        const style = getComputedStyle(frame)
+                        if (style.visibility !== 'visible' || frame.getClientRects().length === 0) {
+                            return hidden
+                        }
+                        const root = document.documentElement
+                        const body = document.body
+                        let escaping = positioned(style.position) ? style.position : null
+                        for (let node: Element | null = frame; node; node = parentOf(node)) {
+                            const current = node === frame ? style : getComputedStyle(node)
+                            if (current.display === 'none') {
+                                return hidden
+                            }
+                            if (current.display === 'contents') {
+                                continue
+                            }
+                            if (current.opacity === '0' || current.contentVisibility === 'hidden') {
+                                return hidden
+                            }
+                            if (
+                                isSet(current.clipPath) ||
+                                isSet(current.maskImage) ||
+                                (positioned(current.position) && current.clip && current.clip !== 'auto') ||
+                                isSet(current.perspective) ||
+                                current.transformStyle === 'preserve-3d'
+                            ) {
+                                return null
+                            }
+                            const paint =
+                                /\b(?:paint|content|strict)\b/.test(current.contain) ||
+                                current.contentVisibility === 'auto'
+                            const inline = /^(?:inline(?: flow)?|ruby)$/.test(current.display)
+                            if (node !== frame && escaping) {
+                                const willChange = (current.willChange ?? '')
+                                    .split(',')
+                                    .map((value) => value.trim().replace(/^-webkit-/, ''))
+                                const containingBlock =
+                                    (escaping === 'absolute' && current.position !== 'static') ||
+                                    isSet(current.filter) ||
+                                    isSet(current.backdropFilter) ||
+                                    willChange.some((value) => value === 'filter' || value === 'backdrop-filter') ||
+                                    (!inline &&
+                                        (paint ||
+                                            /\blayout\b/.test(current.contain) ||
+                                            [
+                                                current.transform,
+                                                current.translate,
+                                                current.rotate,
+                                                current.scale,
+                                                current.offsetPath,
+                                            ].some(isSet) ||
+                                            willChange.some((value) => transformHint.test(value))))
+                                if (!containingBlock) {
+                                    continue
+                                }
+                                escaping = null
+                            }
+                            const rootStyle = node === body && root ? getComputedStyle(root) : undefined
+                            const viewportOverflow =
+                                node === root ||
+                                Boolean(
+                                    rootStyle &&
+                                    root?.localName === 'html' &&
+                                    node.parentElement === root &&
+                                    rootStyle.overflowX === 'visible' &&
+                                    rootStyle.overflowY === 'visible' &&
+                                    !isSet(rootStyle.contain) &&
+                                    !isSet(current.contain) &&
+                                    !['auto', 'hidden'].includes(rootStyle.contentVisibility) &&
+                                    !paint
+                                )
+                            const clipX = !inline && (paint || (!viewportOverflow && clips(current.overflowX)))
+                            const clipY = !inline && (paint || (!viewportOverflow && clips(current.overflowY)))
+                            if (
+                                (node === frame || clipX || clipY) &&
+                                current.borderRadius.split(/[\s/]+/).some((part) => Number.parseFloat(part) !== 0)
+                            ) {
+                                return null
+                            }
+                            if (node !== frame && (clipX || clipY)) {
+                                if (
+                                    node.getClientRects().length !== 1 ||
+                                    /^(?:table(?:-|$)|ruby-)/.test(current.display) ||
+                                    ((paint || current.overflowX === 'clip' || current.overflowY === 'clip') &&
+                                        current.overflowClipMargin &&
+                                        !/^(?:padding-box(?: 0px)?|0px)$/.test(current.overflowClipMargin))
+                                ) {
+                                    return null
+                                }
+                                const rect = node.getBoundingClientRect()
+                                if (clipX) {
+                                    left = Math.max(left, rect.x + node.clientLeft)
+                                    right = Math.min(right, rect.x + node.clientLeft + node.clientWidth)
+                                }
+                                if (clipY) {
+                                    top = Math.max(top, rect.y + node.clientTop)
+                                    bottom = Math.min(bottom, rect.y + node.clientTop + node.clientHeight)
+                                }
+                            }
+                            if (positioned(current.position)) {
+                                escaping = current.position
+                            }
+                        }
+                        return { x: left, y: top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) }
                     }
                     return {
                         parent: {
@@ -621,6 +874,24 @@ export async function getDomFrameSnapshot(
                         },
                         frames: iframes.map((frame, index) => {
                             const rect = frame.getBoundingClientRect()
+                            const style = getComputedStyle(frame)
+                            const paddingLeft = Number.parseFloat(style.paddingLeft) || 0
+                            const paddingTop = Number.parseFloat(style.paddingTop) || 0
+                            const contentOffset = {
+                                x: rect.x + frame.clientLeft + paddingLeft,
+                                y: rect.y + frame.clientTop + paddingTop,
+                            }
+                            const content = {
+                                ...contentOffset,
+                                width: Math.max(
+                                    0,
+                                    frame.clientWidth - paddingLeft - (Number.parseFloat(style.paddingRight) || 0)
+                                ),
+                                height: Math.max(
+                                    0,
+                                    frame.clientHeight - paddingTop - (Number.parseFloat(style.paddingBottom) || 0)
+                                ),
+                            }
                             return {
                                 index,
                                 acknowledged: acknowledged[index],
@@ -631,35 +902,20 @@ export async function getDomFrameSnapshot(
                                     ? `#${CSS.escape(frame.id)}`
                                     : `${frame.tagName.toLowerCase()}:nth-of-type(${index + 1})`,
                                 rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+                                ...(includeClip ? { visibleClip: visibleClip(frame, content) } : {}),
                                 zoom: (() => {
                                     const current = (frame as Element & { currentCSSZoom?: number }).currentCSSZoom
                                     if (current !== undefined) {
                                         return current
                                     }
                                     let zoom = 1
-                                    for (
-                                        let node: Element | null = frame;
-                                        node;
-                                        node =
-                                            node.assignedSlot ??
-                                            node.parentElement ??
-                                            (node.getRootNode() as ShadowRoot).host ??
-                                            null
-                                    ) {
+                                    for (let node: Element | null = frame; node; node = parentOf(node)) {
                                         zoom *= Number.parseFloat(window.getComputedStyle(node).zoom) || 1
                                     }
                                     return zoom
                                 })(),
                                 translationOnly: (() => {
-                                    for (
-                                        let node: Element | null = frame;
-                                        node;
-                                        node =
-                                            node.assignedSlot ??
-                                            node.parentElement ??
-                                            (node.getRootNode() as ShadowRoot).host ??
-                                            null
-                                    ) {
+                                    for (let node: Element | null = frame; node; node = parentOf(node)) {
                                         const style = getComputedStyle(node)
                                         const matrix = new DOMMatrix(
                                             style.transform === 'none' ? undefined : style.transform
@@ -687,10 +943,7 @@ export async function getDomFrameSnapshot(
                                     }
                                     return true
                                 })(),
-                                contentOffset: {
-                                    x: rect.x + frame.clientLeft,
-                                    y: rect.y + frame.clientTop,
-                                },
+                                contentOffset,
                             }
                         }),
                         selectedIndex,
@@ -703,15 +956,16 @@ export async function getDomFrameSnapshot(
                 probes.set(probeToken, { result, cancel: () => cancellations.forEach((cancel) => cancel()) })
                 return true
             },
-            args:
-                documentId && expectedUrl !== undefined
-                    ? [token, selection ?? null, expectedUrl]
-                    : [token, selection ?? null],
+            args: includeVisibleClip
+                ? [token, selection ?? null, documentId && expectedUrl !== undefined ? expectedUrl : null, true]
+                : documentId && expectedUrl !== undefined
+                  ? [token, selection ?? null, expectedUrl]
+                  : [token, selection ?? null],
         })
+        const started = await waitForAction(start, context)
         if (started[0]?.result !== true) {
             throw new ExpectedOperationError(`无法启动 parent frame ${parentFrameId} 的 iframe 探测`)
         }
-        probeStarted = true
         assertActionActive(context)
         const parentResults = await waitForFrameProbe(
             chrome.scripting.executeScript({
@@ -739,12 +993,11 @@ export async function getDomFrameSnapshot(
             parent: parentResult.parent,
             frames: parentResult.frames.map(({ acknowledged, ...frame }) => {
                 const candidateFrameIds = acknowledged ? (pendingProbe.frameIdsByIndex.get(frame.index) ?? []) : []
+                const documentId = candidateFrameIds.length === 1 && verifiedFrameDocuments.get(candidateFrameIds[0]!)
                 return {
                     ...frame,
-                    frameId:
-                        candidateFrameIds.length === 1 && verifiedFrameIds.has(candidateFrameIds[0]!)
-                            ? candidateFrameIds[0]
-                            : null,
+                    ...(documentId ? { documentId } : {}),
+                    frameId: documentId ? candidateFrameIds[0]! : null,
                     candidateFrameIds: candidateFrameIds.slice(0, 10),
                 }
             }),
@@ -757,10 +1010,10 @@ export async function getDomFrameSnapshot(
         }
     } finally {
         pendingDomFrameProbes.delete(token)
-        if (probeStarted) {
-            await stopProbe(true).catch((error) => {
-                console.debug('[MCP] Frame DOM probe cleanup failed', error)
-            })
+        if (start) {
+            // The probe entry may have been installed after the request stopped waiting for Chrome.
+            const remove = () => stopProbe(true)
+            await finishFrameProbeCleanup(start.then(remove, remove), context)
         }
     }
 }
@@ -778,7 +1031,7 @@ export async function resolveCdpFramePath(
     targets: chrome.debugger.DebuggerSession[],
     context: ActionContext
 ): Promise<CdpFrameIdentity[]> {
-    const frames = await chrome.webNavigation.getAllFrames({ tabId })
+    const frames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
     const path = [selected]
     while (path[0]!.frameId !== 0) {
         const parent = frames?.find((frame) => frame.frameId === path[0]!.parentFrameId)
@@ -801,7 +1054,9 @@ export async function resolveCdpFramePath(
     }
     for (const target of targets) {
         assertActionActive(context)
-        const result = (await chrome.debugger.sendCommand(target, 'Page.getFrameTree')) as { frameTree: FrameTree }
+        const result = (await waitForAction(chrome.debugger.sendCommand(target, 'Page.getFrameTree'), context)) as {
+            frameTree: FrameTree
+        }
         trees.push({ target, tree: result.frameTree })
         collect(result.frameTree)
     }
@@ -854,7 +1109,7 @@ export async function getFrameWheelZoom(
     documentId: string | undefined,
     context: ActionContext
 ): Promise<number> {
-    const frames = await chrome.webNavigation.getAllFrames({ tabId })
+    const frames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
     const path: chrome.webNavigation.GetAllFrameResultDetails[] = []
     let current = frames?.find((frame) => frame.frameId === frameId)
     if (!current?.documentId || (documentId && current.documentId !== documentId)) {
@@ -888,7 +1143,7 @@ export async function getFrameWheelZoom(
     }
     path.push(current)
     for (const expected of path) {
-        const actual = await chrome.webNavigation.getFrame({ tabId, frameId: expected.frameId })
+        const actual = await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: expected.frameId }), context)
         if (!actual || actual.documentId !== expected.documentId || actual.parentFrameId !== expected.parentFrameId) {
             throw new Error('Wheel frame identity changed during zoom lookup')
         }
@@ -907,7 +1162,7 @@ export async function getFrameOffset(
     context?: ActionContext
 ): Promise<{ x: number; y: number } | null> {
     assertActionActive(context)
-    const allFrames = await chrome.webNavigation.getAllFrames({ tabId })
+    const allFrames = await waitForAction(chrome.webNavigation.getAllFrames({ tabId }), context)
     const targetFrame = allFrames?.find((frame) => frame.frameId === frameId)
     if (!targetFrame || targetFrame.parentFrameId === -1) {
         return null

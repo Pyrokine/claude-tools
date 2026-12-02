@@ -95,9 +95,8 @@ Chrome discovery checks Windows App Paths, `PATH`, installed Chrome channels, Ch
     -ExecutablePath 'C:\Browsers\chrome.exe' -ProfileDir 'C:\Temp\mcp-chrome-profile'
 ```
 
-Then call `browse(action="connect", port=9222)`. The script keeps its Chrome process in the foreground; Chrome exit
-codes are reported by the script. Use a separate profile so an existing Chrome process cannot silently absorb the
-launch.
+Run the script in a separate PowerShell terminal, then call `browse(action="connect", port=9222)`. The script waits for
+Chrome to exit and reports a nonzero exit code. Use a separate profile to start a new Chrome process.
 
 ## Quick Start
 
@@ -201,7 +200,9 @@ In both backends, target lookup failures from `input`, `extract`, and `wait` rep
 budget. `matchCount` is the observed total, not the candidate limit; an out-of-range `nth` does not turn 15 matches into
 zero. Unknown counts or managed state are `null`, and unavailable diagnostics include `diagnosticError`. CDP retains
 `ELEMENT_NOT_FOUND` for lookup failures and `TIMEOUT` for element waits, together with existing URL and log fields.
-Diagnostics read the failed target before its scope is restored and never replay input.
+Diagnostics read the failed target before its scope is restored and never replay input. When an element wait reaches
+its deadline between polling checks, the timeout retains observations already collected. Cancellation and budget
+errors raised before that deadline retain their original error.
 
 Targeted operations resolve `target.nth` directly in both backends, including indices beyond the default 50-result
 candidate list and pure-text indices beyond 200. A single-target result does not report a total; its diagnostic
@@ -297,10 +298,10 @@ Input and evaluate expose execution and verification separately:
 
 - `verificationStatus`
     - Values: `matched`, `not_matched`, `unavailable`, `error`
-    - Meaning: Post-condition observation
+    - Meaning: Post-condition observation when `verificationRequested=true`
 
 - `failureStage`
-    - Values: Context, precondition, queue, action, verification or output
+    - Values include `context`, `precondition`, `queue`, `action`, `challenge_inspection`, `verification`, `diagnostics`, `cleanup`, and `output`
     - Meaning: Stage that failed
 
 - `retryable`
@@ -327,7 +328,9 @@ internal evaluate output failure before the principal action is dispatched, the 
 events remain counted. Late replies do not dispatch or replay the principal action.
 
 A page precondition mismatch reports `false/not_started/precondition`. Target diagnostics read the current tab instead
-of cached attach metadata.
+of cached attach metadata. Extension stealth input with `expectedUrl` checks the top-page URL again at execution.
+If an iframe cannot read that URL under the browser's same-origin policy, the guarded input reports
+`ACTION_PRECONDITION_FAILED` before applying input.
 
 ### Native failures and diagnostics
 
@@ -383,8 +386,9 @@ network requests observed during the action, including the first `open` that cre
 registered before the command and bound to the new main document, so late lifecycle events from an earlier navigation
 are ignored. CDP `networkidle` waits for the current main-frame loader's `networkIdle` event. Extension `networkidle`
 waits for the current document to complete, all tracked response bodies to finish, and a 500 ms quiet period. Lost
-request tracking causes a timeout instead of a false idle result. `close` requires `targetId` and closes only that page.
-It never closes the entire CDP connection.
+request tracking causes a timeout instead of a false idle result. `open`, `back`, `forward`, and `refresh` accept an
+explicit `targetId`; otherwise they use the default target. `attach` and `close` require `targetId`. `close` closes only
+the specified page and leaves the CDP connection open.
 
 In Extension mode, `back` and `forward` visit the adjacent history entry in an accessible main document, including
 entries created by earlier `open` calls without user interaction. Traversal uses the browser History API in an isolated
@@ -437,13 +441,17 @@ Evaluate retains Challenge result fields on success, action failure, verificatio
 destination content has loaded.
 
 For `browse`, only `open`, `back`, `forward`, `refresh`, and `close` accept these conditions. Other actions, including
-`attach`, reject them with `INVALID_ARGUMENT` before changing any target.
+`attach`, reject them with `INVALID_ARGUMENT` before changing any target. If a comparison rejects the action,
+`error.context.mismatchedConditions` lists the failed checks, such as `url`, `revision`, `targetId`, or `documentId`.
+The comparison uses the original values, so the two displayed URLs can look identical after redaction. A failed read
+or an unconfirmed document does not report a mismatch. The rejected action has not been sent; page permissions still
+apply.
 
 Explicit `manage(action="adoptPage", targetId=...)` makes an existing page fully managed without focusing or navigating
 it. `browse attach` only selects a target. Creation provenance, group membership, and group color do not authorize a
-page. `releasePage` revokes full managed access without closing the tab or changing its window or group; it clears MCP
-log state and removes debugging and console capture resources. If Chrome prevents resource cleanup, the response
-includes `warnings` while managed access is still revoked.
+page. `releasePage` revokes full managed access and removes its managed-page record, including `taskHint`, `note` and
+managed provenance. It leaves the tab, window and group in place and clears MCP logging and debugger resources. If
+Chrome prevents resource cleanup, the response includes `warnings` while managed access is still revoked.
 
 Managed access survives a Service Worker restart. Reloading the Extension also restores access to surviving managed tabs
 whose original document identity still matches, without refreshing or adopting them again. Tabs with unavailable
@@ -453,20 +461,24 @@ managed tab can keep using this Extension's existing debugger session after a Se
 other debuggers still return `DEBUGGER_BLOCKED`.
 
 Use `manage(action="grantReadAccess", targetId=...)` to grant ordinary reads and `revokeReadAccess` to revoke them; no
-popup click is required. Both require an explicit target and accept `expectedUrl`/`expectedRevision`. Grants belong to
-the calling server instance and the current document identity, URL and revision. Storage failure is an error, not
-successful authorization. The popup remains an optional control. A grant survives a Service Worker restart only while
+popup click is required. Both require an explicit target and accept `expectedUrl`/`expectedRevision`. Extension keeps
+the document checked against those conditions and verifies it again before saving the change. Grants belong to the calling
+server instance, document, URL and revision. The popup remains an optional control. A grant survives a Service Worker restart only while
 that connection and the approved document remain unchanged. Navigation, tab closure, or connection closure revokes it. A
 target ID alone does not authorize reading. The grant covers ordinary content reads, including targeted text, HTML,
 attributes, computed styles, and page state. Scripts, debugger operations, screenshots, input, and cookie access do not
 inherit it; existing cookie operations have separate URL/name filter rules. When page management or navigation is
 refused for lack of managed access, the revision and any valid ordinary-read grant remain unchanged.
 `manage(action="pageMetadata", targetId=...)` reads or updates `taskHint` and `note`, with
-`expectedUrl`/`expectedRevision` conditions. A mismatch returns `ACTION_PRECONDITION_FAILED` before reading or updating
-notes. Extension persists `origin=created/adopted/unknown`, creation time and task notes. Existing v1 pages migrate to
+`expectedUrl`/`expectedRevision` conditions. Extension checks the bound page again before saving a conditional update.
+If the conditions no longer match, the call returns `ACTION_PRECONDITION_FAILED` and leaves the existing notes intact.
+Extension persists `origin=created/adopted/unknown`, creation time and task notes. Existing v1 pages migrate to
 unknown and remain managed. Extension metadata is authoritative after Server restart; storage failures return errors.
 CDP metadata remains local to the Server process. Origin, document identity and trusted native relationships are
 maintained by Extension; notes never grant content access.
+
+Extension stops waiting on page and permission reads when these management requests expire or are cancelled. It waits
+for any storage write already sent to Chrome before releasing the operation lock. A storage write that fails returns an error.
 
 Start each task with `browse list`, select a suitable page by task name and notes, and attach in the background to reuse
 it. Call `newPage` only when no suitable page exists, supplying `taskHint` and a `note` that identifies temporary,
@@ -487,8 +499,10 @@ reuse it for internal subtasks. Keep complete task details in page metadata. A n
 bounded task hint, URL hostname or `浏览` (Browse); duplicate initial names receive a number. New groups start
 expanded. Page work expands a frozen trusted tool group without selecting a tab; user, mixed and other active connection
 groups stay unchanged. Later creation and metadata changes preserve existing titles, colors and collapsed state. Native moves,
-closure and membership changes clear invalid relationships. With no normal window, creation returns an error; lost
-caches never create a window.
+closure and membership changes clear invalid relationships. If the cached window closes, `newPage` uses another existing
+normal window. If Extension finds no normal window or a lookup fails before creation, it reports
+`actionStatus="not_started"` and `failureStage="preflight"`. When Chrome receives the creation request and the result
+remains unconfirmed, the error is `CREATE_RESULT_UNKNOWN`.
 
 At task completion, use the existing close/release actions on an explicit page set. Default cleanup closes only pages
 created for this task whose notes explicitly identify temporary use. Preserve adopted/unknown pages, outputs, reusable
@@ -506,8 +520,8 @@ An incomplete read-only inspection keeps `challengeState="unverified"`. Ordinary
 visible-content check, with read-only retries within the original request deadline. Expiry without challenge evidence
 returns `TIMEOUT`, `verificationStatus="unavailable"` and `autoRetry=false`; an unknown native inspection
 acknowledgement remains unknown in `verificationActionExecuted` and `verificationActionStatus`. An observed challenge
-retains `CHALLENGE_TIMEOUT` and its observed kind. Completed navigation stays completed; inspection retries do not
-replay navigation or the business action.
+retains `CHALLENGE_TIMEOUT` and its observed kind. A completed navigation or script keeps `actionStatus="completed"`
+when inspection expires. Read-only retries never replay the original action.
 
 After `open`, `back`, `forward`, `refresh`, `input`, and `evaluate`, MCP Chrome waits for a Cloudflare JS Challenge or
 Turnstile checkbox. When Extension mode is active, navigation starts without debugger logging. While a Challenge title
@@ -592,7 +606,8 @@ On background Extension and CDP tabs, a default unmodified click with the left m
 synthetic events and returns a `warnings` entry with `isTrusted=false`, without selecting the tab. On a rendered active
 tab, precise mode uses native input. Humanized clicks retain their mouse movement. Background Extension coordinate
 clicks, movement, or modified/multiple clicks require explicit `manage(action="inputMode",inputMode="stealth")`;
-mouse-button cleanup remains available.
+mouse-button cleanup remains available. If an Extension synthetic input stops on a confirmed URL mismatch,
+`mismatchedConditions` includes `url`. If the URL cannot be read, input stops and the response omits that field.
 
 Special-case parameters:
 
@@ -623,7 +638,8 @@ syntax errors and page-thrown or rejected errors return `error`, including when 
 throws. Error text mentioning a frame or timeout does not change the source. A completed input keeps
 `actionStatus="completed"`, `failureStage="verification"` and top-level `retryable=false`. Use `postCondition.retryable`
 to retry the check on its own. Verification shares the action's total deadline; an exhausted total budget starts no new
-check.
+check. In CDP, built-in checks can recover a new context for the same iframe before a post-condition script runs.
+After the script runs, verification stays in that document.
 
 Cancellation interrupts verification reads and polling waits. Input then attempts a bounded release of keys newly
 pressed by that request before the next queued action starts. Keys held before the request remain held; release failures
@@ -850,7 +866,8 @@ assignment returns `actionStatus="unknown"` and `retryable=false`; inspect the p
 
 Text extraction uses the browser's `innerText` for HTML pages and selected elements. Rendered regions omit nested
 `style`/`script` source and hidden descendants. Explicitly selected non-rendered HTML follows the browser's `innerText`
-rules; SVG/XML nodes use `textContent`. Use `html` for source markup.
+rules. SVG/XML nodes use `textContent`; when the document has no HTML body, the untargeted read uses its root element.
+Use `html` for source markup.
 
 #### Text windows
 
@@ -865,7 +882,7 @@ full-text response and full-text file behavior.
 HTML. Image data is limited to 2 MiB per image and 8 MiB per request. Directory export reads and writes one image at a
 time; each index entry records an `omitted` reason for unavailable or over-budget data. Inline output keeps the first 20
 images with the same reasons and byte budgets. `frameHtml` reads the current document after `frame` routing. HTML with
-images applies the full semantic locator, exact match and nth index to its final element selection.
+images applies the full locator, including exact match, nth index and coordinate targets, to its final element selection.
 
 #### Screenshots
 
@@ -875,34 +892,59 @@ contain `metadata.format`, `width`, `height`, `dimensionSource`, `byteSize`, `fu
 `capabilities`.
 
 Capture limits are 16,384 pixels per side, 12,000,000 pixels total, 48 MiB estimated RGBA memory and 25 MiB encoded
-data. Oversized captures return `SCREENSHOT_BUDGET_EXCEEDED` with the applicable limits. PNG baselines are checked
-before reading. Comparison limits each PNG to 25 MiB and 12,000,000 pixels; inflate output and scanline lengths must
-match the validated dimensions. Malformed or expansion-heavy PNGs are rejected. Use `clip` or `scale` for larger
-captures.
+data. Both backends check physical size before capture using the device pixel ratio. Before returning or saving an
+image, the server checks its encoded dimensions. Oversized captures return `SCREENSHOT_BUDGET_EXCEEDED`. Captures whose
+actual dimensions cannot be read return `SCREENSHOT_DIMENSIONS_UNAVAILABLE`. If this final dimension check rejects
+the image, the error records that capture completed and no image is returned or saved.
+
+PNG baselines are checked before reading. Comparison limits each PNG to 25 MiB and 12,000,000 pixels; inflate output
+and scanline lengths must match the validated dimensions. Malformed or expansion-heavy PNGs are rejected. Use `clip` or
+`scale` to reduce capture size. Use `output` for captures that fit the capture budget but exceed your client's inline
+message limit.
 
 Screenshot and diagnostic-bundle capabilities report `hiddenTabScreenshot=false` in both backends. A hidden Extension
-tab returns `HIDDEN_TAB_SCREENSHOT`. Full-page capture preserves viewport and device emulation. If another debugger
-blocks precise capture, viewport fallback reports `metadata.degraded`, `metadata.fallback` and `metadata.limitations` in
-inline and file output. A window-level capture is discarded when the active tab changes, including A-to-B-to-A.
-Unsupported fallback options return `SCREENSHOT_FALLBACK_UNSUPPORTED`.
+tab returns `HIDDEN_TAB_SCREENSHOT`; capture leaves the active tab unchanged. Full-page capture preserves viewport and
+device emulation. When an Extension
+capture region exceeds the viewport, Chrome captures it in PNG tiles without resizing or scrolling the page. Each
+intermediate tile fits its encoded budget independently of the final PNG, JPEG or WebP. Geometry, capture and output
+use the same root document and selected iframe document. A document identity mismatch returns
+`SCREENSHOT_DOCUMENT_CHANGED`. The server prepares the screenshot and difference image before writing either file. If
+only one file could be written, the error reports its path in `error.context.publishedOutputs`. Different tiles can
+sample an animation at different times. Cancellation and timeouts stop remaining capture or conversion work. Use matching
+Server and Extension builds for these checks.
+
+If another debugger blocks precise capture, viewport fallback reports `metadata.degraded`, `metadata.fallback` and
+`metadata.limitations` in inline and file output. A window-level capture is discarded when the active tab changes,
+including A-to-B-to-A. Unsupported fallback options return `SCREENSHOT_FALLBACK_UNSUPPORTED`.
 
 Element screenshots use the painted intersection with overflow ancestors according to the actual positioning containing
-block, including direct absolute targets and normal-flow descendants inside absolute/fixed ancestors. Scroll positions
-and viewport size stay unchanged. Cropped captures report `clippedToVisibleArea=true`; an entirely clipped target
-returns `ELEMENT_NOT_VISIBLE`. Unmappable transformed overflow geometry returns `FRAME_GEOMETRY_UNAVAILABLE`.
+block, including direct absolute targets and normal-flow descendants inside absolute/fixed ancestors. For both elements
+and iframes, CDP recognizes containing blocks established by independent CSS `translate`, `rotate`, and `scale`, including
+when `will-change` names these properties. For example, `rotate: x 0deg` can make a fixed-position descendant subject to
+the ancestor's overflow clip. Scroll positions and viewport size stay unchanged. Cropped captures report
+`clippedToVisibleArea=true`; an entirely clipped target returns `ELEMENT_NOT_VISIBLE`.
+Automatic CDP crops return `FRAME_GEOMETRY_UNAVAILABLE` for overflow geometry they cannot map, including a
+non-default `overflow-clip-margin` on a clipping ancestor.
 
-Extension automatic iframe crops require an available translation-only offset. Motion-path rotation on the iframe or
-its composed ancestors returns `FRAME_GEOMETRY_UNAVAILABLE`; a motion path with explicit zero rotation keeps the
-translation mapping. CDP maps all target corners through native frame geometry; unavailable or non-affine mappings
-return `FRAME_GEOMETRY_UNAVAILABLE`. Both backends add
-root-page scrolling to the root-viewport rectangle to obtain the page-coordinate clip, then restore the previous frame;
-Extension also restores its documentId. Explicit `clip` uses root-page coordinates.
+Iframe element screenshots check the visible area of each parent frame. Extension reads the offset and visible area
+from the same layout snapshot. Automatic crops require a translation-only offset; a motion path with explicit zero
+rotation keeps that mapping. An Extension that returns the visible area without its offset needs a matching update.
+CDP maps all target corners through native frame geometry, including affine rotations when the frame is entirely visible.
+A mapping that cannot represent the clipped area reliably returns `FRAME_GEOMETRY_UNAVAILABLE`. Both backends add
+root-page scrolling to the root-viewport rectangle to obtain the page-coordinate clip and restore the previous frame.
+Extension also restores its document ID. Explicit `clip` uses root-page coordinates.
 
 #### State and metadata
 
-`state` returns `interactiveElements`. Both backends return metadata `frames` and the actual document `url`; Extension
-`frame` routing returns the selected document's URL. Unavailable declared CDP frame fields remain `null`, including DOM
-selectors and owner rectangles. Frame-tree order and IDs are preserved.
+`state` returns up to 100 `interactiveElements`, keeping visible controls first when space is limited and reporting the
+selected entries in document order. Both backends account for zero box dimensions, CSS `visibility`, and transparent
+or content-hidden ancestors. `visible` describes CSS and box geometry; it does not measure viewport clipping,
+compositor effects, or occlusion. Use the separate `covered` and input actionability results for hit testing.
+
+Both backends return metadata `frames` and the actual document `url`; Extension `frame` routing returns the selected
+document's URL. Unavailable declared CDP frame fields remain `null`, including DOM selectors and owner rectangles.
+Frame-tree order and IDs are preserved. Metadata and diagnostic bundles redact sensitive URL values in
+`unavailableFrames` and `frames[].unavailableReason` in both inline and file output.
 
 Metadata includes current `managed` state and `createdBy`, `createdAt`, `lastUsedAt`, `taskHint` and `note`, matching
 `browse list` and `manage pageMetadata` in both inline and file output. Notes belong to the page even when `frame`
@@ -933,10 +975,15 @@ requires full managed access to use the debugger. Unavailable sibling iframe pro
 to that subtree. On background CDP documents, role/name lookup uses the browser's accessibility snapshot for the selected
 frame and preserves substring, exact-name and `nth` matching without selecting the tab.
 
+The `interactiveElements` list holds up to 100 entries. It retains visible controls first when the list would overflow,
+then hidden controls with their labels and `visible=false`, in document order. The Extension tree still includes
+hidden elements and reads from the document root on standalone SVG pages. Use `output` to save a large `state` or
+`domsnapshot` result in full when the MCP host limits inline text.
+
 Accessibility state does not read hidden/password/file input value getters for element names or state text, including
-default `all`, subtrees and file output. Hidden controls retain their labels and `visible=false`. Labels, placeholders
-and titles provide names; ordinary inputs retain current values separately in `value` and `pageContent`, including named
-inputs. Submit labels retain their full text. Explicit script, HTML and attribute reads keep their existing behavior.
+default `all`, subtrees and file output. Labels, placeholders and titles provide names; ordinary inputs retain current
+values separately in `value` and `pageContent`, including named inputs. Submit labels retain their full text. Explicit
+script, HTML and attribute reads keep their existing behavior.
 
 ### wait - Wait for Conditions
 
@@ -968,7 +1015,7 @@ Execute JavaScript in page context.
 
 - `script`: JavaScript code. Bare `return` statements are wrapped in IIFE
 - `scriptFile`: Read code from a local file instead of `script`
-- `args`: Function arguments; `[]` invokes a zero-argument function, omission evaluates the script as written
+- `args`: Function arguments; `[]` invokes a zero-argument function. Omission evaluates the script as written, so a function expression returns a function without calling it
 - `mode`: `precise` (default, debugger API) or `stealth` (JS injection)
 - `staleContextRetry`: iframe stale-context policy: `never` (default) or `readOnly`
 - `output`: Save the result to a file
@@ -978,10 +1025,13 @@ Execute JavaScript in page context.
 - `diagnostics`: Return new console warnings/errors and failed requests after execution
 - `postCondition`: Wait for text, selector, URL fragment, or script result after execution
 
-`script` and `scriptFile` are mutually exclusive; at least one must be provided. Relative `scriptFile` and `output`
-paths default to the OS temp directory managed by `mcp-chrome`. Use `cwd:relative/path` when the file must live in the
-current working directory. Relative paths reject `..`, and on Windows they also reject `:` to avoid NTFS alternate data
-streams.
+Provide either `script` or `scriptFile`. Unprefixed relative `scriptFile` and `output` paths resolve in the controlled
+temporary directory. `cwd:relative/path` resolves from the MCP server process's working directory (`process.cwd()`),
+independent of the calling session or worktree. Use the absolute `output` or `path` in the response to locate the file.
+Relative paths reject `..`; on Windows they also reject `:` to avoid NTFS alternate data streams. File output writes
+strings unchanged and ends JSON with an LF, including automatically saved JSON. When a precise result is recognized as
+a function, `resultType="function"` identifies it; the success response without `args` explains how to invoke the
+function expression.
 
 Results >100KB are auto-saved to the controlled OS temp directory with a structured hint returned. DOM nodes,
 `NodeList`, and `HTMLCollection` results return `NON_SERIALIZABLE_EVALUATE_RESULT` with a hint to return simple fields
@@ -997,16 +1047,24 @@ effects; the Extension may then resolve a new context and replay it once within 
 still reports the removed document while resolving that retry, the Extension waits for the current document within the
 same budget; this does not add script executions. Permission failures stop immediately. CDP iframe execution supports
 `never`; requesting `readOnly` returns `DRIVER_CAPABILITY_ERROR` with `actionExecuted=false` and
-`actionStatus="not_started"` before script dispatch. A stale-context error after `Runtime.evaluate` reports
-`actionExecuted=true`, `actionStatus="unknown"` and `retryable=false` in both backends, because earlier side effects may
-already have happened even though the final result is unavailable. CDP preserves its native `CDP_ERROR`. Built-in
-post-condition reads use `never` on CDP and `readOnly` on Extension; the verifier polls stale read contexts
-independently of the completed action.
+`actionStatus="not_started"` before script dispatch. When Chrome loses the target or context before returning a result,
+`actionStatus="unknown"` and `retryable=false` preserve the uncertainty. The Extension debugger reports
+`actionExecuted="unknown"`; direct CDP retains `actionExecuted=true` for the dispatched command and preserves its
+native `CDP_ERROR`. Read actual page state separately. Built-in post-condition reads use `never` on CDP and `readOnly`
+on Extension; the verifier polls stale read contexts independently of the completed action.
 
-The total evaluate timeout also limits post-condition checks. If it expires after the action completes, the action stays
-completed and verification returns unavailable. A queue timeout before script dispatch preserves `actionExecuted=false`
-and the queue stage; a dispatched script with an unknown acknowledgement stays unknown. Read the page independently to
-determine its effects.
+The evaluate timeout also limits any requested post-condition checks. If time runs out after the action completes,
+those checks report `unavailable` and the action stays `completed`. A queue timeout before script dispatch preserves
+`actionExecuted=false` and the queue stage; a dispatched script with an unknown acknowledgement stays `unknown`.
+Read the page independently to determine its effects.
+
+For `input` and `evaluate`, an auxiliary request can lose its acknowledgement after the main action completes. The
+main action keeps `actionStatus="completed"` and `retryable=false`. A tool error keeps its code and message, with the
+uncertain request's stage and outcome in `error.context.auxiliaryAction`. `challenge_inspection` identifies the automatic
+page check; `verificationRequested=false` means the caller omitted `postCondition`. Supplemental reads report their own
+lost acknowledgements in `postCondition.failure`, `pageContext.contextFailure`, or `diagnosticsFailure`. An exception
+returned by the page's post-condition script reports `verificationStatus="error"` and its message in
+`postCondition.error`, even if that message mentions a timeout or connection loss.
 
 For object results in the main frame with Extension precise mode, an explicit `output` uses a 16 Mi (16777216) character
 budget, a depth limit of 64 and a 100000-node budget. Without `output`, the 1000000-character, depth-8 and 2000-node
@@ -1152,14 +1210,17 @@ non-normal window with `windowState="normal"` and bounds completes the state tra
 OS-adjusted geometry is returned as observed. If observation does not stabilize within the bounded wait,
 `WINDOW_UPDATE_NOT_OBSERVED` reports partial execution and the last observed window state; inspect `browse list` before
 another update. If Chrome rejects bounds outside visible screen space, use coordinates and dimensions within the
-screen's available area; the response preserves the bounds error without page-activation guidance.
+screen's available area; the response preserves the bounds error without page-activation guidance. To restore specific
+bounds, pass them with `windowState="normal"`; without bounds, Chrome and the window manager choose the restored size.
+`focused=false` is sent to Chrome and does not move focus to a different window. Read `after.focused` for the observed
+result.
 
 `browse list` defaults to `details="summary"`, returning target identity, URL/title, placement, managed/revision and
 metadata. Set `details="full"` for highlighted/muted/discardable state, opener IDs and available native readonly
 properties. False values are preserved. `targetIds` and `managedOnly=true` filter pages and their window/group
 relations; `totalTargetCount`, `totalWindowCount` and `totalTabCount` distinguish inventory totals from selected counts.
-Window objects reference pages through `targetIds` rather than repeating full targets. Inline favicon data URLs are
-omitted; full details use `favIconInline=true` to indicate one exists. Groups retain title, color, collapsed/shared
+Window objects reference pages through `targetIds` rather than repeating full targets. Full list details and management
+receipts use `favIconInline=true` for data URL favicons and omit their bytes. Groups retain title, color, collapsed/shared
 state, window, first-member index and member IDs. Color belongs to a group, not a tab. Readonly properties are returned
 when Chrome supplies them, not accepted as configuration writes. Listing does not read page content, navigate or focus.
 
@@ -1186,14 +1247,18 @@ restores desktop metrics, page scale, and disabled touch emulation; restore the 
 - `safe` (default) — minimal patches (remove `navigator.webdriver`, clean CDP traces)
 - `aggressive` — adds a few WebGL/plugin/language fingerprint patches (does NOT equal full masking)
 
+When reusing a CDP connection, select `stealth=off` to remove its page scripts before switching between `safe` and
+`aggressive`. End the old connection first if the outcome of a script change is unknown.
+
 Management operations share a 30000 ms request deadline; `newPage` uses a supplied `timeout`. An expired queued change
 is rejected before dispatch. Unconditional `pageMetadata` reads, updates and clears use the explicit target
 independently of a long page action, including on the same page. Each request keeps its own URL/revision conditions.
 URL/revision-conditioned metadata keeps serialized condition checking.
 
 Moving an existing page into a new window and group operations serialize with page release and recheck native membership
-and managed authority under the affected page locks. Page creation uses `active`; `activate` is accepted only by
-`movePage`.
+and managed authority under the affected page locks. Work-group queries and iframe read-grant checks use the original
+request deadline. If Chrome already received a group change, the tool waits for its acknowledgement. Page creation uses
+`active`; `activate` is accepted only by `movePage`.
 
 ### Browser events and original files
 
@@ -1264,15 +1329,25 @@ manage(action="route", route={
 
 `continue` accepts optional `request:{url?,method?,headers?,body?}`; headers are `{name,value}` arrays. `fulfill`
 requires `response:{status,statusText?,headers?,body?}`. `fail` accepts a native `errorReason`, defaulting to `Aborted`.
-Remove a rule with `op:"remove"` and its rule reference. Unmatched requests continue immediately. Matched pauses expire
-after 30 seconds; cancellation, navigation, release or owner disconnection aborts unresolved requests. A native
-acknowledgement loss retains an unknown result and is not automatically resent. `clear` clears readable records while
-active pauses and dialogs keep their handling references. Raw `manage cdp` Fetch commands share this ownership and
-cleanup.
+Remove a rule with `op:"remove"` and its rule reference. Cancellation while removal is queued leaves the rule in
+place. After removal begins, the tool waits for cleanup and applies the remaining Fetch configuration even if the
+caller cancels. `ROUTE_REMOVE_PARTIAL` reports the removed rule, remaining rule count, and unresolved pause refs. If
+`fetchConfiguration` is `unknown`, `fetchEnabled` retains its previous value until the native state is confirmed.
+
+Unmatched requests continue immediately. Matched pauses expire after 30 seconds; cancellation, navigation, release or
+owner disconnection aborts unresolved requests. A native acknowledgement loss retains an unknown result and is not
+automatically resent. `clear` clears readable records while active pauses and dialogs keep their handling references.
+Raw `manage cdp` Fetch commands share this ownership and cleanup.
 
 For HTTP authentication, set `auth:{op:"set",scope:{source:"Server"|"Proxy",origin,realm?},username,password}`.
 Credentials stay in memory for that page and exact challenge scope. Failed repeat challenges are canceled. Read
 `logs(type="network",view="auth")` for redacted status, and use `auth:{op:"clear"}` to remove credentials.
+
+Credential clearing and `download:{op:"stop"}` leave the current observation unchanged if canceled while queued.
+After either operation starts, Fetch cleanup waits for replies from the original native session within its own command
+budget. Raw authentication pauses remain available to their original consumer while raw authentication is enabled.
+A partial result returns `HTTP_AUTH_CLEAR_PARTIAL` or `DOWNLOAD_STOP_PARTIAL` with the local state change, Fetch
+configuration status, and unresolved pause references.
 
 #### Save a download
 
@@ -1287,13 +1362,15 @@ manage(action="download", download={op:"save",ref:"DOWNLOAD_REF",output:"tmp:att
 The native download GUID and state distinguish completion from file availability. `save` requires a completed download
 with `artifact="available"`; it writes the captured original response without making another HTTP request. Native Save
 As, blob downloads or browser security restrictions can leave the file unavailable, with the reason reported.
-Shared-browser download policy remains unchanged. This capture path uses the same below-16-MiB body budget.
-`download:{op:"stop"}` ends observation and releases its interception.
+Shared-browser download policy remains unchanged. Capture accepts bodies below 16 MiB. If capture exceeds its budget or
+fails to read the body, the original response continues; `artifact="unavailable"` describes the capture, and the native
+download state is reported separately. `download:{op:"stop"}` ends observation and lets the original response continue.
 
-After stopping, suspension or a document change, late body replies retain their original observation identity; a later
-same-URL download GUID cannot inherit those bytes. A body binds to a GUID only for one matching candidate with the same
-frame, URL, native session, observation generation and document revision. Reliably bound historical downloads remain
-readable through their original refs until eviction or controller disposal.
+Released responses that can become downloads count as possible sources, including responses whose bodies were not
+captured. A response still being read does not compete with a same-URL response that already passed through. If the
+source of a download is ambiguous, Chrome continues the download and the tool reports `artifact="unavailable"` with a
+reason. Stopping observation or changing the document invalidates unbound bytes. Previously matched downloads
+remain readable through their original refs until eviction or controller disposal.
 
 References are bound to the server instance, page and connection generation. Stale or foreign references are rejected.
 Cloudflare handling ends current Fetch control and suspends these observations before detaching the debugger; inspect
@@ -1310,7 +1387,8 @@ their handling refs remain valid. Confirmed native session or page termination r
 `cleanupFailures` retains the existing string array. The parallel `cleanupFailureDetails` records timestamp, phase,
 observed ref or request ID, target, owner and session generation. Each controller retains at most 20 failures and clears
 them when disposed. A new controller starts empty; details already returned retain their original ownership. Console
-metadata and error messages redact sensitive URL query values; requested page text and body files retain their content.
+text and cleanup error messages mask user information and sensitive query values in HTTP(S) and WebSocket URLs.
+Explicitly requested page text and body files retain their content.
 
 ### logs - Browser Logs
 
@@ -1330,24 +1408,31 @@ reading the same drained batch again does not append it again. Switching to debu
 once, without adding their Runtime history replay a second time or restoring cleared fallback calls. The buffer retains
 the latest 1000 entries. Network logs are finalized on `loadingFinished` or `loadingFailed`, not when headers arrive, so
 body failures retain both the HTTP status and `errorText`, and in-flight bodies continue to count against `networkidle`.
-Entries include `method`, `url`, `status`, `timestamp`, and `duration` when available. URL query parameters commonly
-used for credentials, signatures, passwords, and tokens are replaced with `[REDACTED]` in inline responses, diagnostics,
-and explicit `output` files. Redacted entries include `urlRedacted`, `urlOriginalLength`, and `redactedQueryParameters`.
-Inline network results limit each sanitized URL to 2048 characters and add `urlLength` plus `urlTruncated: true` when
-shortened. `urlPattern` supports `*` for any number of characters and `?` for one character. `tabId` targets a specific
+Entries include `method`, `url`, `status`, `timestamp`, and `duration` when available. URL user information and query
+values commonly used for credentials, signatures, passwords, and tokens are replaced with `[REDACTED]` in inline
+responses, diagnostics, and explicit `output` files. Redacted entries include `urlRedacted`, `urlOriginalLength`, and
+`redactedQueryParameters`. Inline network summaries limit each sanitized URL to 2048 characters and add `urlLength`
+plus `urlTruncated: true` when shortened. Both length fields use the captured URL before redaction or display
+truncation. Use the entry's `ref` for details or `output` to save the captured summary without repeating its entries in
+the response. Other event views, including paused requests and downloads, keep their refs in the output receipt.
+`urlPattern` supports `*` for any number of characters and `?` for one character. `tabId` targets a specific
 tab (Extension mode). `frame` is not applicable for logs. In network views, `urlPattern` filters each request's URL,
-including paused requests and authentication events, before applying `limit`. `clear` preserves requests that still need
-handling.
+including paused requests and authentication events, before applying `limit`. With `clear: true`, the URL filter selects
+which entries to remove; `limit` only caps the response. Summary and details keep in-flight requests under the same
+`ref` until their final event. Requests that still need handling remain available.
 
 When the Extension debugger is unavailable, network reads refresh performance entries and mark them with
 `source="performance"`. Status uses the browser's `responseStatus` when available, or `0` otherwise; unknown request
-methods remain empty. Repeated reads preserve record sequences. `clear` clears MCP records and advances the current
-document's read boundary without clearing the page's shared performance timeline. A new document starts a new boundary.
-Read failures return an error rather than an empty log.
+methods remain empty. Repeated reads preserve record sequences. With a URL filter, cleared entries stay absent from
+later reads of the same document, and unmatched entries stay available. Without a filter, `clear` advances the read
+boundary for the entire document. Both operations leave the page's shared performance timeline intact. A new document
+starts a new boundary. Read failures return an error rather than an empty log.
 
-CDP network logs keep the HTTP status when a response body fails and record one terminal entry per request. Temporary
-page selection preserves each target's log buffer. Clearing logs removes buffered entries while keeping in-flight
-requests until their final event, so a request completed after clearing appears in the new log.
+CDP network logs keep the HTTP status when a response body fails and record one terminal entry per request. A page
+whose session did not finish initializing returns a log error until the session is ready. Temporary page selection
+preserves each target's log buffer. Clearing logs removes buffered entries while keeping in-flight requests until their
+final event, so a request completed after clearing appears in the new log. Canceling a body read leaves paused requests
+under their existing controls.
 
 ### cookies - Cookie Management
 
@@ -1374,8 +1459,10 @@ storage context when clear starts. An unserializable partition identity is rejec
 For CDP clear, `count` records identities present at the immediate precheck and absent after an acknowledged deletion
 request; `countSemantics="observed_present_then_absent"` identifies this state comparison. `acknowledged` counts native
 ACKs, `alreadyAbsent` counts identities missing at the initial check, and `matched` and `attempted` describe the
-selected candidates and started deletion steps. Concurrent page changes can occur between observations. Extension
-retains its native removal-confirmation count.
+selected candidates and started deletion steps. Concurrent page changes can occur between observations. Extension counts
+removals acknowledged by Chrome. When `partitionKey` selects a partition, Extension `delete` and `clear` preserve
+same-name cookies in other partitions and unpartitioned storage. With no match, `delete` succeeds without a write and
+`clear` returns `count=0`.
 
 CDP stops at the first deletion, verification or cleanup failure and returns `COOKIE_CLEAR_PARTIAL` with the known
 count, ACKs, failed or unknown steps, unprocessed candidates, phase and original cause. Its action state preserves
@@ -1465,9 +1552,10 @@ extract(type="html", target={ css: ".card" }, images="data")
 startup, marked sessions older than 24 hours are removed only after their process exits. Use `cwd:` for files that must
 remain accessible after restarting the server. Successful responses that save a `tmp:` file or directory include a
 `retention` field describing the cleanup condition; `cwd:` responses omit it. Output paths reject Windows reserved
-device names, alternate data streams, invalid characters, and trailing spaces or dots. On Windows, private file
-permissions must be verified before writing sensitive content. Windows permission checks and native pointer commands
-ignore inherited `PSModulePath`, allowing MCP to start under PowerShell 7 while using Windows PowerShell 5.1.
+device names, alternate data streams, invalid characters, and trailing spaces or dots. On Windows, the server verifies
+private file permissions before writing sensitive content. Saving files owned by the current user requires no audit
+privilege. Windows permission checks and native pointer commands ignore inherited `PSModulePath`, allowing MCP to start
+under PowerShell 7 while using Windows PowerShell 5.1.
 
 Invalid path syntax returns `INVALID_ARGUMENT`; `.` components are accepted and `..` components remain rejected. Paths
 outside an allowed root, including symlink escapes, return `PATH_NOT_ALLOWED`. Both errors include the server's actual

@@ -20,6 +20,7 @@ export interface DomHelpers {
     elements(root?: Document | ShadowRoot | Element): Element[]
     deepElementFromPoint(x: number, y: number): Element | null
     containsComposed(ancestor: Element, node: Element | null): boolean
+    hasVisibleBox(element: Element, size: { width: number; height: number }): boolean
     activeElement(): Element | null
     click(element: HTMLElement, modifiers?: MouseEventInit, event?: MouseEventInit): void
 }
@@ -347,6 +348,26 @@ export function installDomHelpers(): void {
         elements,
         deepElementFromPoint,
         containsComposed,
+        hasVisibleBox(element, { width, height }) {
+            if (!(width > 0 && height > 0)) {
+                return false
+            }
+            const style = window.getComputedStyle(element)
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+                return false
+            }
+            for (
+                let node: Element | null = element;
+                node;
+                node = node.assignedSlot ?? node.parentElement ?? (node.getRootNode() as ShadowRoot).host ?? null
+            ) {
+                const current = node === element ? style : window.getComputedStyle(node)
+                if (current.opacity === '0' || (node !== element && current.contentVisibility === 'hidden')) {
+                    return false
+                }
+            }
+            return true
+        },
         activeElement,
         click(element, modifiers, event) {
             const modified =

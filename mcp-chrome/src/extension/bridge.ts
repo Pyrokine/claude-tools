@@ -30,6 +30,8 @@ import {
     type PageManagementResult,
     type PageMetadata,
     type ResizeWindowOptions,
+    type ScreenshotDocument,
+    type ScreenshotOptions,
     type ScreenshotResult,
     type SetCookieParams,
     type StaleContextRetryPolicy,
@@ -149,7 +151,21 @@ export class ExtensionBridge implements IBrowserDriver {
             }
             const tabId = (params as { tabId?: number } | null)?.tabId
             if (tabId === undefined || String(tabId) !== condition.targetId) {
-                throw new DriverCapabilityError('条件动作的目标与请求目标不一致，未执行动作')
+                throw new DriverCapabilityError(
+                    tabId === undefined
+                        ? '无法确认条件动作的目标，未执行动作'
+                        : '条件动作的目标与请求目标不一致，未执行动作',
+                    {
+                        targetId: condition.targetId,
+                        ...(tabId === undefined
+                            ? {}
+                            : { actualTargetId: String(tabId), mismatchedConditions: ['targetId'] }),
+                        actionExecuted: false,
+                        actionStatus: 'not_started',
+                        failureStage: 'precondition',
+                        retryable: false,
+                    }
+                )
             }
             if (action !== 'prepare_frame_evaluation') {
                 if (context) {
@@ -1039,17 +1055,24 @@ export class ExtensionBridge implements IBrowserDriver {
         return result.challengeRequired
     }
 
-    async screenshot(options?: {
-        format?: string
-        quality?: number
-        fullPage?: boolean
-        scale?: number
-        clip?: { x: number; y: number; width: number; height: number }
-    }): Promise<ScreenshotResult> {
-        return (await this.httpServer.sendCommand('screenshot', {
-            tabId: this.requireCurrentTabId(),
-            ...options,
-        })) as ScreenshotResult
+    async getScreenshotDocument(timeout?: number): Promise<ScreenshotDocument> {
+        return (await this.httpServer.sendCommand(
+            'screenshot_document',
+            {
+                tabId: this.requireCurrentTabId(),
+                frameId: this.currentFrameId || undefined,
+                frameDocumentId: this.currentFrameDocumentId,
+            },
+            timeout
+        )) as ScreenshotDocument
+    }
+
+    async screenshot(options?: ScreenshotOptions, timeout?: number): Promise<ScreenshotResult> {
+        return (await this.httpServer.sendCommand(
+            'screenshot',
+            { tabId: this.requireCurrentTabId(), frameId: this.currentFrameId || undefined, ...options },
+            timeout
+        )) as ScreenshotResult
     }
 
     async getHtmlWithImages(
@@ -1515,12 +1538,8 @@ export class ExtensionBridge implements IBrowserDriver {
     }
 
     async stealthType(text: string, delay = 0, timeout = DEFAULT_TIMEOUT): Promise<void> {
-        if (this.currentTabId === null) {
-            throw new DriverCapabilityError('没有当前页面，请先 browse attach 或先 browse open 创建受控页面')
-        }
         const params = {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId !== null ? this.currentFrameId : undefined,
+            ...this.stealthFrameScope(),
             text,
             delay,
             deadline: Date.now() + timeout,
@@ -1528,26 +1547,16 @@ export class ExtensionBridge implements IBrowserDriver {
         await this.httpServer.sendCommand('stealth_type', params, timeout)
     }
 
-    // ==================== Stealth 模式（JS 事件模拟，无 debugger）====================
-
     async stealthKey(
         key: string,
         type: 'down' | 'up' | 'press' = 'press',
         modifiers: string[] = [],
         timeout?: number
     ): Promise<void> {
-        if (this.currentTabId === null) {
-            throw new DriverCapabilityError('没有当前页面，请先 browse attach 或先 browse open 创建受控页面')
-        }
-        const params = {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId !== null ? this.currentFrameId : undefined,
-            key,
-            type,
-            modifiers,
-        }
-        await this.sendBudgetedCommand('stealth_key', params, timeout)
+        await this.sendBudgetedCommand('stealth_key', { ...this.stealthFrameScope(), key, type, modifiers }, timeout)
     }
+
+    // ==================== Stealth 模式（JS 事件模拟，无 debugger）====================
 
     async stealthClick(
         x: number,
@@ -1558,31 +1567,19 @@ export class ExtensionBridge implements IBrowserDriver {
         timeout = DEFAULT_TIMEOUT,
         modifiers = 0
     ): Promise<void> {
-        if (this.currentTabId === null) {
-            throw new DriverCapabilityError('没有当前页面，请先 browse attach 或先 browse open 创建受控页面')
-        }
-        const params: {
-            tabId: number
-            frameId?: number
-            x: number
-            y: number
-            button: string
-            clickCount: number
-            refId?: string
-            modifiers: number
-        } = {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId !== null ? this.currentFrameId : undefined,
-            x,
-            y,
-            button,
-            clickCount,
-            modifiers,
-        }
-        if (typeof refId === 'string') {
-            params.refId = refId
-        }
-        await this.sendBudgetedCommand('stealth_click', params, timeout)
+        await this.sendBudgetedCommand(
+            'stealth_click',
+            {
+                ...this.stealthFrameScope(),
+                x,
+                y,
+                button,
+                clickCount,
+                modifiers,
+                ...(typeof refId === 'string' && { refId }),
+            },
+            timeout
+        )
     }
 
     async stealthMouse(
@@ -1593,18 +1590,7 @@ export class ExtensionBridge implements IBrowserDriver {
         timeout?: number,
         modifiers = 0
     ): Promise<void> {
-        if (this.currentTabId === null) {
-            throw new DriverCapabilityError('没有当前页面，请先 browse attach 或先 browse open 创建受控页面')
-        }
-        const params = {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId !== null ? this.currentFrameId : undefined,
-            type,
-            x,
-            y,
-            button,
-            modifiers,
-        }
+        const params = { ...this.stealthFrameScope(), type, x, y, button, modifiers }
         if (timeout === undefined) {
             await this.httpServer.sendCommand('stealth_mouse', params)
         } else {
@@ -1613,25 +1599,18 @@ export class ExtensionBridge implements IBrowserDriver {
     }
 
     async stealthInject(): Promise<void> {
-        if (this.currentTabId === null) {
-            throw new DriverCapabilityError('没有当前页面，请先 browse attach 或先 browse open 创建受控页面')
-        }
-        const params = {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId !== null ? this.currentFrameId : undefined,
-        }
-        await this.httpServer.sendCommand('stealth_inject', params)
+        await this.httpServer.sendCommand('stealth_inject', this.stealthFrameScope())
     }
 
     getState(): SimplePageState | null {
         return this.state
     }
 
-    // ==================== 状态管理 ====================
-
     getCurrentFrameId(): number {
         return this.currentFrameId
     }
+
+    // ==================== 状态管理 ====================
 
     getCurrentFrameDocumentId(): string | undefined {
         return this.currentFrameDocumentId
@@ -1741,6 +1720,101 @@ export class ExtensionBridge implements IBrowserDriver {
             },
             timeout
         )) as { frameId: number; offset: { x: number; y: number } | null; frameContext?: Record<string, unknown> }
+    }
+
+    async getFrameScreenshotGeometry(
+        frameContext: Record<string, unknown>,
+        timeout: number
+    ): Promise<{ visibleClip: NonNullable<ScreenshotOptions['clip']>; offset: { x: number; y: number } }> {
+        const scope = this.options.requestContext?.()
+        const deadline = Math.min(Date.now() + timeout, scope?.deadline ?? Infinity)
+        const remaining = () => {
+            scope?.signal?.throwIfAborted()
+            return remainingNavigationTimeout(deadline)
+        }
+        if (!this.currentFrameId || !this.currentFrameDocumentId) {
+            throw new StructuredToolError(
+                'FRAME_GEOMETRY_UNAVAILABLE',
+                'Selected frame document identity is unavailable',
+                '重新读取 frame 文档和布局',
+                { actionExecuted: false, actionStatus: 'not_started' }
+            )
+        }
+        try {
+            const response = (await this.httpServer.sendCommand(
+                'frame_visible_clip',
+                {
+                    tabId: this.requireCurrentTabId(),
+                    frameId: this.currentFrameId,
+                    documentId: this.currentFrameDocumentId,
+                    frameContext,
+                    deadline,
+                    timeout: remaining(),
+                },
+                remaining()
+            )) as {
+                visibleClip?: { x?: unknown; y?: unknown; width?: unknown; height?: unknown }
+                offset?: { x?: unknown; y?: unknown }
+            }
+            remaining()
+            const clip = response?.visibleClip
+            if (
+                !clip ||
+                typeof clip.x !== 'number' ||
+                typeof clip.y !== 'number' ||
+                typeof clip.width !== 'number' ||
+                typeof clip.height !== 'number' ||
+                ![clip.x, clip.y, clip.width, clip.height].every(Number.isFinite) ||
+                clip.width < 0 ||
+                clip.height < 0
+            ) {
+                throw new Error('Extension did not return a valid frame visible clip')
+            }
+            const offset = response?.offset
+            if (offset === undefined) {
+                throw new DriverCapabilityError(
+                    'Extension 未提供与可见区域同时读取的 frame 偏移，请成套更新 Server 和 Extension'
+                )
+            }
+            if (
+                !offset ||
+                typeof offset.x !== 'number' ||
+                typeof offset.y !== 'number' ||
+                ![offset.x, offset.y].every(Number.isFinite)
+            ) {
+                throw new Error('Extension did not return a valid frame offset')
+            }
+            return {
+                visibleClip: { x: clip.x, y: clip.y, width: clip.width, height: clip.height },
+                offset: { x: offset.x, y: offset.y },
+            }
+        } catch (error) {
+            remaining()
+            if (error instanceof DriverCapabilityError) {
+                throw error
+            }
+            throw new StructuredToolError(
+                'FRAME_GEOMETRY_UNAVAILABLE',
+                error instanceof Error ? error.message : String(error),
+                '重新读取 frame 文档和布局',
+                { actionExecuted: false, actionStatus: 'not_started' }
+            )
+        }
+    }
+
+    private stealthFrameScope() {
+        const tabId = this.requireCurrentTabId()
+        const frameId = this.currentFrameId
+        const documentId = this.currentFrameDocumentId
+        if (frameId && !documentId) {
+            throw new StructuredToolError(
+                'ACTION_PRECONDITION_FAILED',
+                '无法确认选定 frame 的文档，未执行合成动作',
+                '重新选择 frame 后执行操作',
+                { actionExecuted: false, actionStatus: 'not_started', targetId: String(tabId), frameId }
+            )
+        }
+        return { tabId, frameId, documentId }
     }
 
     private async sendBudgetedCommand(

@@ -164,15 +164,7 @@ export function generateAccessibilityTree(
     }
 
     function isVisible(element: Element): boolean {
-        const style = window.getComputedStyle(element)
-        const el = element as HTMLElement
-        return (
-            style.display !== 'none' &&
-            style.visibility !== 'hidden' &&
-            style.opacity !== '0' &&
-            el.offsetWidth > 0 &&
-            el.offsetHeight > 0
-        )
+        return globalThis.__mcpDomHelpers!.hasVisibleBox(element, element.getBoundingClientRect())
     }
 
     function isInteractive(element: Element): boolean {
@@ -317,8 +309,22 @@ export function generateAccessibilityTree(
     }> = []
 
     function rememberInteractive(element: Element, elementRefId: string, role: string, name: string, value?: string) {
-        if (!isInteractive(element) || interactiveElements.length >= 100) {
+        if (!isInteractive(element)) {
             return
+        }
+        const visible = isVisible(element)
+        if (interactiveElements.length === 100) {
+            if (!visible) {
+                return
+            }
+            let index = interactiveElements.length - 1
+            while (index >= 0 && interactiveElements[index]!.visible) {
+                --index
+            }
+            if (index < 0) {
+                return
+            }
+            interactiveElements.splice(index, 1)
         }
         const rect = element.getBoundingClientRect()
         interactiveElements.push({
@@ -327,7 +333,7 @@ export function generateAccessibilityTree(
             name,
             ...(value !== undefined ? { value } : {}),
             selector: cssSelector(element),
-            visible: isVisible(element),
+            visible,
             disabled: isDisabled(element),
             bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
             covered: isCovered(element),
@@ -423,8 +429,11 @@ export function generateAccessibilityTree(
             }
         }
         traverse(element, 0, true)
-    } else if (document.body) {
-        traverse(document.body, 0, false)
+    } else {
+        const root = document.body ?? document.documentElement
+        if (root) {
+            traverse(root, 0, false)
+        }
     }
 
     // 清理失效引用（懒执行：每 10 次调用执行一次,避免大型 SPA 上每次都全 Map 扫描）
@@ -722,7 +731,7 @@ export function extractText(
         }
         return { text: element instanceof HTMLElement ? element.innerText : (element?.textContent ?? '') }
     }
-    return { text: document.body.innerText }
+    return { text: document.body?.innerText ?? document.documentElement?.textContent ?? '' }
 }
 
 // 提取 HTML
@@ -1011,6 +1020,14 @@ export function findElements(
 }
 
 // ==================== Stealth 模式注入函数 ====================
+// Chrome 独立序列化每个注入函数，URL 检查须在函数自身执行
+
+export type StealthScriptResult = {
+    success: boolean
+    error?: string
+    stopped?: 'url_mismatch' | 'url_unavailable' | 'timeout'
+    actionExecuted?: boolean
+}
 
 // 模拟鼠标点击
 export function simulateMouseClick(
@@ -1019,8 +1036,27 @@ export function simulateMouseClick(
     button: string,
     clickCount = 1,
     refId?: string | null,
-    modifiers?: MouseEventInit
-): { success: boolean } {
+    modifiers?: MouseEventInit,
+    deadline?: number | null,
+    expectedUrl?: string,
+    expectedTopUrl?: string | null
+): StealthScriptResult {
+    try {
+        if (expectedUrl !== undefined && location.href !== expectedUrl) {
+            return { success: false, stopped: 'url_mismatch' }
+        }
+        if (expectedTopUrl != null) {
+            const topUrl = window.top?.location.href
+            if (topUrl !== expectedTopUrl) {
+                return { success: false, stopped: topUrl === undefined ? 'url_unavailable' : 'url_mismatch' }
+            }
+        }
+    } catch {
+        return { success: false, stopped: 'url_unavailable' }
+    }
+    if (deadline != null && Date.now() >= deadline) {
+        return { success: false, stopped: 'timeout' }
+    }
     // refId 优先：用 __mcpElementMap 直接解析目标元素，避开 elementFromPoint 在嵌套 iframe overlay
     // 下命中外层 IFRAME 的问题；解析失败 fallback 到 elementFromPoint
     let element: Element | null = null
@@ -1085,9 +1121,45 @@ export function simulateMouseClick(
 export async function simulateKeyboardType(
     text: string,
     delay: number,
-    deadline?: number
-): Promise<{ success: boolean; error?: string }> {
-    const expired = () => deadline !== undefined && Date.now() >= deadline
+    deadline?: number | null,
+    expectedUrl?: string,
+    expectedTopUrl?: string | null
+): Promise<StealthScriptResult> {
+    let firstCharacter = true
+    const stopReason = (): StealthScriptResult['stopped'] => {
+        try {
+            if (expectedUrl !== undefined && location.href !== expectedUrl) {
+                return 'url_mismatch'
+            }
+            if (expectedTopUrl != null) {
+                const topUrl = window.top?.location.href
+                if (topUrl !== expectedTopUrl) {
+                    return topUrl === undefined ? 'url_unavailable' : 'url_mismatch'
+                }
+            }
+        } catch {
+            return 'url_unavailable'
+        }
+        return deadline != null && Date.now() >= deadline ? 'timeout' : undefined
+    }
+    const interruption = (): StealthScriptResult | undefined => {
+        const stopped = stopReason()
+        if (stopped) {
+            return {
+                success: false,
+                error:
+                    stopped === 'timeout'
+                        ? 'input timeout during typing'
+                        : 'Page URL changed or could not be verified during typing',
+                stopped,
+                actionExecuted: !firstCharacter,
+            }
+        }
+    }
+    const pendingFailure = interruption()
+    if (pendingFailure) {
+        return pendingFailure
+    }
     const activeElement = globalThis.__mcpDomHelpers!.activeElement() as HTMLElement | null
 
     if (!activeElement) {
@@ -1117,19 +1189,20 @@ export async function simulateKeyboardType(
         }
     }
 
-    let firstCharacter = true
     for (const char of text.replace(/\r\n?/g, '\n')) {
-        if (expired()) {
-            return { success: false, error: 'input timeout during typing' }
+        const beforeDelay = interruption()
+        if (beforeDelay) {
+            return beforeDelay
         }
         // chrome.scripting.executeScript 支持异步函数，会 await 返回的 Promise
         // 首字符前不等待按键间隔
         if (delay > 0 && !firstCharacter) {
-            const remaining = deadline === undefined ? delay : Math.max(0, deadline - Date.now())
+            const remaining = deadline == null ? delay : Math.max(0, deadline - Date.now())
             await new Promise((r) => setTimeout(r, Math.min(delay, remaining)))
-        }
-        if (expired()) {
-            return { success: false, error: 'input timeout during typing' }
+            const afterDelay = interruption()
+            if (afterDelay) {
+                return afterDelay
+            }
         }
 
         const keyEventOptions = {
@@ -1175,8 +1248,9 @@ export async function simulateKeyboardType(
         firstCharacter = false
     }
 
-    if (expired()) {
-        return { success: false, error: 'input timeout during typing' }
+    const beforeChange = interruption()
+    if (beforeChange) {
+        return beforeChange
     }
     activeElement.dispatchEvent(new Event('change', { bubbles: true }))
 
@@ -1188,10 +1262,25 @@ export function simulateKeyEvent(
     key: string,
     type: string,
     modifiers: string[],
-    deadline?: number
-): { success: boolean } {
-    if (deadline !== undefined && Date.now() >= deadline) {
-        throw new Error('input timeout before event dispatch')
+    deadline?: number | null,
+    expectedUrl?: string,
+    expectedTopUrl?: string | null
+): StealthScriptResult {
+    try {
+        if (expectedUrl !== undefined && location.href !== expectedUrl) {
+            return { success: false, stopped: 'url_mismatch' }
+        }
+        if (expectedTopUrl != null) {
+            const topUrl = window.top?.location.href
+            if (topUrl !== expectedTopUrl) {
+                return { success: false, stopped: topUrl === undefined ? 'url_unavailable' : 'url_mismatch' }
+            }
+        }
+    } catch {
+        return { success: false, stopped: 'url_unavailable' }
+    }
+    if (deadline != null && Date.now() >= deadline) {
+        return { success: false, stopped: 'timeout' }
     }
     const activeElement = globalThis.__mcpDomHelpers!.activeElement() || document.body
 
@@ -1228,10 +1317,25 @@ export function simulateMouseEvent(
     y: number,
     button: string,
     deadline?: number | null,
-    modifiers?: MouseEventInit
-): { success: boolean } {
+    modifiers?: MouseEventInit,
+    expectedUrl?: string,
+    expectedTopUrl?: string | null
+): StealthScriptResult {
+    try {
+        if (expectedUrl !== undefined && location.href !== expectedUrl) {
+            return { success: false, stopped: 'url_mismatch' }
+        }
+        if (expectedTopUrl != null) {
+            const topUrl = window.top?.location.href
+            if (topUrl !== expectedTopUrl) {
+                return { success: false, stopped: topUrl === undefined ? 'url_unavailable' : 'url_mismatch' }
+            }
+        }
+    } catch {
+        return { success: false, stopped: 'url_unavailable' }
+    }
     if (deadline != null && Date.now() >= deadline) {
-        throw new Error('input timeout before mouse event dispatch')
+        return { success: false, stopped: 'timeout' }
     }
     const element = globalThis.__mcpDomHelpers!.deepElementFromPoint(x, y) || document.body
     // W3C 标准：button 字段 left=0/middle=1/right=2；buttons 位掩码 left=1/middle=4/right=2
@@ -1269,7 +1373,27 @@ export function simulateMouseEvent(
 }
 
 // 注入反检测脚本
-export function injectStealthScripts(): void {
+export function injectStealthScripts(
+    deadline?: number | null,
+    expectedUrl?: string,
+    expectedTopUrl?: string | null
+): StealthScriptResult {
+    try {
+        if (expectedUrl !== undefined && location.href !== expectedUrl) {
+            return { success: false, stopped: 'url_mismatch' }
+        }
+        if (expectedTopUrl != null) {
+            const topUrl = window.top?.location.href
+            if (topUrl !== expectedTopUrl) {
+                return { success: false, stopped: topUrl === undefined ? 'url_unavailable' : 'url_mismatch' }
+            }
+        }
+    } catch {
+        return { success: false, stopped: 'url_unavailable' }
+    }
+    if (deadline != null && Date.now() >= deadline) {
+        return { success: false, stopped: 'timeout' }
+    }
     // 覆盖 navigator.webdriver
     Object.defineProperty(navigator, 'webdriver', {
         get: () => undefined,
@@ -1382,6 +1506,7 @@ export function injectStealthScripts(): void {
     }
 
     console.log('[MCP Stealth] Anti-detection scripts injected')
+    return { success: true }
 }
 
 // ==================== Actionability 检查 ====================
