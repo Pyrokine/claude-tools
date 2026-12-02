@@ -1382,21 +1382,29 @@ test('atomic SFTP download keeps temporary files private and preserves ordinary 
             end() {},
         }
 
-        const pending = downloadFile('unused', '/remote/target.txt', localPath, undefined, sftp)
-        let temporaryPath
-        for (let attempt = 0; attempt < 100; ++attempt) {
-            temporaryPath = fs.readdirSync(directory).find((name) => name.startsWith(`.${entry.name}.mcp-tmp-`))
-            if (temporaryPath) {
-                break
-            }
-            await new Promise((resolve) => setImmediate(resolve))
+        const createWriteStream = fs.createWriteStream
+        const writeStreamMock = t.mock.method(fs, 'createWriteStream', (filename, options) => {
+            const stream = createWriteStream(filename, options)
+            stream.once('open', (fd) => {
+                try {
+                    assert.ok(path.basename(filename).startsWith(`.${entry.name}.mcp-tmp-`))
+                    assert.equal(fs.fstatSync(fd).mode & 0o7777, 0o600)
+                    remoteStream.push(payload)
+                    remoteStream.push(null)
+                } catch (error) {
+                    remoteStream.destroy(error)
+                }
+            })
+            return stream
+        })
+        syncBuiltinESMExports()
+        let result
+        try {
+            result = await downloadFile('unused', '/remote/target.txt', localPath, undefined, sftp, undefined, 5000)
+        } finally {
+            writeStreamMock.mock.restore()
+            syncBuiltinESMExports()
         }
-        assert.ok(temporaryPath, `temporary file was not created for ${entry.name}`)
-        assert.equal(fs.statSync(path.join(directory, temporaryPath)).mode & 0o7777, 0o600)
-
-        remoteStream.push(payload)
-        remoteStream.push(null)
-        const result = await pending
         assert.equal(result.success, true)
         assert.equal(fs.readFileSync(localPath).toString('utf8'), payload.toString())
         assert.equal(fs.statSync(localPath).mode & 0o7777, entry.expected)
