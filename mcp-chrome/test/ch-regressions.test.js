@@ -2622,7 +2622,20 @@ test('C31F9 Challenge preparation retains terminal errors and stops later reads'
                                     sleep: async () => assert.fail('A terminal preparation error must stop polling'),
                                 }
                             ),
-                        (error) => error === failure
+                        (error) => {
+                            if (source !== 'budget') {
+                                return error === failure;
+                            }
+                            assert.equal(error.cause, failure);
+                            assert.equal(error.code, 'TIMEOUT');
+                            assert.equal(getErrorSource(error), source);
+                            assert.equal(error.context.actionExecuted, false);
+                            assert.equal(error.context.actionStatus, 'not_started');
+                            assert.equal(error.context.verificationStatus, 'unavailable');
+                            assert.equal(error.context.challengeState, 'unverified');
+                            assert.equal(error.toJSON().autoRetry, false);
+                            return true;
+                        }
                     );
                     assert.deepEqual(
                         attempts,
@@ -2732,10 +2745,16 @@ test('CH-08 Challenge native inspection timeout preserves its original budget er
                 }
             ),
         (error) => {
-            assert.equal(error, failure);
+            assert.equal(error.cause, failure);
             assert.equal(error.code, 'TIMEOUT');
             assert.equal(getErrorSource(error), 'budget');
-            assert.deepEqual(error.context, { actionExecuted: 'unknown', actionStatus: 'unknown' });
+            assert.equal(error.context.actionExecuted, true);
+            assert.equal(error.context.actionStatus, 'completed');
+            assert.equal(error.context.verificationActionExecuted, 'unknown');
+            assert.equal(error.context.verificationActionStatus, 'unknown');
+            assert.equal(error.context.verificationStatus, 'unavailable');
+            assert.equal(error.context.challengeState, 'unverified');
+            assert.equal(error.toJSON().autoRetry, false);
             return true;
         }
     );

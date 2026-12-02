@@ -378,8 +378,17 @@ test('C31F9 title preparation errors stop input before any event', async (t) => 
                     const body = JSON.parse(response.content[0].text);
                     assert.equal(response.isError, true);
                     assert.equal(body.error.code, failure.code);
-                    assert.equal(body.error.message, failure.message);
-                    assert.equal(body.error.context.actionExecuted, 'unknown');
+                    if (source === 'budget') {
+                        assert.match(body.error.message, /页面状态检查超过请求期限/);
+                        assert.equal(body.error.context.verificationActionExecuted, 'unknown');
+                        assert.equal(body.error.context.verificationActionStatus, 'unknown');
+                        assert.equal(body.verificationStatus, 'unavailable');
+                        assert.equal(body.challengeState, 'unverified');
+                        assert.equal(body.autoRetry, false);
+                    } else {
+                        assert.equal(body.error.message, failure.message);
+                        assert.equal(body.error.context.actionExecuted, 'unknown');
+                    }
                     assert.equal(body.actionExecuted, false);
                     assert.equal(body.actionStatus, 'not_started');
                     assert.equal(body.failureStage, 'context');
@@ -430,16 +439,16 @@ test('C15 completed input reports a lost receipt only for the later Challenge in
             const body = JSON.parse(response.content[0].text);
             assert.equal(response.isError, true);
             assert.equal(body.error.code, failure.code);
-            assert.equal(body.error.message, failure.message);
-            assert.equal(body.error.context.actionStatus, undefined);
-            assert.deepEqual(body.error.context.auxiliaryAction, {
-                stage: 'challenge_inspection',
-                code: failure.code,
-                ...failure.context,
-            });
+            assert.match(body.error.message, /页面状态检查超过请求期限/);
+            assert.equal(body.error.context.actionStatus, 'completed');
+            assert.equal(body.error.context.verificationActionExecuted, 'unknown');
+            assert.equal(body.error.context.verificationActionStatus, 'unknown');
             assert.equal(body.actionExecuted, true);
             assert.equal(body.actionStatus, 'completed');
             assert.equal(body.verificationRequested, false);
+            assert.equal(body.verificationStatus, 'unavailable');
+            assert.equal(body.challengeState, 'unverified');
+            assert.equal(body.autoRetry, false);
             assert.equal(body.failureStage, 'challenge_inspection');
             assert.equal(body.pageContext.contextPhase, 'challenge_inspection');
             assert.equal(body.eventsExecuted, 2);
