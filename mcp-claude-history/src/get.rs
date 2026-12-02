@@ -2024,6 +2024,8 @@ mod tests {
 
         let root = env::temp_dir().join(format!("mcp-history-get-offset-test-{}", export_nonce()));
         fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
         let source = root.join("source.jsonl");
         let prefix = "a".repeat(256) + "\n";
         let contents = prefix.repeat(2048) + "first\nsecond";
