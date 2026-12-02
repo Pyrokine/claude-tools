@@ -13,12 +13,14 @@ Claude Code 的 MCP Server 和 Skill 工具集
 | [mcp-ssh]              | MCP Server | SSH 连接、命令执行和文件传输                       |
 | [skill-cc-session-fix] | Skill      | 诊断并修复 session JSONL 的 resume 失败与恢复错位  |
 | [skill-elenchus]       | Skill      | 按证据评审差异、完整快照和方案，独立分析有明确预算 |
+| [validation]           | 开发工具   | 本地与 CI 共用验收、正式发布前候选制品验证         |
 
 [mcp-claude-history]: ./mcp-claude-history
 [mcp-chrome]: ./mcp-chrome
 [mcp-ssh]: ./mcp-ssh
 [skill-cc-session-fix]: ./skill-cc-session-fix
 [skill-elenchus]: ./skill-elenchus
+[validation]: ./.github/scripts/README_zh.md
 
 ## 安装
 
@@ -56,11 +58,11 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 
 ## 子模块版本
 
-- mcp-claude-history 2.2.2：Windows 并发扫描与导出的私有权限、会话名称、大规模历史精确检索、来源目录分页、全文导出与精确来源恢复
+- mcp-claude-history 2.3.0：全文导出续读、有限行搜索及导出结果的安全写入
 
-- mcp-chrome 3.1.2：iframe 准备与执行共用期限、Windows PowerShell 兼容、本地文件上传、字段值保护、任务页面管理、Cloudflare 完成状态、open Shadow DOM 与嵌套 frame、对话框、原响应与下载收件、请求控制、限定范围的 HTTP 认证及 WebSocket/SSE 观察
+- mcp-chrome 3.1.3：备注保存前校验页面条件、管理读取沿用请求期限、修正独立 CSS 变换下的 CDP 截图裁剪
 
-- mcp-ssh 3.3.1：主机信任全过程期限与独立锁竞争预算、Windows PowerShell 兼容、解释器独立参数、传输进度、已有 OpenSSH master 复用、命令标准输入、传输限速、显式文件校验、目录筛选分页与 SFTP/输出修正
+- mcp-ssh 3.4.0：脚本标准输入、后台同步、按期限等待任务结束，以及 OpenSSH 复用连接的结构化预检结果
 
 - skill-elenchus 1.2.0：差异、完整快照和设计范围，证据分级与共享评审预算
 
@@ -107,8 +109,13 @@ Extension 将持续工作的页面跨步骤保留在同一可信组，独立活�
 `/elenchus mode=full .` 在没有 diff 时仍评审仓库快照，`mode=diff` 保留改动评审，`mode=design`
 用于方案判断，报告区分实际运行、源码支持与需要验证的条件，覆盖记录和共享审查预算见 [Elenchus](./skill-elenchus)
 
-[跨平台工作流](./.github/workflows/windows-tests.yml) 覆盖 Ubuntu、Windows 和 macOS，包含 Node.js 20.19.0、Rust
-1.88 及 Python 会话修复夹具，Release 和 npm 认证任务依赖同一次工作流提交的这些检查，自动门禁与各模块回归指导及当次发布授权共同使用
+本地环境与[跨平台工作流](./.github/workflows/windows-tests.yml)使用同一个[验收入口](./.github/scripts/README_zh.md)，精确工具版本由 [validation.json](./.github/validation.json) 统一维护
+profile 覆盖 Linux 常规、最低工具链、Windows 原生和 macOS 原生，先用 `--phase setup` 准备依赖，再对相同源码执行 `--phase verify`，本地 Linux 容器可在第二阶段断网验证
+结果记录实际工具、源码快照和各步骤状态；Windows 保留真实父环境继承，本地 headless CDP 使用独立 `CHROME_PATH`，各模块指导继续保留 agent 驱动的 MCP 和浏览器验收
+
+正式发布前，在已批准的 `main` SHA 上手动运行 [Release 工作流](./.github/workflows/release.yml)，传入 `expected_commit`
+候选运行完成跨平台检查、四个 History 目标构建和各原生成品的 `build-info`，通过后将归档保存在 Actions artifacts，此时不创建 Release
+release tag 消费同一 SHA 的成功候选制品，候选缺失、过期或身份不符时停止发布；源码改变后验证新候选，输入与执行条件未变的有效证据继续复用，命令与覆盖范围见[验收指导](./.github/scripts/README_zh.md)
 
 ## 格式化
 
@@ -191,7 +198,8 @@ gh workflow run npm-publish.yml \
 
 本机直接执行 `npm publish` 属于单独明确授权的操作，仍需本机 npm 鉴权
 
-正式发版前，完成各模块回归指导、包内容检查和当次发版授权，再仅开启已经批准发布的模块开关；
+正式发版前，完成本地验收、各模块回归和包内容检查，取得候选提交及远端操作的授权
+批准的提交到达 `main` 后，完成同一 SHA 的非发布 Release 候选运行，再开启已获授权的发布开关；任一发布开关为 `true` 时，npm 工作流检查该成功候选，两个开关均为 `false` 的既有 OIDC 验证可独立使用
 工作流发布已核对的 tarball，并验证 registry 的 `gitHead`、integrity 和 `latest`，不会创建仓库 tag 或 GitHub Release
 
 npm 发布及验证完成后再创建仓库 release tag；发布或 registry 验证失败时，先检查 registry 中的实际版本，再决定重试，

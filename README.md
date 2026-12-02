@@ -13,12 +13,14 @@ MCP servers and skills for Claude Code.
 | [mcp-ssh]              | MCP Server | SSH connections, command execution, and file transfers                        |
 | [skill-cc-session-fix] | Skill      | Diagnose and repair session JSONL files for resume failures and wrong anchors |
 | [skill-elenchus]       | Skill      | Evidence-led diff, snapshot and design review; bounded independent analysis   |
+| [validation]           | Dev tool   | Shared local/CI checks and pre-release candidate artifacts                    |
 
 [mcp-claude-history]: ./mcp-claude-history
 [mcp-chrome]: ./mcp-chrome
 [mcp-ssh]: ./mcp-ssh
 [skill-cc-session-fix]: ./skill-cc-session-fix
 [skill-elenchus]: ./skill-elenchus
+[validation]: ./.github/scripts
 
 ## Installation
 
@@ -56,17 +58,13 @@ Each subdirectory README includes source build instructions and client-specific 
 
 ## Module versions
 
-- mcp-claude-history 2.2.2: Private Windows output during concurrent scans and exports, session titles, exact
-  large-history search, paged source catalogs, full-content exports, and precise source recovery
+- mcp-claude-history 2.3.0: Resumable full-content exports, bounded line searches, and safer output publication
 
-- mcp-chrome 3.1.2: Shared iframe deadlines and Windows PowerShell compatibility, with local file uploads, hidden-field
-  value protection, middle-button events, focus-only editing commands, task page controls, Cloudflare completion checks,
-  open Shadow DOM and nested frames, browser dialogs, original response/download capture, request routing, scoped HTTP
-  authentication, and WebSocket/SSE observation
+- mcp-chrome 3.1.3: Page-condition checks before saving notes, deadline-bounded management reads, and accurate CDP
+  screenshot crops for independent CSS transforms
 
-- mcp-ssh 3.3.1: Deadline-bounded host trust and Windows PowerShell compatibility, with interpreter arguments, transfer
-  progress, OpenSSH master reuse, command stdin, transfer bandwidth limits, explicit file verification, filtered
-  directory pages, and SFTP/output corrections
+- mcp-ssh 3.4.0: Script stdin, background sync, bounded waits for operation completion, and structured preflight
+  results for reused OpenSSH connections
 
 - skill-elenchus 1.2.0: Diff, snapshot and design scopes, evidence levels, and shared review budgets
 
@@ -123,10 +121,20 @@ See the module READMEs for parameter contracts and migration examples.
 and `mode=design` assesses a proposal. Reports distinguish runtime evidence, source support and conditions needing
 validation. See [Elenchus](./skill-elenchus) for coverage records and shared review budgets.
 
-The [cross-platform workflow](./.github/workflows/windows-tests.yml) checks Ubuntu, Windows and macOS, including Node.js
-20.19.0, Rust 1.88 and the Python session-repair fixtures. Release and npm authentication jobs require these checks for
-the same workflow commit. This automated gate complements the module regression guides and current release
-authorization.
+Local environments and the [cross-platform workflow](./.github/workflows/windows-tests.yml) use the same
+[validation entry point](./.github/scripts) and exact toolchain profiles in [validation.json](./.github/validation.json).
+The profiles cover current Ubuntu, the minimum supported Linux toolchain, native Windows and native macOS. Prepare
+dependencies with `--phase setup`, then validate the same source with `--phase verify`; local Linux containers can run
+this second phase without network access. Results identify the actual tools, source snapshot and each executed step.
+Keep native Windows parent environment inheritance intact, and use a dedicated `CHROME_PATH` for local headless CDP
+coverage. Module regression guides retain their agent-driven MCP and browser requirements.
+
+Before publishing, run the [Release workflow](./.github/workflows/release.yml) manually on the approved `main` SHA with
+`expected_commit`. This candidate run performs the cross-platform checks, builds all four History targets, executes
+each native binary's `build-info`, and retains the checked archives as Actions artifacts without creating a Release.
+The release tag consumes successful artifacts for that exact SHA. Missing, expired or mismatched candidate artifacts
+stop publication. Changed source requires validation of the new candidate; reuse unaffected evidence under unchanged
+inputs and execution conditions. See the [validation guide](./.github/scripts) for commands and result scope.
 
 ## Formatting
 
@@ -216,8 +224,11 @@ gh workflow run npm-publish.yml \
 Publishing directly with a local `npm publish` is a separate operation requiring explicit authorization and local npm
 authentication.
 
-For a release, complete the module regression guides, package review, and the current release authorization first. Then
-enable only the publishing switches for the approved packages. The workflow publishes the checked tarballs, verifies
+For a release, complete local validation, the module regression guides and package review, then obtain authorization
+for the candidate commit and remote operations. After the approved commit is on `main`, complete its non-publishing
+Release candidate run before enabling a publishing switch. The npm workflow requires a successful candidate for the
+same SHA when either publishing switch is enabled; the existing two-false OIDC validation remains available on its own.
+Enable only the publishing switches for the approved packages. The workflow publishes the checked tarballs, verifies
 registry `gitHead`, integrity, and `latest`, and does not create a repository tag or GitHub Release. Create the
 repository release tag only after npm publishing and its verification have completed. If publishing or registry
 verification fails, inspect the existing registry version before retrying; a failed workflow does not prove that nothing

@@ -1,5 +1,97 @@
 # Changelog
 
+## v1.21.0 - 2026-12-02
+
+## Versions
+
+- mcp-claude-history: 2.2.2 → 2.3.0
+- mcp-chrome Server and Extension: 3.1.2 → 3.1.3
+- mcp-ssh: 3.3.1 → 3.4.0
+- skill-elenchus: 1.2.0
+
+## What's Changed
+
+### mcp-claude-history
+
+- feat: Resume full-content exports with a snapshot from the preceding result and optionally stop searching at the last requested line
+- fix: Preserve source identity, token counts, and header boundaries across lookup, export, and redaction
+- fix: Keep interrupted exports recoverable and protect existing output directories
+- fix: Resolve a fixed drive path and a localhost UNC alias to the same History project on Windows
+
+### mcp-chrome
+
+- fix: Recheck the bound page before saving conditional notes and ordinary-read grants. Keep management reads within the request deadline
+- fix: Match native CDP screenshot crops for independent CSS transforms, `will-change`, and identity rotations
+- fix: Preserve the completed action and report page script errors separately when post-condition verification fails
+- fix: Keep navigation or script completion when a subsequent read-only page inspection reaches the deadline
+- fix: Record that an Extension iframe script ran when Chrome rejects serialization of its result
+- fix: Keep unmatched records and in-flight requests when clearing network logs by URL
+- fix: Wait for the Windows Chrome process to exit and report its actual result
+- fix: Save private Windows output without requiring audit privileges
+- fix: Report failures before Extension page creation as not started
+- fix: Wait within the supplied timeout for targets in CDP HTML extraction with images
+- fix: Keep same-name cookies outside the selected partition when deleting or clearing cookies in Extension
+
+### mcp-ssh
+
+- feat: Accept script stdin, start directory sync in the background, wait for operations to finish within a limit, and allow rsync to use destination ownership rules
+- fix: Distinguish rsync preflight timeout, missing rsync, and cancellation while preserving the existing OpenSSH master connection
+- fix: Keep Windows OpenSSH script preparation, ACL checks, and filename preflight within the default shell's command-line limit
+- fix: Preserve arguments and exit status when a Windows script uses a different interpreter from its connection shell
+- fix: Track actual SFTP bytes and completed files across concurrent transfers, with separate timings for preflight, transfer metadata, and verification
+
+### Repository validation
+
+- chore: Use the same profile definitions and validation commands locally and in CI
+- chore: Verify native History artifacts before publication and publish them from the successful candidate for the same commit
+
+---
+
+## 版本
+
+- mcp-claude-history：2.2.2 → 2.3.0
+- mcp-chrome Server 和 Extension：3.1.2 → 3.1.3
+- mcp-ssh：3.3.1 → 3.4.0
+- skill-elenchus：1.2.0
+
+## 更新内容
+
+### mcp-claude-history
+
+- feat: 使用上次结果的快照继续全文导出，可将搜索限制在指定的最后一行
+- fix: 读取、导出和脱敏时保留来源身份、标准 token 计数及 header 边界
+- fix: 支持恢复中断的导出，并保护现有输出目录
+- fix: Windows 下固定盘符和本机 UNC 别名可匹配同一 History 项目
+
+### mcp-chrome
+
+- fix: 保存条件式备注和普通只读授权前再次核对绑定的页面，管理读取遵守请求期限
+- fix: CDP 截图按浏览器实际规则处理独立 CSS 变换、`will-change` 及不改变几何的旋转
+- fix: 后置验证失败时保留已完成的动作状态，单独返回页面脚本错误
+- fix: 后续只读页面检查到期时，保留导航或脚本已完成的状态
+- fix: Chrome 拒绝序列化 Extension iframe 脚本结果时，保留脚本已执行的事实
+- fix: 按 URL 清除网络日志时保留未匹配的记录和在途请求
+- fix: Windows 启动脚本等待 Chrome 实际退出，并报告退出结果
+- fix: Windows 保存私有输出无需审计权限
+- fix: Extension 新建页在创建前失败时报告未开始
+- fix: CDP 提取带图片的 HTML 时，在指定超时内等待目标元素
+- fix: Extension 按分区删除或清除 Cookie 时，保留所选分区以外的同名 Cookie
+
+### mcp-ssh
+
+- feat: 支持脚本标准输入、后台同步、按期限等待任务终态，以及让 rsync 使用目标端的属主和属组规则
+- fix: 区分 rsync 预检超时、缺少 rsync 和主动取消，保留原 OpenSSH master 连接
+- fix: 修复 Windows OpenSSH 默认 shell 的命令行长度限制导致的脚本准备、ACL 校验和名称预检失败
+- fix: Windows 脚本解释器与连接 shell 不同时，保留脚本参数与实际退出状态
+- fix: 并发 SFTP 按实际字节与完成文件计数，分别记录预检、传输后元信息和校验耗时
+
+### 仓库验收
+
+- chore: 本地与 CI 共用验收环境配置和执行入口
+- chore: 发布前验证 History 各目标的原生制品，发布时复用同一提交的成功候选
+
+**Full Changelog**: https://github.com/Pyrokine/claude-tools/compare/v1.20.2...v1.21.0
+
 ## v1.20.2 - 2026-11-21
 
 ## Versions
