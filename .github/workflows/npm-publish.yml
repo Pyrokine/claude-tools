@@ -32,7 +32,7 @@ env:
 jobs:
     build:
         name: 构建 ${{ matrix.module }}
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-26.04
         timeout-minutes: 20
         strategy:
             fail-fast: false
@@ -59,31 +59,18 @@ jobs:
                   [[ "$(git rev-parse HEAD)" == "$EXPECTED_COMMIT" ]]
                   [[ -d .git ]]
 
+            - name: Read trusted npm build toolchain
+              id: toolchain
+              run: node -p "'node=' + JSON.parse(require('node:fs').readFileSync('.github/validation.json', 'utf8')).npmBuild.node" >> "$GITHUB_OUTPUT"
+
             - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
-                  node-version: 24
+                  node-version: ${{ steps.toolchain.outputs.node }}
 
-            - name: 安装模块依赖
-              working-directory: ${{ matrix.module }}
-              run: npm ci --include=optional
-
-            - name: 安装 Chrome Extension 依赖
-              if: matrix.module == 'mcp-chrome'
-              working-directory: mcp-chrome/extension
-              run: npm ci --include=optional
-
-            - name: 测试模块
-              working-directory: ${{ matrix.module }}
-              run: npm test
-
-            - name: 构建并测试 Chrome Extension
-              if: matrix.module == 'mcp-chrome'
-              working-directory: mcp-chrome/extension
-              run: npm run build && npm test && npm run lint:css
-
-            - name: 检查模块代码
-              working-directory: ${{ matrix.module }}
-              run: npm run lint
+            - name: 通过共用入口安装、测试和检查模块
+              env:
+                  RESULT_FILE: ${{ runner.temp }}/npm-validation-${{ matrix.module }}.json
+              run: node .github/scripts/validate.mjs --module "$MODULE" --expected-commit "$EXPECTED_COMMIT" --output "$RESULT_FILE"
 
             - name: 打包并记录发布物身份
               env:
@@ -160,13 +147,33 @@ jobs:
     verify:
         needs: build
         uses: ./.github/workflows/windows-tests.yml
+        with:
+            expected_commit: ${{ inputs.expected_commit }}
         permissions:
             contents: read
 
+    candidate:
+        name: 实际发布前核对成功候选
+        runs-on: ubuntu-26.04
+        permissions:
+            contents: read
+            actions: read
+        steps:
+            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: 核对同 SHA、同 workflow 的成功候选与完整制品
+              if: inputs.publish_chrome || inputs.publish_ssh
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: node .github/scripts/history-artifacts.mjs candidate --expected-commit "$EXPECTED_COMMIT"
+
     authenticate:
         name: 验证或发布 ${{ matrix.module }}
-        needs: [build, verify]
-        runs-on: ubuntu-latest
+        needs: [build, verify, candidate]
+        runs-on: ubuntu-26.04
         timeout-minutes: 15
         environment: npm-publish
         permissions:
@@ -199,9 +206,13 @@ jobs:
                   [[ "$(git rev-parse HEAD)" == "$EXPECTED_COMMIT" ]]
                   [[ -d .git ]]
 
+            - name: Read trusted npm build toolchain
+              id: toolchain
+              run: node -p "'node=' + JSON.parse(require('node:fs').readFileSync('.github/validation.json', 'utf8')).npmBuild.node" >> "$GITHUB_OUTPUT"
+
             - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
-                  node-version: 24
+                  node-version: ${{ steps.toolchain.outputs.node }}
 
             - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
               with:

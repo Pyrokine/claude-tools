@@ -1,0 +1,131 @@
+ARG UBUNTU_IMAGE
+FROM ${UBUNTU_IMAGE}
+
+ARG PROFILE
+ARG NODE_VERSION
+ARG NPM_VERSION
+ARG RUST_VERSION
+ARG PYTHON_VERSION
+ARG VALIDATION_UID=1000
+ARG VALIDATION_GID=1000
+ARG MAKE_JOBS=6
+
+LABEL io.claude-tools.validation="linux" \
+    io.claude-tools.validation.profile="${PROFILE}" \
+    io.claude-tools.validation.node="${NODE_VERSION}" \
+    io.claude-tools.validation.npm="${NPM_VERSION}" \
+    io.claude-tools.validation.rust="${RUST_VERSION}" \
+    io.claude-tools.validation.python="${PYTHON_VERSION}"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/opt/node/bin:/opt/rust/bin:/opt/python/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    HOME="/home/validator" \
+    CARGO_HOME="/home/validator/.cargo" \
+    RUSTUP_HOME="/home/validator/.rustup" \
+    CHROME_PATH="/opt/google/chrome/chrome" \
+    LANG="C.UTF-8" \
+    LC_ALL="C.UTF-8"
+
+WORKDIR /opt
+
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash build-essential ca-certificates curl git gnupg \
+        openssh-client openssh-server rsync strace procps musl-tools \
+        xz-utils pkg-config libssl-dev zlib1g-dev libbz2-dev \
+        libreadline-dev libsqlite3-dev libffi-dev liblzma-dev \
+        libncurses-dev libgdbm-dev libexpat1-dev uuid-dev tk-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    download="$(mktemp -d /opt/node-download.XXXXXX)"; \
+    archive="node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    curl --fail --show-error --silent --location --connect-timeout 30 --max-time 600 \
+        "https://nodejs.org/dist/v${NODE_VERSION}/${archive}" -o "${download}/${archive}"; \
+    curl --fail --show-error --silent --location --connect-timeout 30 --max-time 120 \
+        "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" -o "${download}/SHASUMS256.txt"; \
+    expected="$(grep -F "  ${archive}" "${download}/SHASUMS256.txt" | cut -d ' ' -f 1)"; \
+    test "${#expected}" = 64; \
+    printf '%s  %s\n' "$expected" "${download}/${archive}" | sha256sum --check -; \
+    mkdir /opt/node; \
+    tar -xJf "${download}/${archive}" -C /opt/node --strip-components=1; \
+    test "$(node --version)" = "v${NODE_VERSION}"; \
+    test "$(npm --version)" = "${NPM_VERSION}"; \
+    rm -rf "$download"
+
+RUN set -eu; \
+    for component in rust rust-std; do \
+        download="$(mktemp -d /opt/rust-download.XXXXXX)"; \
+        source="$(mktemp -d /opt/rust-source.XXXXXX)"; \
+        target=x86_64-unknown-linux-gnu; \
+        if [ "$component" = rust-std ]; then target=x86_64-unknown-linux-musl; fi; \
+        archive="${component}-${RUST_VERSION}-${target}.tar.xz"; \
+        curl --fail --show-error --silent --location --connect-timeout 30 --max-time 1200 \
+            "https://static.rust-lang.org/dist/${archive}" -o "${download}/${archive}"; \
+        curl --fail --show-error --silent --location --connect-timeout 30 --max-time 120 \
+            "https://static.rust-lang.org/dist/${archive}.sha256" -o "${download}/checksum"; \
+        expected="$(cut -d ' ' -f 1 "${download}/checksum")"; \
+        test "${#expected}" = 64; \
+        printf '%s  %s\n' "$expected" "${download}/${archive}" | sha256sum --check -; \
+        tar -xJf "${download}/${archive}" -C "$source" --strip-components=1; \
+        "$source/install.sh" --prefix=/opt/rust --disable-ldconfig --without=rust-docs; \
+        rm -rf "$download" "$source"; \
+    done; \
+    rustc --version; cargo --version; cargo clippy --version; cargo fmt --version
+
+# 从官方 HTTPS 地址取得 Python 源码，安装后检查实际版本
+RUN set -eu; \
+    download="$(mktemp -d /opt/python-download.XXXXXX)"; \
+    source="$(mktemp -d /opt/python-source.XXXXXX)"; \
+    build="$(mktemp -d /opt/python-build.XXXXXX)"; \
+    curl --fail --show-error --silent --location --connect-timeout 30 --max-time 600 \
+        "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz" \
+        -o "${download}/python.tar.xz"; \
+    tar -xJf "${download}/python.tar.xz" -C "$source" --strip-components=1; \
+    cd "$build"; \
+    "$source/configure" --prefix=/opt/python --with-ensurepip=install; \
+    make -j "$MAKE_JOBS"; \
+    make install; \
+    cd /opt; \
+    ln -s python3 /opt/python/bin/python; \
+    test "$(python --version)" = "Python ${PYTHON_VERSION}"; \
+    python -I -c 'import bz2, ctypes, curses, dbm.gnu, hashlib, lzma, readline, sqlite3, ssl, tkinter, uuid, zlib'; \
+    rm -rf "$download" "$source" "$build"
+
+RUN set -eu; \
+    download="$(mktemp -d /opt/chrome-download.XXXXXX)"; \
+    curl --fail --show-error --silent --location --connect-timeout 30 --max-time 120 \
+        https://dl.google.com/linux/linux_signing_key.pub -o "${download}/signing-key.pub"; \
+    gpg --batch --dearmor --output /usr/share/keyrings/validation-google-chrome.gpg "${download}/signing-key.pub"; \
+    printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/validation-google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
+        > /etc/apt/sources.list.d/validation-google-chrome.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends google-chrome-stable; \
+    "$CHROME_PATH" --version; \
+    rm -rf "$download" /var/lib/apt/lists/*
+
+RUN set -eu; \
+    if getent passwd "$VALIDATION_UID" >/dev/null; then \
+        userdel "$(getent passwd "$VALIDATION_UID" | cut -d : -f 1)"; \
+    fi; \
+    if getent group "$VALIDATION_GID" >/dev/null; then \
+        groupmod --new-name validator "$(getent group "$VALIDATION_GID" | cut -d : -f 1)"; \
+    else \
+        groupadd --gid "$VALIDATION_GID" validator; \
+    fi; \
+    useradd --uid "$VALIDATION_UID" --gid "$VALIDATION_GID" --create-home --home-dir /home/validator --shell /bin/bash validator; \
+    passwd --delete validator; \
+    mkdir -p /run/sshd /work/source /work/target /work/results /cache/npm; \
+    chmod 755 /run/sshd; \
+    chown validator:validator /work/source /work/target /work/results /cache/npm; \
+    mkdir -p /opt/validation; \
+    node --input-type=module -e 'import fs from "node:fs"; import {execFileSync as run} from "node:child_process"; const commands = {node: ["node", ["--version"]], npm: ["npm", ["--version"]], rust: ["rustc", ["--version"]], cargo: ["cargo", ["--version"]], python: ["python", ["--version"]], chrome: [process.env.CHROME_PATH, ["--version"]]}; const versions = Object.fromEntries(Object.entries(commands).map(([key, [command, args]]) => [key, run(command, args, {encoding: "utf8"}).trim()])); fs.writeFileSync("/opt/validation/toolchain.json", JSON.stringify({os: fs.readFileSync("/etc/os-release", "utf8"), versions}, null, 2) + "\n")'
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+USER validator
+WORKDIR /work/source
+CMD ["bash"]

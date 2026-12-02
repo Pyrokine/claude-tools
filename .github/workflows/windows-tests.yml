@@ -3,41 +3,64 @@ name: Cross-platform tests
 on:
     pull_request:
     workflow_dispatch:
+        inputs:
+            expected_commit:
+                description: Expected full commit SHA, defaults to this event's SHA
+                required: false
+                type: string
     workflow_call:
+        inputs:
+            expected_commit:
+                description: Expected full commit SHA, defaults to the caller's SHA
+                required: false
+                type: string
 
 permissions:
     contents: read
 
+env:
+    EXPECTED_COMMIT: ${{ inputs.expected_commit || github.sha }}
+
 jobs:
+    plan:
+        runs-on: ubuntu-26.04
+        outputs:
+            matrix: ${{ steps.matrix.outputs.matrix }}
+        steps:
+            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Read validation matrix for this candidate
+              id: matrix
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+                  [[ "$EXPECTED_COMMIT" == "$GITHUB_SHA" ]]
+                  [[ "$(git rev-parse HEAD)" == "$EXPECTED_COMMIT" ]]
+                  [[ -d .git ]]
+                  [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+                  echo "matrix=$(node .github/scripts/validate.mjs --matrix tests)" >> "$GITHUB_OUTPUT"
+
     test:
+        needs: plan
+        name: Validate ${{ matrix.id }}
         strategy:
             fail-fast: false
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      node: '22'
-                      rust: stable
-                      python: '3.12'
-                    - os: windows-latest
-                      node: '22'
-                      rust: stable
-                      python: '3.12'
-                    - os: macos-latest
-                      node: '22'
-                      rust: stable
-                      python: '3.12'
-                    - os: ubuntu-22.04
-                      node: '20.19.0'
-                      rust: '1.88.0'
-                      python: '3.8'
+            matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
         runs-on: ${{ matrix.os }}
         defaults:
             run:
                 shell: bash
+        env:
+            VALIDATION_PROFILE: ${{ matrix.id }}
 
         steps:
             - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
               with:
+                  ref: ${{ github.sha }}
                   persist-credentials: false
 
             - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -54,78 +77,65 @@ jobs:
               with:
                   python-version: ${{ matrix.python }}
 
-            - name: Test session repair scripts
-              run: python skill-cc-session-fix/scripts/test_session_fix.py
-
-            - name: Test Elenchus contracts
-              run: node --test skill-elenchus/examples/contract.test.mjs
-
-            - name: Check source line endings
-              run: |
-                  node -e 'const fs = require("node:fs"); const cp = require("node:child_process"); const files = cp.execFileSync("git", ["ls-files", "-z"]).toString().split("\0").filter(Boolean).filter((file) => /\.(?:sh|bash|ps1|psm1|rs|ts|tsx|js|mjs|cjs|yml|yaml)$/.test(file)); const bad = files.filter((file) => fs.readFileSync(file).includes(13)); if (bad.length) { console.error("Non-LF source files:\n" + bad.join("\n")); process.exitCode = 1; }'
-
             - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
               with:
                   toolchain: ${{ matrix.rust }}
                   components: clippy, rustfmt
 
-            - name: Test and lint History
-              working-directory: mcp-claude-history
+            - name: Prepare native Linux OpenSSH and CDP tests
+              if: runner.os == 'Linux'
               run: |
-                  cargo fmt --check
-                  cargo test --locked
-                  cargo clippy --locked -- -W clippy::all
-                  cargo build --release --locked
-                  cargo package --locked --allow-dirty --list
-                  cargo package --locked --allow-dirty --no-verify
-              shell: bash
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends openssh-client openssh-server rsync strace
+                  test "$(id -u)" -ne 0
+                  test -w "$(getent passwd "$(id -u)" | cut -d: -f6)"
+                  test -x /usr/sbin/sshd
+                  ssh -V
+                  rsync --version
+                  strace --version
+                  chrome=$(command -v google-chrome)
+                  "$chrome" --version
+                  printf 'CHROME_PATH=%s\n' "$chrome" >> "$GITHUB_ENV"
 
-            - name: Test native PowerShell History exports
+            - name: Run shared candidate validation
+              if: runner.os != 'Windows'
+              run: |
+                  node .github/scripts/validate.mjs \
+                    --profile "$VALIDATION_PROFILE" \
+                    --expected-commit "$EXPECTED_COMMIT" \
+                    --output "$RUNNER_TEMP/validation-$VALIDATION_PROFILE.json"
+
+            - name: Run shared validation under PowerShell 7 and Git Bash
               if: runner.os == 'Windows'
-              working-directory: mcp-claude-history
               shell: pwsh
+              env:
+                  MSYS2_ENV_CONV_EXCL: PSModulePath
               run: |
-                  cargo test --locked utils::tests::windows_private -- --nocapture
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                  cargo test --locked get::tests::
+                  $bash = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+                  if (!(Test-Path -LiteralPath $bash -PathType Leaf)) { throw 'Git Bash executable not found' }
+                  $chrome = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+                      Where-Object { $_ } |
+                      ForEach-Object { Join-Path $_ 'Google\Chrome\Application\chrome.exe' } |
+                      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                      Select-Object -First 1
+                  if (!$chrome) { throw 'Chrome executable not found' }
+                  $env:CHROME_PATH = $chrome
+                  $env:PATH = "$(Split-Path -Parent $bash);$env:PATH"
+                  & $bash --noprofile --norc -e -o pipefail -c '
+                      node .github/scripts/validate.mjs \
+                        --profile "$VALIDATION_PROFILE" \
+                        --expected-commit "$EXPECTED_COMMIT" \
+                        --output "$RUNNER_TEMP/validation-$VALIDATION_PROFILE.json"
+                  '
+                  exit $LASTEXITCODE
 
-            - name: Install Chrome packages
-              run: npm ci
-              working-directory: mcp-chrome
-
-            - name: Install Chrome extension packages
-              run: npm ci
-              working-directory: mcp-chrome/extension
-
-            - name: Test Chrome server
-              run: npm test
-              working-directory: mcp-chrome
-
-            - name: Build and test Chrome extension
-              run: npm run build && npm test && npm run lint:css
-              working-directory: mcp-chrome/extension
-
-            - name: Lint Chrome
-              run: npm run lint
-              working-directory: mcp-chrome
-
-            - name: Check Chrome package files
-              run: |
-                  node -e 'const fs = require("node:fs"); const cp = require("node:child_process"); const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")); const [pack] = JSON.parse(cp.execSync("npm pack --json --dry-run --ignore-scripts", { encoding: "utf8" })); const paths = new Set(pack.files.map((file) => file.path)); if (pack.name !== pkg.name || pack.version !== pkg.version || !paths.has("dist/index.js") || !paths.has("extension/dist/manifest.json") || !paths.has("scripts/start-chrome.ps1")) { console.error("Chrome package lacks build output or Windows launcher, or has mismatched metadata"); process.exitCode = 1; }'
-              working-directory: mcp-chrome
-
-            - name: Install SSH packages
-              run: npm ci
-              working-directory: mcp-ssh
-
-            - name: Check repository formatting and formatter/linter consistency
-              run: npm ci && npm run format:check && npm run test:format
-
-            - name: Test and lint SSH
-              run: npm test && npm run lint
-              working-directory: mcp-ssh
-
-            - name: Check SSH package files
-              run: |
-                  node -e 'const fs = require("node:fs"); const cp = require("node:child_process"); const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")); const [pack] = JSON.parse(cp.execSync("npm pack --json --dry-run --ignore-scripts", { encoding: "utf8" })); const paths = new Set(pack.files.map((file) => file.path)); if (pack.name !== pkg.name || pack.version !== pkg.version || !paths.has("dist/index.js")) { console.error("SSH package lacks build output or has mismatched metadata"); process.exitCode = 1; }'
-              working-directory: mcp-ssh
+            - name: Preserve validation result and step logs
+              if: always()
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: validation-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/validation-${{ matrix.id }}.json
+                      ${{ runner.temp }}/validation-${{ matrix.id }}.json.logs/
+                  if-no-files-found: warn
+                  retention-days: 7

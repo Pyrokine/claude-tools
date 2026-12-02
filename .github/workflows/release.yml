@@ -1,113 +1,190 @@
 name: Release
 
 on:
+    workflow_dispatch:
+        inputs:
+            expected_commit:
+                description: 已批准的 main 分支完整 commit SHA，仅验收和构建，不发布
+                required: true
+                type: string
     push:
         tags:
             - 'v*'
 
 permissions:
     contents: read
+    actions: read
 
 jobs:
+    plan:
+        if: github.event_name == 'workflow_dispatch'
+        runs-on: ubuntu-26.04
+        outputs:
+            matrix: ${{ steps.plan.outputs.matrix }}
+            commit: ${{ steps.plan.outputs.commit }}
+        steps:
+            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Check approved candidate and read shared build matrix
+              id: plan
+              env:
+                  EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+              run: |
+                  node .github/scripts/history-artifacts.mjs prepare --expected-commit "$EXPECTED_COMMIT"
+                  printf 'matrix=%s\n' "$(node .github/scripts/validate.mjs --matrix history)" >> "$GITHUB_OUTPUT"
+                  printf 'commit=%s\n' "$EXPECTED_COMMIT" >> "$GITHUB_OUTPUT"
+
     verify:
+        needs: plan
         uses: ./.github/workflows/windows-tests.yml
+        with:
+            expected_commit: ${{ needs.plan.outputs.commit }}
         permissions:
             contents: read
 
     build:
+        needs: plan
         strategy:
-            matrix:
-                include:
-                    - os: ubuntu-latest
-                      target: x86_64-unknown-linux-musl
-                      platform: linux-x86_64
-                      artifact: mcp-claude-history
-                    - os: macos-latest
-                      target: x86_64-apple-darwin
-                      platform: macos-x86_64
-                      artifact: mcp-claude-history
-                    - os: macos-latest
-                      target: aarch64-apple-darwin
-                      platform: macos-aarch64
-                      artifact: mcp-claude-history
-                    - os: windows-latest
-                      target: x86_64-pc-windows-msvc
-                      platform: windows-x86_64
-                      artifact: mcp-claude-history.exe
-
+            fail-fast: false
+            matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
         runs-on: ${{ matrix.os }}
+        defaults:
+            run:
+                shell: bash
+        env:
+            EXPECTED_COMMIT: ${{ needs.plan.outputs.commit }}
+            HISTORY_TARGET: ${{ matrix.target }}
 
         steps:
             - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
               with:
+                  ref: ${{ needs.plan.outputs.commit }}
                   persist-credentials: false
 
-            - name: Install Rust toolchain
+            - name: Install fixed native Rust toolchain
               uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
               with:
+                  toolchain: ${{ matrix.rust }}
                   targets: ${{ matrix.target }}
 
             - name: Install musl-tools (Linux)
               if: matrix.target == 'x86_64-unknown-linux-musl'
               run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-            - name: Set build identity
-              shell: bash
-              run: |
-                  echo "MCP_HISTORY_BUILD_COMMIT=${GITHUB_SHA}" >> "$GITHUB_ENV"
-                  commit_epoch=$(git show -s --format=%ct "$GITHUB_SHA")
-                  echo "MCP_HISTORY_BUILD_TIMESTAMP=$(date -u -d "@$commit_epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$commit_epoch" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-                  echo "MCP_HISTORY_BUILD_DIRTY=false" >> "$GITHUB_ENV"
+            - name: Check clean source, native runner and build identity
+              run: node .github/scripts/history-artifacts.mjs prepare --expected-commit "$EXPECTED_COMMIT" --target "$HISTORY_TARGET"
 
             - name: Test Windows export transactions
               if: matrix.target == 'x86_64-pc-windows-msvc'
               working-directory: mcp-claude-history
               run: 'cargo test --locked get::tests::'
 
-            - name: Build
+            - name: Build native release binary
               working-directory: mcp-claude-history
-              run: cargo build --release --locked --target ${{ matrix.target }}
+              run: cargo build --release --locked --target "$HISTORY_TARGET"
 
-            - name: Prepare artifact
-              shell: bash
-              run: |
-                  mkdir -p dist
-                  cp mcp-claude-history/target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/
-                  cd dist
-                  if [[ "${{ matrix.target }}" == *"windows"* ]]; then
-                    7z a ../mcp-claude-history-${{ matrix.target }}.zip ${{ matrix.artifact }}
-                    cp ../mcp-claude-history-${{ matrix.target }}.zip ../mcp-claude-history-${{ matrix.platform }}.zip
-                  else
-                    tar czf ../mcp-claude-history-${{ matrix.target }}.tar.gz ${{ matrix.artifact }}
-                    cp ../mcp-claude-history-${{ matrix.target }}.tar.gz ../mcp-claude-history-${{ matrix.platform }}.tar.gz
-                  fi
+            - name: Run native build-info and prepare identical archive aliases
+              env:
+                  PACKAGE_DIR: ${{ runner.temp }}/history-package
+              run: node .github/scripts/history-artifacts.mjs package --expected-commit "$EXPECTED_COMMIT" --target "$HISTORY_TARGET" --output "$PACKAGE_DIR"
 
-            - name: Upload artifact
+            - name: Upload immutable target artifact for this attempt
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
-                  name: mcp-claude-history-${{ matrix.target }}
-                  path: |
-                      mcp-claude-history-${{ matrix.target }}.*
-                      mcp-claude-history-${{ matrix.platform }}.*
+                  name: mcp-claude-history-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/history-package/*
+                  if-no-files-found: error
+                  retention-days: 30
+
+    receipt:
+        needs: [plan, verify, build]
+        runs-on: ubuntu-26.04
+        steps:
+            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+              with:
+                  ref: ${{ needs.plan.outputs.commit }}
+                  persist-credentials: false
+
+            - name: Bind all successful checks and native artifacts to the precise attempt
+              env:
+                  EXPECTED_COMMIT: ${{ needs.plan.outputs.commit }}
+                  GH_TOKEN: ${{ github.token }}
+                  RECEIPT_FILE: ${{ runner.temp }}/receipt.json
+              run: node .github/scripts/history-artifacts.mjs collect --expected-commit "$EXPECTED_COMMIT" --output "$RECEIPT_FILE"
+
+            - name: Upload candidate receipt without publishing
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: history-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/receipt.json
+                  if-no-files-found: error
+                  retention-days: 30
+
+    resolve:
+        if: github.event_name == 'push'
+        runs-on: ubuntu-26.04
+        outputs:
+            commit: ${{ steps.tag.outputs.commit }}
+            artifact_id: ${{ steps.assets.outputs.artifact-id }}
+            receipt_sha256: ${{ steps.candidate.outputs.receipt_sha256 }}
+        steps:
+            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+              with:
+                  ref: ${{ github.sha }}
+                  persist-credentials: false
+
+            - name: Verify the current tag points to the event commit
+              id: tag
+              run: node .github/scripts/history-artifacts.mjs tag
+
+            - name: Verify successful same-SHA candidate and download only pinned artifact IDs
+              id: candidate
+              env:
+                  EXPECTED_COMMIT: ${{ steps.tag.outputs.commit }}
+                  GH_TOKEN: ${{ github.token }}
+                  ASSET_DIR: ${{ runner.temp }}/history-release
+              run: node .github/scripts/history-artifacts.mjs candidate --expected-commit "$EXPECTED_COMMIT" --output "$ASSET_DIR"
+
+            - name: Transfer only verified release inputs to the upload job
+              id: assets
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: history-release-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: ${{ runner.temp }}/history-release/*
+                  if-no-files-found: error
+                  retention-days: 7
 
     release:
-        needs: [build, verify]
-        runs-on: ubuntu-latest
+        needs: resolve
+        runs-on: ubuntu-26.04
         permissions:
             contents: write
         steps:
             - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
               with:
+                  ref: ${{ github.sha }}
                   persist-credentials: false
 
-            - name: Download all artifacts
+            - name: Download the exact verified transfer artifact
               uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
               with:
-                  path: artifacts
+                  artifact-ids: ${{ needs.resolve.outputs.artifact_id }}
+                  path: ${{ runner.temp }}/history-release
                   merge-multiple: true
 
+            - name: Recheck receipt and all eight release assets without executing downloaded binaries
+              env:
+                  EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+                  RECEIPT_SHA256: ${{ needs.resolve.outputs.receipt_sha256 }}
+                  ASSET_DIR: ${{ runner.temp }}/history-release
+              run: node .github/scripts/history-artifacts.mjs verify-assets --expected-commit "$EXPECTED_COMMIT" --directory "$ASSET_DIR" --receipt-sha256 "$RECEIPT_SHA256"
+
             - name: Extract release notes
-              shell: bash
+              env:
+                  NOTES_FILE: ${{ runner.temp }}/release-notes.md
               run: |
                   python3 <<'PY'
                   import os
@@ -121,11 +198,19 @@ jobs:
 
                   end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## v")), len(lines))
                   body = "\n".join(lines[start + 1:end]).strip() + "\n"
-                  Path("release-notes.md").write_text(body, encoding="utf-8")
+                  Path(os.environ["NOTES_FILE"]).write_text(body, encoding="utf-8")
                   PY
 
-            - name: Upload to Release
+            - name: Recheck the release tag before uploading
+              env:
+                  EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+              run: node .github/scripts/history-artifacts.mjs tag --expected-commit "$EXPECTED_COMMIT"
+
+            - name: Upload existing candidate assets to Release
               uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
               with:
-                  body_path: release-notes.md
-                  files: artifacts/*
+                  tag_name: ${{ github.ref_name }}
+                  target_commitish: ${{ needs.resolve.outputs.commit }}
+                  body_path: ${{ runner.temp }}/release-notes.md
+                  files: ${{ runner.temp }}/history-release/mcp-claude-history-*
+                  fail_on_unmatched_files: true

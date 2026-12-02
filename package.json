@@ -4,7 +4,9 @@
     "scripts": {
         "format": "prettier --write .",
         "format:check": "prettier --check .",
-        "test:format": "node --test formatting.test.mjs"
+        "test:format": "node --test formatting.test.mjs",
+        "validate": "node .github/scripts/validate.mjs",
+        "test:validation": "node --test .github/scripts/validate.test.mjs .github/scripts/history-artifacts.test.mjs"
     },
     "devDependencies": {
         "prettier": "3.9.5"
