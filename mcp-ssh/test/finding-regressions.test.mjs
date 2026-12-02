@@ -2495,6 +2495,7 @@ test('M16-S02: password sudo cancellation closes late channel without stdin', as
 })
 
 test('M16-S04: download error diagnostics share the original deadline and cancellation', async (t) => {
+    const timeout = 250
     for (const stage of ['timeout', 'early', 'cancel']) {
         await t.test(stage, async (t) => {
             const root = temporary(t)
@@ -2516,28 +2517,37 @@ test('M16-S04: download error diagnostics share the original deadline and cancel
                 return {
                     stat(_name, _callback) {
                         ++probes
+                        if (stage === 'cancel') {
+                            process.nextTick(() => controller.abort())
+                        }
                     },
                     end() {},
                 }
             })
-            const started = Date.now()
-            const pending = handlers(registerFileTools).get('ssh_download')(
-                { alias: 'fixture', remotePath: '/file', localPath: target, timeout: 250 },
-                { signal: controller.signal }
-            )
-            let timer
-            if (stage === 'cancel') {
-                timer = setTimeout(() => controller.abort(), 30)
+            if (stage === 'timeout') {
+                // Let the SFTP timer expire while the wall clock still shows time remaining.
+                const now = Date.now
+                const beforeDeadline = now() + timeout - 1
+                patch(t, Date, 'now', () => Math.min(now(), beforeDeadline))
             }
-            const result = content(await pending)
-            clearTimeout(timer)
+            const started = performance.now()
+            const result = content(
+                await handlers(registerFileTools).get('ssh_download')(
+                    { alias: 'fixture', remotePath: '/file', localPath: target, timeout },
+                    { signal: controller.signal }
+                )
+            )
             assert.equal(result.success, false)
             assert.equal(result.targetReplaced, false)
+            assert.equal(result.diagnostics.local.exists, true)
             assert.equal(fs.readFileSync(target).toString('utf8'), 'original')
-            assert.ok(Date.now() - started < 650)
+            assert.ok(performance.now() - started < 650)
             assert.equal(probes, stage === 'timeout' ? 0 : 1)
             assert.equal(sftpRequests, stage === 'timeout' ? 1 : 2)
-            if (stage !== 'timeout') {
+            if (stage === 'timeout') {
+                assert.match(result.error, /SFTP operation timed out/)
+                assert.equal(result.diagnostics.remoteParent, undefined)
+            } else {
                 assert.match(result.error, /original download failure/)
             }
         })

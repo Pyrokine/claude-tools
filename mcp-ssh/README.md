@@ -764,10 +764,9 @@ character. Use `next_offset` for the next range request. `lineRange` scans via S
 tools.
 
 `ssh_upload`, `ssh_download`, `ssh_read_file`, `ssh_write_file`, `ssh_list_dir`, `ssh_file_info`, and `ssh_mkdir`
-accept `timeout`, which defaults to 10 minutes and accepts up to one hour. Downloads use one total deadline for
-transfer and failure diagnostics. When time expires or the host cancels a download, remote probing stops and local
-diagnostics remain available. Download errors report `failed` and distinguish temporary transfer from `local_rename`;
-an existing target remains intact.
+accept `timeout`, which defaults to 10 minutes and accepts up to one hour. Downloads and failure diagnostics share one
+deadline. A timeout or host cancellation stops remote probing and preserves the original error and local diagnostics.
+Download errors report `failed` and distinguish temporary transfer from `local_rename`; an existing target remains intact.
 
 Host cancellation stops new probes, transfer requests, verification, and rename for `ssh_upload`. An acknowledged
 upload still reports `transferSuccess=true` if cancellation interrupts verification. A read-only upload preflight

@@ -39,6 +39,7 @@
 - fix: Keep Windows OpenSSH script preparation, ACL checks, and filename preflight within the default shell's command-line limit
 - fix: Preserve arguments and exit status when a Windows script uses a different interpreter from its connection shell
 - fix: Track actual SFTP bytes and completed files across concurrent transfers, with separate timings for preflight, transfer metadata, and verification
+- fix: Stop remote diagnostics when a download times out and keep the original error
 
 ### Repository validation
 
@@ -84,6 +85,7 @@
 - fix: 修复 Windows OpenSSH 默认 shell 的命令行长度限制导致的脚本准备、ACL 校验和名称预检失败
 - fix: Windows 脚本解释器与连接 shell 不同时，保留脚本参数与实际退出状态
 - fix: 并发 SFTP 按实际字节与完成文件计数，分别记录预检、传输后元信息和校验耗时
+- fix: 下载超时后停止远端诊断，保留原始错误
 
 ### 仓库验收
 

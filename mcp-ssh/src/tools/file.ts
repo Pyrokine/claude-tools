@@ -1453,18 +1453,19 @@ async function handleDownload(args: z.infer<typeof downloadSchema>, signal: Abor
         )
         return formatResult({ ...downloadResult, message: `Downloaded to ${args.localPath}` })
     } catch (error) {
+        const outcome = sftpOperationOutcome(error)
+        const local = summarizeLocalPathProbe(fileOps.probeLocalPath(args.localPath))
+        const localParent = summarizeLocalPathProbe(fileOps.probeLocalPath(path.dirname(args.localPath)))
+        const remaining = deadline - Date.now()
+        const remoteParent =
+            !signal.aborted && typeof outcome.timeout !== 'number' && remaining > 0
+                ? await probeRemoteParent(args.alias, args.remotePath, remaining, signal)
+                : undefined
         return formatError(error, {
-            ...sftpOperationOutcome(error),
+            ...outcome,
             operationStatus: 'failed',
             targetReplaced: false,
-            diagnostics: {
-                local: summarizeLocalPathProbe(fileOps.probeLocalPath(args.localPath)),
-                localParent: summarizeLocalPathProbe(fileOps.probeLocalPath(path.dirname(args.localPath))),
-                remoteParent:
-                    !signal.aborted && Date.now() < deadline
-                        ? await probeRemoteParent(args.alias, args.remotePath, deadline - Date.now(), signal)
-                        : undefined,
-            },
+            diagnostics: { local, localParent, remoteParent },
         })
     }
 }

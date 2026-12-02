@@ -669,7 +669,7 @@ user、cwd 和可用的后续读取建议，`ssh_read_file` 默认读取 1 MiB�
 
 `ssh_upload`、`ssh_download`、`ssh_read_file`、`ssh_write_file`、`ssh_list_dir`、`ssh_file_info` 和 `ssh_mkdir`
 支持 `timeout`，默认 10 分钟，最大 1 小时
-下载与失败诊断共用一次总期限，取消或超期后停止远端探测，保留原错误与本地详情
+下载与失败诊断共用一个期限，下载超时或宿主取消后停止远端探测，保留原错误与本地详情
 下载失败返回 `failed`，区分临时传输与 `local_rename`，已有目标保持原内容
 
 宿主取消 `ssh_upload` 后，工具停止新的探测、传输、校验和 rename；上传已确认但校验中断时，保留 `transferSuccess=true`
