@@ -22,6 +22,19 @@ import {
     workflowPath,
 } from './history-artifacts.mjs'
 
+test('History archive labels preserve configured download names and reject invalid names', () => {
+    const { historyTargets } = JSON.parse(fs.readFileSync(new URL('../validation.json', import.meta.url), 'utf8'))
+    assert.deepEqual(historyTargets.map((target) => archiveNames(target)[1]).sort(), [
+        'mcp-claude-history-linux-x86_64.tar.gz',
+        'mcp-claude-history-macos-aarch64.tar.gz',
+        'mcp-claude-history-macos-x86_64.tar.gz',
+        'mcp-claude-history-windows-x86_64.zip',
+    ])
+    for (const platform of ['linux/x86_64', 'linux.x86_64', 'linux x86_64']) {
+        assert.throws(() => archiveNames({ ...historyTargets[0], platform }), /Invalid History archive platform label/)
+    }
+})
+
 test('release checks the event checkout and current lightweight or annotated tag against the candidate', () => {
     const commit = 'a'.repeat(40)
     const annotation = 'b'.repeat(40)

@@ -27,6 +27,7 @@ const receiptName = (run) => `history-candidate-${run.id}-${run.run_attempt}`
 export const artifactName = (target, run) => `mcp-claude-history-${target}-${run.id}-${run.run_attempt}`
 
 export function archiveNames(target) {
+    assert.match(target.platform, /^[a-z0-9_-]+$/, 'Invalid History archive platform label')
     const extension = target.artifact.endsWith('.exe') ? 'zip' : 'tar.gz'
     return [target.target, target.platform].map((name) => `mcp-claude-history-${name}.${extension}`)
 }
@@ -43,7 +44,6 @@ function sourceIdentity(commit) {
     const names = config.historyTargets.flatMap(archiveNames)
     assert.equal(new Set(names).size, 8, 'Expected eight distinct archive names')
     for (const target of config.historyTargets) {
-        assert.match(target.platform, /^[a-z0-9-]+$/)
         assert.equal(
             target.artifact,
             target.target.includes('windows') ? 'mcp-claude-history.exe' : 'mcp-claude-history'

@@ -68,9 +68,21 @@ jobs:
                   node-version: ${{ steps.toolchain.outputs.node }}
 
             - name: 通过共用入口安装、测试和检查模块
+              id: validation
               env:
                   RESULT_FILE: ${{ runner.temp }}/npm-validation-${{ matrix.module }}.json
               run: node .github/scripts/validate.mjs --module "$MODULE" --expected-commit "$EXPECTED_COMMIT" --output "$RESULT_FILE"
+
+            - name: 保留失败的 npm 验证结果和步骤日志
+              if: failure() && steps.validation.conclusion == 'failure'
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: npm-validation-${{ matrix.module }}-${{ github.run_id }}-${{ github.run_attempt }}
+                  path: |
+                      ${{ runner.temp }}/npm-validation-${{ matrix.module }}.json
+                      ${{ runner.temp }}/npm-validation-${{ matrix.module }}.json.logs/
+                  if-no-files-found: warn
+                  retention-days: 7
 
             - name: 打包并记录发布物身份
               env:
