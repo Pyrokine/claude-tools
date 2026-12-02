@@ -9,6 +9,7 @@ import {
     HARD_OPERATION_READ_BYTES,
     MAX_OPERATION_RETENTION_MS,
     MAX_OPERATION_START_TIMEOUT_MS,
+    MAX_OPERATION_WAIT_MS,
 } from '../operation-manager.js'
 import { sessionManager } from '../session-manager.js'
 import { formatError, formatResult } from './utils.js'
@@ -55,6 +56,16 @@ const operationIdSchema = z.object({
     operationId: z.string().describe('tracked operation ID'),
 })
 
+const operationStatusSchema = operationIdSchema.extend({
+    waitMs: z
+        .number()
+        .int()
+        .positive()
+        .max(MAX_OPERATION_WAIT_MS)
+        .optional()
+        .describe(`等待终态的最长时间，最大 ${MAX_OPERATION_WAIT_MS} ms；省略时立即返回当前状态`),
+})
+
 const operationReadSchema = operationIdSchema.extend({
     stdoutOffset: z.number().int().nonnegative().optional().describe('stdout 起始字节偏移，默认 0'),
     stderrOffset: z.number().int().nonnegative().optional().describe('stderr 起始字节偏移，默认 0'),
@@ -89,9 +100,17 @@ async function handleOperationStart(args: z.infer<typeof operationStartSchema>) 
     }
 }
 
-async function handleOperationStatus(args: z.infer<typeof operationIdSchema>) {
+async function handleOperationStatus(args: z.infer<typeof operationStatusSchema>, signal?: AbortSignal) {
     try {
-        return formatResult({ success: true, ...sessionManager.operationStatus(args.operationId) })
+        const operation =
+            args.waitMs === undefined
+                ? sessionManager.operationStatus(args.operationId)
+                : await sessionManager.operationWait(args.operationId, args.waitMs, signal)
+        return formatResult({
+            success: true,
+            ...operation,
+            ...(args.waitMs === undefined ? {} : { waitTimedOut: operation.finishedAt === null }),
+        })
     } catch (error) {
         return formatError(error)
     }
@@ -147,16 +166,16 @@ export function registerOperationTools(server: McpServer): void {
     server.registerTool(
         'ssh_operation_status',
         {
-            description: '查询 tracked operation 状态、远端 PID、输出计数和过期时间',
-            inputSchema: operationIdSchema,
+            description: '查询 operation 状态、远端 PID 或同步进度、输出计数和过期时间；也可有界等待终态',
+            inputSchema: operationStatusSchema,
         },
-        (args) => handleOperationStatus(args)
+        (args, extra) => handleOperationStatus(args, extra?.signal)
     )
 
     server.registerTool(
         'ssh_operation_read',
         {
-            description: '按字节偏移读取 tracked operation 的有界 stdout/stderr 缓冲区',
+            description: '按字节偏移读取有界 stdout/stderr；后台同步完成后从 stdout 读取同步结果 JSON',
             inputSchema: operationReadSchema,
         },
         (args) => handleOperationRead(args)
@@ -166,8 +185,8 @@ export function registerOperationTools(server: McpServer): void {
         'ssh_operation_cancel',
         {
             description:
-                '校验远端 operation marker 和进程身份后执行取消；POSIX 发送 TERM，Windows 在 PID、创建时间和 ' +
-                'marker 验证后执行 taskkill /T /F；无法证明身份时拒绝取消',
+                '后台同步请求停止本次传输，已派发的远端变更仍需检查；命令任务校验远端 marker 和进程身份后取消：' +
+                'POSIX 发送 TERM，Windows 在 PID、创建时间和 marker 验证后停止进程树；无法证明身份时拒绝取消',
             inputSchema: operationIdSchema,
         },
         (args) => handleOperationCancel(args)

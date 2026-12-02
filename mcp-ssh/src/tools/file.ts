@@ -31,16 +31,8 @@ import {
 } from '../directory-verification.js'
 import { FILE_CREATE_MODE_MASK, formatFileMode, parseExpectedFileMode } from '../file-mode.js'
 import * as fileOps from '../file-ops.js'
-import {
-    encodedPowershell,
-    quotePowershell,
-    remoteDirname,
-    remoteJoin,
-    remotePathModule,
-    remoteShellPath,
-    sftpPath,
-} from '../remote-platform.js'
-import { sessionManager } from '../session-manager.js'
+import { quotePowershell, remoteDirname, remoteJoin, remoteShellPath, sftpPath } from '../remote-platform.js'
+import { SessionChangedError, sessionManager } from '../session-manager.js'
 import {
     normalizeSftpOperationTimeout,
     sftpOperationOutcome,
@@ -48,9 +40,9 @@ import {
     withSftpOperationTimeout,
 } from '../sftp-timeout.js'
 import { buildTransferOutcome } from '../transfer-outcome.js'
-import type { TransferProgress } from '../types.js'
+import type { RemotePathStyle, SyncOperationResult, TransferProgress } from '../types.js'
 import { operationTimeoutSchema } from './schema.js'
-import { escapeShellArg, formatError, formatResult } from './utils.js'
+import { errorResult, escapeShellArg, formatError, formatResult } from './utils.js'
 
 // ========== Schemas ==========
 
@@ -100,7 +92,9 @@ const readFileSchema = z.object({
         .optional()
         .describe('文本编码；auto 在文件起始处检测 UTF-16 BOM，否则用 UTF-8'),
     binary: z.boolean().optional().describe('无损 base64 输出，不执行文本解码'),
-    timeout: operationTimeoutSchema.optional(),
+    timeout: operationTimeoutSchema
+        .optional()
+        .describe('每个 SFTP 操作的超时（毫秒），默认 600000；返回 failureStage=sftp_acquisition、stat 或 read'),
 })
 
 const writeFileSchema = z.object({
@@ -108,6 +102,11 @@ const writeFileSchema = z.object({
     remotePath: z.string().describe('远程文件路径'),
     content: z.string().describe('要写入的内容'),
     append: z.boolean().optional().describe('是否追加模式，默认覆盖'),
+    mode: z
+        .string()
+        .regex(/^0?[0-7]{3}$/, 'mode must be a three- or four-digit octal value between 0000 and 0777')
+        .optional()
+        .describe('仅限 POSIX 新文件，例如 0600；已有目标或 append=true 会被拒绝，权限核实后才写入内容'),
     timeout: operationTimeoutSchema.optional(),
 })
 
@@ -174,7 +173,12 @@ const syncSchema = z.object({
     remotePath: z.string().describe('远程路径'),
     direction: z.enum(['upload', 'download']).describe('同步方向：upload（本地到远程）或 download（远程到本地）'),
     delete: z.boolean().optional().describe('删除目标端多余文件（类似 rsync --delete）'),
-    dryRun: z.boolean().optional().describe('仅显示将执行的操作，不实际传输'),
+    dryRun: z
+        .boolean()
+        .optional()
+        .describe('只读预览；SFTP 目录预览返回匹配文件、预计字节及当次服务端上限 preview.maxFiles 和 preview.maxBytes'),
+    background: z.boolean().optional().describe('显式启动后台同步并返回 operationId，省略时等待同步完成'),
+    preserveOwnerGroup: z.boolean().optional().describe('rsync 默认保留源属主和属组，设为 false 使用目标端归属规则'),
     exclude: z.array(z.string()).optional().describe('排除模式列表（支持 * 和 ? 通配符）'),
     recursive: z.boolean().optional().describe('递归同步目录，默认 true'),
     followSymlinks: z
@@ -254,6 +258,8 @@ const LARGE_UPLOAD_THRESHOLD = 100 * 1024 * 1024
 type LocalPathProbe = ReturnType<typeof fileOps.probeLocalPath>
 type VerificationFailureStage =
     | 'verification_timeout'
+    | 'verification_cancelled'
+    | 'verification_session_changed'
     | 'remote_probe'
     | 'remote_manifest_command'
     | 'remote_manifest_output'
@@ -305,16 +311,45 @@ function verificationErrorDetails(error: unknown): Record<string, unknown> {
     }
 }
 
-function syncVerificationError(error: unknown, control: DirectoryVerificationControl): unknown {
-    if (!control.signal.aborted && Date.now() < control.deadline) {
-        return error
+function syncInterruption(error: unknown, control: DirectoryVerificationControl) {
+    const { signal, deadline } = control
+    const reason = signal.aborted ? signal.reason : error
+    const timedOut =
+        reason instanceof SftpOperationTimeoutError ||
+        typeof sftpOperationOutcome(reason).timeout === 'number' ||
+        (!signal.aborted && Date.now() >= deadline)
+    return {
+        cancelled: (signal.aborted && !timedOut && !(reason instanceof SessionChangedError)) || undefined,
+        timedOut: timedOut || undefined,
     }
-    return new VerificationStageError(
-        'verification_timeout',
-        'Sync verification exceeded the operation timeout',
-        true,
-        { status: 'unknown', timedOut: true, cause: error instanceof Error ? error.message : String(error) }
-    )
+}
+
+function syncVerificationError(error: unknown, control: DirectoryVerificationControl): unknown {
+    const interruption = syncInterruption(error, control)
+    if (interruption.timedOut) {
+        return new VerificationStageError(
+            'verification_timeout',
+            'Sync verification exceeded the operation timeout',
+            true,
+            {
+                status: 'unknown',
+                timedOut: true,
+                cause: error instanceof Error ? error.message : String(error),
+            }
+        )
+    }
+    if (interruption.cancelled) {
+        return new VerificationStageError('verification_cancelled', 'Sync verification was cancelled', false, {
+            status: 'unknown',
+            cancelled: true,
+        })
+    }
+    if (control.signal.reason instanceof SessionChangedError) {
+        return new VerificationStageError('verification_session_changed', control.signal.reason.message, false, {
+            status: 'unknown',
+        })
+    }
+    return error
 }
 
 function summarizeLocalPathProbe(probe: LocalPathProbe): Record<string, unknown> {
@@ -405,9 +440,14 @@ function commandFailureDetails(result: Awaited<ReturnType<typeof sessionManager.
     }
 }
 
-async function hashRemoteFileMd5(alias: string, remotePath: string, timeout?: number): Promise<string> {
+async function hashRemoteFileMd5(
+    alias: string,
+    remotePath: string,
+    timeout?: number,
+    signal?: AbortSignal
+): Promise<string> {
     try {
-        return await fileOps.hashRemoteFileDigest(alias, remotePath, 'md5', timeout)
+        return await fileOps.hashRemoteFileDigest(alias, remotePath, 'md5', timeout, undefined, signal)
     } catch (error) {
         throw new VerificationStageError(
             'remote_probe',
@@ -418,13 +458,20 @@ async function hashRemoteFileMd5(alias: string, remotePath: string, timeout?: nu
     }
 }
 
-async function resolveExpectedOwnerId(alias: string, owner: string | number, timeout: number = 10000): Promise<string> {
+async function resolveExpectedOwnerId(
+    alias: string,
+    owner: string | number,
+    timeout: number = 10_000,
+    signal?: AbortSignal
+): Promise<string> {
     const ownerText = String(owner)
     if (/^\d+$/.test(ownerText)) {
         return ownerText
     }
+    signal?.throwIfAborted()
     const result = await sessionManager.exec(alias, `id -u ${escapeShellArg(ownerText)}`, {
         timeout,
+        signal,
         useLoginUser: true,
         maxOutputSize: 4096,
     })
@@ -491,10 +538,12 @@ async function probeRemoteFile(alias: string, remotePath: string, timeout: numbe
 
 async function buildUploadVerification(
     args: z.infer<typeof uploadSchema>,
-    local: ReturnType<typeof fileOps.probeLocalPath>,
-    verificationRemotePath: string = args.remotePath
+    local: LocalPathProbe,
+    verificationRemotePath: string,
+    signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
-    const remote = await probeRemoteFile(args.alias, verificationRemotePath, args.timeout)
+    signal?.throwIfAborted()
+    const remote = await probeRemoteFile(args.alias, verificationRemotePath, args.timeout, signal)
     const checks: Record<string, unknown> = {}
     if (args.verifySize) {
         checks.size = local.exists && remote.exists ? local.size === remote.size : false
@@ -509,13 +558,14 @@ async function buildUploadVerification(
         checks.mode = remote.exists && expectedMode !== undefined && remote.modeValue === expectedMode
     }
     if (args.verifyOwner !== undefined) {
-        const expectedOwnerId = await resolveExpectedOwnerId(args.alias, args.verifyOwner, args.timeout)
+        const expectedOwnerId = await resolveExpectedOwnerId(args.alias, args.verifyOwner, args.timeout, signal)
         checks.owner = remote.exists && String(remote.ownerId) === expectedOwnerId
     }
     if (args.verifyMd5 && local.exists) {
+        signal?.throwIfAborted()
         const [localMd5, remoteMd5] = await Promise.all([
-            fileOps.hashLocalFile(local.resolvedPath, 'md5', args.timeout),
-            hashRemoteFileMd5(args.alias, verificationRemotePath, args.timeout),
+            fileOps.hashLocalFile(local.resolvedPath, 'md5', args.timeout, undefined, signal),
+            hashRemoteFileMd5(args.alias, verificationRemotePath, args.timeout, signal),
         ])
         checks.md5 = remoteMd5 ? localMd5 === remoteMd5 : undefined
         return {
@@ -558,11 +608,12 @@ function displayExpectedMode(mode: string): string | undefined {
 async function buildSyncVerificationChecks(
     args: z.infer<typeof syncSchema>,
     remote: Awaited<ReturnType<typeof probeRemoteFile>>,
-    timeout: number
+    timeout: number,
+    signal?: AbortSignal
 ): Promise<Record<string, boolean>> {
     const checks: Record<string, boolean> = {}
     if (args.verifyOwner !== undefined) {
-        const expectedOwnerId = await resolveExpectedOwnerId(args.alias, args.verifyOwner, timeout)
+        const expectedOwnerId = await resolveExpectedOwnerId(args.alias, args.verifyOwner, timeout, signal)
         checks.owner = remote.exists && String(remote.ownerId) === expectedOwnerId
     }
     if (args.verifyMode !== undefined) {
@@ -575,9 +626,10 @@ async function buildSyncVerificationChecks(
 async function resolveSyncUploadVerificationPath(
     args: z.infer<typeof syncSchema>,
     local: ReturnType<typeof fileOps.probeLocalPath>,
-    timeout: number
+    timeout: number,
+    signal?: AbortSignal
 ): Promise<string> {
-    const requestedRemote = await probeRemoteFile(args.alias, args.remotePath, timeout)
+    const requestedRemote = await probeRemoteFile(args.alias, args.remotePath, timeout, signal)
     if (requestedRemote.exists && requestedRemote.isDirectory) {
         return remoteJoin(
             sessionManager.getRemotePathStyle(args.alias),
@@ -621,10 +673,21 @@ async function buildSyncUploadVerification(
     const verificationRemotePath = await resolveSyncUploadVerificationPath(
         args,
         local,
-        remainingVerificationTimeout(control)
+        remainingVerificationTimeout(control),
+        control.signal
     )
-    const remote = await probeRemoteFile(args.alias, verificationRemotePath, remainingVerificationTimeout(control))
-    const checks = await buildSyncVerificationChecks(args, remote, remainingVerificationTimeout(control))
+    const remote = await probeRemoteFile(
+        args.alias,
+        verificationRemotePath,
+        remainingVerificationTimeout(control),
+        control.signal
+    )
+    const checks = await buildSyncVerificationChecks(
+        args,
+        remote,
+        remainingVerificationTimeout(control),
+        control.signal
+    )
     remainingVerificationTimeout(control)
     const matched = Object.values(checks).every(Boolean)
     return {
@@ -652,19 +715,19 @@ async function captureRemoteDirectoryManifest(
     followSymlinks: boolean | undefined,
     control: DirectoryVerificationControl
 ): Promise<DirectoryManifest> {
+    const timeout = remainingVerificationTimeout(control)
     const connection = sessionManager.getOpenSshConnection(alias)
     if (connection) {
         return createOpenSshDirectoryManifest(
             connection,
             remotePath,
             request,
-            remainingVerificationTimeout(control),
+            timeout,
             exclude,
             followSymlinks,
             control
         )
     }
-    const timeout = remainingVerificationTimeout(control)
     const requestSftp = sessionManager.getSftp(alias)
     const sftp = await withSftpOperationTimeout(
         requestSftp,
@@ -730,7 +793,12 @@ async function captureDeletionBaseline(
     remainingVerificationTimeout(control)
     const request = deletionManifestRequest(args.verify)
     if (args.direction === 'upload') {
-        const remote = await probeRemoteFile(args.alias, args.remotePath, remainingVerificationTimeout(control))
+        const remote = await probeRemoteFile(
+            args.alias,
+            args.remotePath,
+            remainingVerificationTimeout(control),
+            control.signal
+        )
         if (!remote.exists) {
             return createEmptyDirectoryManifest()
         }
@@ -802,9 +870,9 @@ async function buildSingleFileSyncVerification(
     const remaining = (): number => remainingVerificationTimeout(control)
     const remotePath =
         args.direction === 'upload'
-            ? await resolveSyncUploadVerificationPath(args, local, remaining())
+            ? await resolveSyncUploadVerificationPath(args, local, remaining(), control.signal)
             : args.remotePath
-    const remote = await probeRemoteFile(args.alias, remotePath, remaining())
+    const remote = await probeRemoteFile(args.alias, remotePath, remaining(), control.signal)
     const checks: Record<string, boolean> = {
         file: remote.exists && remote.isFile,
         size: remote.exists && remote.size === local.size,
@@ -827,7 +895,13 @@ async function buildSingleFileSyncVerification(
         }
         ;[localSha256, remoteSha256] = await Promise.all([
             Promise.resolve().then(() =>
-                fileOps.hashLocalFile(local.resolvedPath, 'sha256', remaining(), { maxBytes, expectedSize: local.size })
+                fileOps.hashLocalFile(
+                    local.resolvedPath,
+                    'sha256',
+                    remaining(),
+                    { maxBytes, expectedSize: local.size },
+                    control.signal
+                )
             ),
             Promise.resolve().then(() =>
                 fileOps.hashRemoteFileDigest(
@@ -844,7 +918,7 @@ async function buildSingleFileSyncVerification(
             ),
         ])
         checks.sha256 = localSha256 === remoteSha256
-        const after = await probeRemoteFile(args.alias, remotePath, remaining())
+        const after = await probeRemoteFile(args.alias, remotePath, remaining(), control.signal)
         if (
             !after.exists ||
             after.size !== remote.size ||
@@ -858,15 +932,14 @@ async function buildSingleFileSyncVerification(
         checks.sha256 = false
     }
     if (args.verify.aclSddl) {
-        const command = encodedPowershell(
+        const script =
             '$acl = Get-Acl -LiteralPath ' +
-                `${quotePowershell(remoteShellPath(remotePath, sessionManager.getRemotePathStyle(args.alias)))}` +
-                '; $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.Acce' +
-                'ssControlSections]::Access)'
-        )
-        const result = await sessionManager.exec(args.alias, command, {
+            `${quotePowershell(remoteShellPath(remotePath, sessionManager.getRemotePathStyle(args.alias)))}` +
+            '; $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.Acce' +
+            'ssControlSections]::Access)'
+        const result = await sessionManager.execWindowsControl(args.alias, script, {
             timeout: remaining(),
-            useLoginUser: true,
+            signal: control.signal,
             maxOutputSize: 8192,
         })
         if (!result.success || result.stdoutTruncated) {
@@ -943,15 +1016,14 @@ async function buildDirectorySyncVerification(
                 : '排除符号链接后重新同步和校验；download 保持跳过链接目标，followSymlinks 仅适用于 upload'
     }
     if (request.aclSddl && !('skipped' in comparison)) {
-        const command = encodedPowershell(
+        const script =
             '$acl = Get-Acl -LiteralPath ' +
-                `${quotePowershell(remoteShellPath(args.remotePath, sessionManager.getRemotePathStyle(args.alias)))}` +
-                '; $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.Acce' +
-                'ssControlSections]::Access)'
-        )
-        const result = await sessionManager.exec(args.alias, command, {
+            `${quotePowershell(remoteShellPath(args.remotePath, sessionManager.getRemotePathStyle(args.alias)))}` +
+            '; $acl.GetSecurityDescriptorSddlForm([System.Security.AccessControl.Acce' +
+            'ssControlSections]::Access)'
+        const result = await sessionManager.execWindowsControl(args.alias, script, {
             timeout: remainingVerificationTimeout(control),
-            useLoginUser: true,
+            signal: control.signal,
             maxOutputSize: 8192,
         })
         if (!result.success || result.stdoutTruncated) {
@@ -987,19 +1059,6 @@ function mergeSyncVerification(
     }
 }
 
-async function cleanupRemotePath(alias: string, remotePath: string, timeout?: number): Promise<void> {
-    try {
-        await fileOps.removeRemoteFile(alias, remotePath, timeout)
-    } catch (error) {
-        throw new Error(
-            `Temporary remote file cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-            {
-                cause: error,
-            }
-        )
-    }
-}
-
 export function createAtomicUploadPath(remotePath: string): string {
     return `${remotePath}.mcp-tmp-${process.pid}-${randomBytes(12).toString('hex')}`
 }
@@ -1030,8 +1089,22 @@ function addUploadVerificationPaths(
     }
 }
 
-async function handleUpload(args: z.infer<typeof uploadSchema>) {
+function runFileTransfer(
+    alias: string,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<ReturnType<typeof formatResult>>
+) {
+    return sessionManager
+        .withFileTransfer(alias, (sessionSignal) =>
+            run(signal ? AbortSignal.any([signal, sessionSignal]) : sessionSignal)
+        )
+        .catch((error: unknown) => formatError(error))
+}
+
+async function handleUpload(args: z.infer<typeof uploadSchema>, signal: AbortSignal) {
+    const cancellation = () => (signal?.aborted ? { cancelled: true, retryable: false } : {})
     try {
+        signal?.throwIfAborted()
         args.remotePath = normalizeRemotePath(args.alias, args.remotePath)
         if (
             sessionManager.getRemotePlatform(args.alias) === 'windows' &&
@@ -1046,7 +1119,10 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
             })
         }
     } catch (error) {
-        return formatError(error)
+        return formatError(error, {
+            ...cancellation(),
+            ...(signal?.aborted ? { operationStatus: 'failed', failureStage: 'preflight', acknowledgedBytes: 0 } : {}),
+        })
     }
     let local: LocalPathProbe
     try {
@@ -1080,13 +1156,17 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
                   'direction="upload")',
               ].join(', ')
             : undefined
-    const remoteParent = await probeRemoteParent(args.alias, args.remotePath, args.timeout)
+    let remoteParent: Awaited<ReturnType<typeof probeRemoteParent>> | undefined
     let remoteBefore: Awaited<ReturnType<typeof probeRemoteFile>>
     try {
-        remoteBefore = await probeRemoteFile(args.alias, args.remotePath, args.timeout)
+        remoteParent = await probeRemoteParent(args.alias, args.remotePath, args.timeout, signal)
+        signal?.throwIfAborted()
+        remoteBefore = await probeRemoteFile(args.alias, args.remotePath, args.timeout, signal)
+        signal?.throwIfAborted()
     } catch (error) {
         return formatError(error, {
             ...sftpOperationOutcome(error),
+            ...cancellation(),
             operationStatus: 'failed',
             failureStage: 'preflight',
             acknowledgedBytes: 0,
@@ -1101,7 +1181,7 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
     let atomicReplaceSupported: boolean | null = null
     if (args.atomic && remoteBefore.exists) {
         try {
-            const capability = await fileOps.atomicReplaceCapability(args.alias, args.timeout)
+            const capability = await fileOps.atomicReplaceCapability(args.alias, args.timeout, signal)
             atomicReplaceSupported = capability.atomicReplaceSupported
             if (!capability.atomicReplaceSupported) {
                 return formatResult({
@@ -1115,6 +1195,7 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
         } catch (error) {
             return formatError(error, {
                 ...sftpOperationOutcome(error),
+                ...cancellation(),
                 operationStatus: 'failed',
                 failureStage: 'preflight',
                 acknowledgedBytes: 0,
@@ -1139,13 +1220,25 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
         args.verifyMtime
     )
 
-    let privateTempCreated = false
-    let uploadedTempCreated = false
+    const cleanup = args.atomic ? fileOps.bindRemoteFileCleanup(args.alias, tempRemotePath) : undefined
+    const cleanupTemporaryUpload = async (): Promise<string | undefined> => {
+        try {
+            await cleanup?.(signal?.aborted ? Math.min(args.timeout ?? 30_000, 30_000) : args.timeout)
+        } catch (error) {
+            return `Temporary remote file cleanup failed: ${error instanceof Error ? error.message : String(error)}`
+        }
+        return undefined
+    }
+    let windowsTemporaryFile = false
+    let ownsTemporaryPath = false
     try {
-        if (args.atomic && sessionManager.getRemotePlatform(args.alias) === 'windows') {
+        signal?.throwIfAborted()
+        windowsTemporaryFile = args.atomic === true && sessionManager.getRemotePlatform(args.alias) === 'windows'
+        if (windowsTemporaryFile) {
             const shellPath = remoteShellPath(tempRemotePath, sessionManager.getRemotePathStyle(args.alias))
-            await fileOps.prepareWindowsRemotePrivateFile(args.alias, tempRemotePath, args.timeout, shellPath)
-            privateTempCreated = true
+            await fileOps.prepareWindowsRemotePrivateFile(args.alias, tempRemotePath, args.timeout, shellPath, signal)
+            ownsTemporaryPath = true
+            signal?.throwIfAborted()
         }
         const uploadResult = await fileOps.uploadFile(
             args.alias,
@@ -1154,23 +1247,28 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
             undefined,
             undefined,
             createMode,
-            undefined,
+            signal,
             false,
-            args.atomic === true && !privateTempCreated,
+            args.atomic === true && !windowsTemporaryFile,
             args.timeout
         )
         // noinspection JSUnusedAssignment -- read by the failure cleanup path
-        uploadedTempCreated = args.atomic === true
+        ownsTemporaryPath = args.atomic === true
         let verification: Record<string, unknown> | undefined
         let verificationError: unknown
         if (verificationRequested) {
             try {
-                verification = await buildUploadVerification(args, local, tempRemotePath)
+                verification = await buildUploadVerification(args, local, tempRemotePath, signal)
             } catch (error) {
-                verificationError = error
-                verification = verificationErrorDetails(error)
+                verificationError = signal?.aborted
+                    ? new VerificationStageError('verification_cancelled', 'Upload verification was cancelled', false)
+                    : error
+                verification = verificationErrorDetails(verificationError)
             }
         }
+        const verificationCancelled =
+            verificationError instanceof VerificationStageError &&
+            verificationError.failureStage === 'verification_cancelled'
         verification = addUploadVerificationPaths(verification, args, tempRemotePath)
         const outcome = buildTransferOutcome(
             uploadResult.success,
@@ -1181,17 +1279,21 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
         const pathDetails = uploadPathDetails(args, tempRemotePath, verification)
 
         if (args.atomic && !outcome.success) {
-            let cleanupWarning: string | undefined
-            try {
-                await cleanupRemotePath(args.alias, tempRemotePath, args.timeout)
-            } catch (cleanupError) {
-                cleanupWarning = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-            }
+            const cleanupWarning = await cleanupTemporaryUpload()
             const verificationMessage =
                 verificationError instanceof Error ? verificationError.message : String(verificationError)
             return formatResult({
                 ...uploadResult,
                 ...outcome,
+                ...(verificationCancelled
+                    ? {
+                          cancelled: true,
+                          retryable: false,
+                          operationStatus: 'failed',
+                          acknowledgedBytes: uploadResult.size,
+                          targetReplacementStatus: 'not_replaced',
+                      }
+                    : {}),
                 message: `Atomic upload verification failed; existing target preserved: ${args.remotePath}`,
                 error:
                     verificationError === undefined
@@ -1223,35 +1325,33 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
                     tempRemotePath,
                     args.remotePath,
                     remoteBefore.exists,
-                    args.timeout
+                    args.timeout,
+                    signal
                 )
             } catch (error) {
                 const renameOutcome = sftpOperationOutcome(error)
-                const renameNotStarted =
-                    renameOutcome.operationStatus === 'failed' || error instanceof fileOps.RemoteRenameNotStartedError
+                const notReplaced = renameOutcome.operationStatus === 'failed'
                 const renameError = error instanceof Error ? error.message : String(error)
-                let cleanupWarning: string | undefined
-                try {
-                    await cleanupRemotePath(args.alias, tempRemotePath, args.timeout)
-                } catch (cleanupError) {
-                    cleanupWarning = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-                }
+                const cancelled = signal?.aborted || undefined
+                const cleanupWarning = notReplaced
+                    ? await cleanupTemporaryUpload()
+                    : 'Temporary file cleanup skipped while the rename outcome is unknown'
                 return formatResult({
                     success: false,
                     transferSuccess: true,
                     ...renameOutcome,
+                    cancelled,
                     acknowledgedBytes: uploadResult.size,
-                    operationStatus: renameNotStarted ? 'failed' : 'unknown',
+                    operationStatus: notReplaced ? 'failed' : 'unknown',
                     retryable: false,
-                    error: renameNotStarted
-                        ? `Atomic SFTP rename request was not sent; target was not replaced: ${renameError}`
-                        : 'Atomic SFTP rename response failed; target replacement state is unknown: ' +
-                          `${renameError}`,
+                    error: notReplaced
+                        ? `Atomic SFTP rename did not replace the target: ${renameError}`
+                        : `Atomic SFTP rename outcome is unknown: ${renameError}`,
                     cleanupWarning,
                     atomic: true,
                     atomicReplaceSupported,
-                    targetReplaced: renameNotStarted ? false : null,
-                    targetReplacementStatus: renameNotStarted ? 'not_replaced' : 'unknown',
+                    targetReplaced: notReplaced ? false : null,
+                    targetReplacementStatus: notReplaced ? 'not_replaced' : 'unknown',
                     ...pathDetails,
                     diagnostics: {
                         local: summarizeLocalPathProbe(local),
@@ -1269,6 +1369,14 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
         return formatResult({
             ...uploadResult,
             ...outcome,
+            ...(verificationCancelled
+                ? {
+                      cancelled: true,
+                      retryable: false,
+                      operationStatus: 'completed',
+                      acknowledgedBytes: uploadResult.size,
+                  }
+                : {}),
             message: outcome.success
                 ? `Uploaded to ${args.remotePath}`
                 : `Uploaded but verification failed: ${args.remotePath}`,
@@ -1293,21 +1401,22 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
             verification,
         })
     } catch (error) {
+        const cancelled = cancellation()
+        const outcome = sftpOperationOutcome(error)
+        const ownsTemp =
+            ownsTemporaryPath ||
+            (!windowsTemporaryFile && error instanceof fileOps.UploadFileError && error.remoteCreated)
         let cleanupWarning: string | undefined
-        const shouldCleanupTemporaryUpload =
-            args.atomic &&
-            (privateTempCreated ||
-                uploadedTempCreated ||
-                (error instanceof fileOps.UploadFileError && error.remoteCreated))
-        if (shouldCleanupTemporaryUpload) {
-            try {
-                await cleanupRemotePath(args.alias, tempRemotePath, args.timeout)
-            } catch (cleanupError) {
-                cleanupWarning = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-            }
+        if (args.atomic && ownsTemp) {
+            cleanupWarning =
+                outcome.operationStatus === 'unknown' && outcome.failureStage === 'open'
+                    ? 'Temporary file cleanup skipped while the open outcome is unknown'
+                    : await cleanupTemporaryUpload()
         }
         return formatError(error, {
-            ...sftpOperationOutcome(error),
+            operationStatus: cancelled.cancelled ? 'failed' : undefined,
+            ...outcome,
+            ...cancelled,
             cleanupWarning,
             targetReplaced: args.atomic ? false : undefined,
             atomicReplaceSupported,
@@ -1323,13 +1432,10 @@ async function handleUpload(args: z.infer<typeof uploadSchema>) {
     }
 }
 
-async function handleDownload(
-    args: z.infer<typeof downloadSchema>,
-    extra?: RequestHandlerExtra<ServerRequest, ServerNotification>
-) {
+async function handleDownload(args: z.infer<typeof downloadSchema>, signal: AbortSignal) {
     const deadline = Date.now() + normalizeSftpOperationTimeout(args.timeout)
     try {
-        extra?.signal.throwIfAborted()
+        signal.throwIfAborted()
         args.remotePath = normalizeRemotePath(args.alias, args.remotePath)
         const remaining = deadline - Date.now()
         if (remaining <= 0) {
@@ -1342,7 +1448,7 @@ async function handleDownload(
             args.localPath,
             undefined,
             undefined,
-            extra?.signal,
+            signal,
             remaining
         )
         return formatResult({ ...downloadResult, message: `Downloaded to ${args.localPath}` })
@@ -1355,8 +1461,8 @@ async function handleDownload(
                 local: summarizeLocalPathProbe(fileOps.probeLocalPath(args.localPath)),
                 localParent: summarizeLocalPathProbe(fileOps.probeLocalPath(path.dirname(args.localPath))),
                 remoteParent:
-                    !extra?.signal.aborted && Date.now() < deadline
-                        ? await probeRemoteParent(args.alias, args.remotePath, deadline - Date.now(), extra?.signal)
+                    !signal.aborted && Date.now() < deadline
+                        ? await probeRemoteParent(args.alias, args.remotePath, deadline - Date.now(), signal)
                         : undefined,
             },
         })
@@ -1393,7 +1499,8 @@ async function handleWriteFile(
             args.content,
             args.append,
             args.timeout,
-            extra?.signal
+            extra?.signal,
+            args.mode === undefined ? undefined : Number.parseInt(args.mode, 8)
         )
         return formatResult(result)
     } catch (error) {
@@ -1498,16 +1605,19 @@ async function handleFileInfo(args: z.infer<typeof fileInfoSchema>) {
     }
 }
 
-async function handleMkdir(args: z.infer<typeof mkdirSchema>) {
+async function handleMkdir(args: z.infer<typeof mkdirSchema>, signal?: AbortSignal) {
     try {
-        args.remotePath = normalizeRemotePath(args.alias, args.remotePath)
+        signal?.throwIfAborted()
+        const style = sessionManager.getRemotePathStyle(args.alias)
+        args.remotePath = sftpPath(args.remotePath, style)
         const success = await fileOps.mkdir(
             args.alias,
             args.remotePath,
             args.recursive,
             undefined,
             args.timeout,
-            sessionManager.getRemotePathStyle(args.alias)
+            style,
+            signal
         )
         const session = sessionManager.listSessionDetails().find((item) => item.alias === args.alias)
         const result = {
@@ -1518,7 +1628,8 @@ async function handleMkdir(args: z.infer<typeof mkdirSchema>) {
             creationIdentity: 'sftp_login',
         }
         try {
-            const info = await fileOps.getFileInfo(args.alias, args.remotePath, args.timeout)
+            signal?.throwIfAborted()
+            const info = await fileOps.getFileInfo(args.alias, args.remotePath, args.timeout, style, signal)
             return formatResult({
                 ...result,
                 owner: info.owner,
@@ -1531,60 +1642,100 @@ async function handleMkdir(args: z.infer<typeof mkdirSchema>) {
                 ...result,
                 operationStatus: 'completed',
                 retryable: false,
+                cancelled: signal?.aborted || undefined,
                 metadataStatus: 'unavailable',
                 metadataError: JSON.parse(formatFileOperationError(error).content[0].text),
             })
         }
     } catch (error) {
+        if (signal?.aborted) {
+            const outcome = sftpOperationOutcome(error)
+            return formatError(error, {
+                ...outcome,
+                operationStatus: outcome.failureStage === 'mkdir' ? outcome.operationStatus : 'failed',
+                cancelled: true,
+                retryable: false,
+            })
+        }
         return formatFileOperationError(error)
     }
 }
 
-async function handleSync(
+type SyncToolResult = SyncOperationResult & { isToolError?: true }
+
+type SyncProgress = {
+    signal: AbortSignal
+    onProgress: (progress: TransferProgress) => void
+    onDispatch: () => void
+}
+
+async function runSync(
     args: z.infer<typeof syncSchema>,
-    extra?: RequestHandlerExtra<ServerRequest, ServerNotification>
-) {
-    const startedAt = Date.now()
+    extra?: RequestHandlerExtra<ServerRequest, ServerNotification>,
+    background?: SyncProgress
+): Promise<SyncToolResult> {
     try {
-        args.remotePath = normalizeRemotePath(args.alias, args.remotePath)
+        return await sessionManager.withFileTransfer(args.alias, (sessionSignal) =>
+            syncOnSession(args, sessionSignal, extra, background)
+        )
+    } catch (error) {
+        return { ...errorResult(error), isToolError: true }
+    }
+}
+
+async function syncOnSession(
+    args: z.infer<typeof syncSchema>,
+    sessionSignal: AbortSignal,
+    extra?: RequestHandlerExtra<ServerRequest, ServerNotification>,
+    background?: SyncProgress
+): Promise<SyncToolResult> {
+    const startedAt = Date.now()
+    const requestSignal = background?.signal ?? extra?.signal
+    const signal = requestSignal ? AbortSignal.any([requestSignal, sessionSignal]) : sessionSignal
+    let remotePathStyle: RemotePathStyle
+    try {
+        signal.throwIfAborted()
+        remotePathStyle = sessionManager.getRemotePathStyle(args.alias)
+        args.remotePath = sftpPath(args.remotePath, remotePathStyle)
         const windows = sessionManager.getRemotePlatform(args.alias) === 'windows'
         if (
             windows &&
             (args.verifyOwner !== undefined || args.verifyMode !== undefined || args.verify?.owner || args.verify?.mode)
         ) {
-            return formatResult({
+            return {
                 success: false,
                 code: 'unsupported_remote_platform',
                 error: 'Windows SFTP owner/mode metadata cannot verify POSIX permissions; use verify.aclSddl',
-            })
+            }
         }
         if (!windows && args.verify?.aclSddl) {
-            return formatResult({
+            return {
                 success: false,
                 code: 'unsupported_remote_platform',
                 error: 'verify.aclSddl requires a Windows remote platform',
-            })
+            }
         }
     } catch (error) {
-        return formatError(error)
+        const cancelled = requestSignal?.aborted || undefined
+        return { ...errorResult(error), cancelled, isToolError: true }
     }
     const ownerModeRequested = args.verifyOwner !== undefined || args.verifyMode !== undefined
     if (ownerModeRequested && (args.direction !== 'upload' || args.dryRun)) {
-        return formatResult({
+        return {
             success: false,
             transferSuccess: false,
             code: 'UNSUPPORTED_SYNC_VERIFICATION',
             error:
                 'verifyOwner/verifyMode require a non-dryRun single-file upload; ' +
                 'use verify.owner/verify.mode for directory or download verification',
-        })
+        }
     }
     if (args.verify?.deletions && args.delete !== true) {
-        return formatResult({
+        return {
             success: false,
             code: 'DELETION_VERIFICATION_REQUIRES_DELETE',
             error: 'verify.deletions=true requires delete=true',
-        })
+        }
     }
     const operationTimeout = args.operationTimeout ?? 600_000
     const deadline = startedAt + operationTimeout
@@ -1596,7 +1747,7 @@ async function handleSync(
             fileOps.validateLocalPathPolicy(args.localPath)
         }
     } catch (error) {
-        return formatResult({
+        return {
             success: false,
             error: error instanceof Error ? error.message : String(error),
             diagnostics: {
@@ -1604,7 +1755,7 @@ async function handleSync(
                     fileOps.probeLocalPath(args.localPath, args.direction === 'upload' && args.followSymlinks === true)
                 ),
             },
-        })
+        }
     }
     const localBefore = fileOps.probeLocalPath(
         args.localPath,
@@ -1612,7 +1763,7 @@ async function handleSync(
     )
     const diagnostics: Record<string, unknown> = { localBefore: summarizeLocalPathProbe(localBefore) }
     if (ownerModeRequested && localBefore.exists && localBefore.isDirectory) {
-        return formatResult({
+        return {
             success: false,
             transferSuccess: false,
             code: 'UNSUPPORTED_SYNC_VERIFICATION',
@@ -1620,20 +1771,23 @@ async function handleSync(
                 'verifyOwner/verifyMode require a single-file upload; ' +
                 'use verify.owner/verify.mode for directory verification',
             diagnostics,
-        })
+        }
     }
     const controller = new AbortController()
     const control: DirectoryVerificationControl = {
         deadline,
-        signal: extra?.signal ? AbortSignal.any([controller.signal, extra.signal]) : controller.signal,
+        signal: AbortSignal.any([controller.signal, signal]),
     }
+    let dispatched = false
+    let transportResult: Awaited<ReturnType<typeof fileOps.syncFiles>> | undefined
     let progressWarning: string | undefined
     let lastProgressAt = -Infinity
     let progress = 0
     let progressPending = false
     const progressToken = extra?._meta?.progressToken
     const onProgress =
-        progressToken === undefined
+        background?.onProgress ??
+        (progressToken === undefined
             ? undefined
             : (update: TransferProgress): void => {
                   if (
@@ -1673,26 +1827,32 @@ async function handleSync(
                       .finally(() => {
                           progressPending = false
                       })
-              }
+              })
     const timer = setTimeout(
         () => controller.abort(new SftpOperationTimeoutError(operationTimeout)),
         Math.max(0, remainingTimeout())
     )
     try {
-        control.signal?.throwIfAborted()
-        const probeTimeout = remainingTimeout()
-        if (probeTimeout <= 0) {
-            // noinspection ExceptionCaughtLocallyJS — 超时仍保留传输诊断
-            throw new Error('sync operation timeout was exhausted before remote probing')
-        }
-        diagnostics.remoteParent = await probeRemoteParent(args.alias, args.remotePath, probeTimeout, control.signal)
-        if (remainingTimeout() <= 0) {
-            // noinspection ExceptionCaughtLocallyJS — 超时仍保留传输诊断
+        diagnostics.remoteParent = await probeRemoteParent(
+            args.alias,
+            args.remotePath,
+            remainingVerificationTimeout(control),
+            control.signal
+        )
+        if (syncInterruption(undefined, control).timedOut) {
+            // noinspection ExceptionCaughtLocallyJS — 此时尚未开始传输
             throw new Error('sync operation timeout was exhausted before transfer started')
         }
+        remainingVerificationTimeout(control)
         const remoteSource =
             args.direction === 'download'
-                ? await fileOps.getFileInfo(args.alias, args.remotePath, remainingTimeout(), undefined, control.signal)
+                ? await fileOps.getFileInfo(
+                      args.alias,
+                      args.remotePath,
+                      remainingVerificationTimeout(control),
+                      remotePathStyle,
+                      control.signal
+                  )
                 : undefined
         const sourceIsDirectory =
             args.direction === 'upload' ? localBefore.exists && localBefore.isDirectory : remoteSource!.isDirectory
@@ -1703,7 +1863,7 @@ async function handleSync(
             !args.dryRun &&
             (remoteParent.exists === false || (remoteParent.exists === true && remoteParent.isDirectory === false))
         ) {
-            return formatResult({
+            return {
                 success: false,
                 transferSuccess: false,
                 operationStatus: 'failed',
@@ -1713,15 +1873,15 @@ async function handleSync(
                     ? '远端父目录不存在，请先用 ssh_mkdir 创建后重新上传'
                     : '远端父路径是文件，请改用目录作为父路径',
                 diagnostics,
-            })
+            }
         }
         if (!sourceIsDirectory && (args.verify?.count || args.verify?.deletions || args.verify?.staleFiles)) {
-            return formatResult({
+            return {
                 success: false,
                 transferSuccess: false,
                 code: 'DIRECTORY_VERIFICATION_REQUIRES_DIRECTORY',
                 error: 'verify.count, verify.deletions and verify.staleFiles require a directory source',
-            })
+            }
         }
         const sourceSize = args.direction === 'upload' && localBefore.exists ? localBefore.size : remoteSource?.size
         const maxFileBytes = Math.min(
@@ -1729,7 +1889,7 @@ async function handleSync(
             args.verify?.maxTotalBytes ?? DIRECTORY_VERIFY_DEFAULT_MAX_TOTAL_BYTES
         )
         if (!sourceIsDirectory && args.verify?.sha256 && sourceSize !== undefined && sourceSize > maxFileBytes) {
-            return formatResult({
+            return {
                 success: false,
                 transferSuccess: false,
                 verificationRequested: true,
@@ -1739,7 +1899,7 @@ async function handleSync(
                 error: 'file verification byte budget exceeded before transfer',
                 sourceSize,
                 maxBytes: maxFileBytes,
-            })
+            }
         }
         let deletionBaseline: DirectoryManifest | undefined
         try {
@@ -1757,32 +1917,27 @@ async function handleSync(
         } catch (error) {
             const failure = syncVerificationError(error, control)
             const verification = verificationErrorDetails(failure)
-            return formatResult({
+            return {
                 success: false,
                 transferSuccess: false,
                 verificationRequested: true,
                 verificationSuccess: false,
                 verificationStatus: 'error',
                 failedChecks: ['deletions'],
+                ...syncInterruption(error, control),
                 error:
                     'Deletion baseline capture failed: ' +
                     `${failure instanceof Error ? failure.message : String(failure)}`,
                 verification,
                 diagnostics,
-            })
+            }
         }
 
-        const transferTimeout = remainingTimeout()
-        if (transferTimeout <= 0) {
-            return formatResult({
-                success: false,
-                error: 'sync operation timeout was exhausted before transfer started',
-                diagnostics,
-            })
-        }
+        const transferTimeout = remainingVerificationTimeout(control)
         const syncResult = await fileOps.syncFiles(args.alias, args.localPath, args.remotePath, args.direction, {
             delete: args.delete,
             dryRun: args.dryRun,
+            preserveOwnerGroup: args.preserveOwnerGroup,
             exclude: args.exclude,
             recursive: args.recursive,
             followSymlinks: args.followSymlinks,
@@ -1794,31 +1949,34 @@ async function handleSync(
             operationTimeout: transferTimeout,
             deadline,
             signal: control.signal,
-            remotePathStyle: sessionManager.getRemotePathStyle(args.alias),
+            sessionSignal,
+            remotePathStyle,
             onProgress,
+            onDispatch: () => {
+                dispatched = true
+                background?.onDispatch()
+            },
         })
+        transportResult = syncResult
         const localAfter = fileOps.probeLocalPath(
             args.localPath,
             args.direction === 'upload' && args.followSymlinks === true
         )
         diagnostics.localAfter = summarizeLocalPathProbe(localAfter)
-        const transferredLocal =
-            args.direction === 'download' && !sourceIsDirectory && localAfter.exists && localAfter.isDirectory
-                ? fileOps.probeLocalPath(
-                      path.join(
-                          localAfter.expandedPath,
-                          remotePathModule(sessionManager.getRemotePathStyle(args.alias)).basename(args.remotePath)
-                      )
-                  )
-                : localAfter
         const verificationRequested = Boolean(
             args.verifyOwner !== undefined || args.verifyMode !== undefined || args.verify !== undefined
         )
         let verification: Record<string, unknown> | undefined
         let verificationError: unknown
         let contentVerification: Record<string, unknown> | undefined
+        const verificationStartedAt = Date.now()
         if (verificationRequested && syncResult.success) {
             try {
+                remainingVerificationTimeout(control)
+                const transferredLocal =
+                    remoteSource && !sourceIsDirectory && localAfter.exists && localAfter.isDirectory
+                        ? fileOps.probeLocalPath(path.join(localAfter.expandedPath, remoteSource.name))
+                        : localAfter
                 const ownerModeVerification = await buildSyncUploadVerification(
                     args,
                     args.direction === 'upload' ? localBefore : localAfter,
@@ -1852,16 +2010,41 @@ async function handleSync(
                 status: verificationError ? 'error' : contentVerification?.skipped ? 'skipped' : 'completed',
                 hashAlgorithm: 'sha256',
                 hashMatch: (contentVerification?.checks as Record<string, boolean> | undefined)?.sha256,
-                local: { ...(syncResult.verification.local as object), sha256: local?.sha256 },
-                remote: { ...(syncResult.verification.remote as object), sha256: remote?.sha256 },
+                local:
+                    local?.sha256 === undefined
+                        ? syncResult.verification.local
+                        : { ...(syncResult.verification.local as object), sha256: local.sha256 },
+                remote:
+                    remote?.sha256 === undefined
+                        ? syncResult.verification.remote
+                        : { ...(syncResult.verification.remote as object), sha256: remote.sha256 },
                 ...(verificationError ? verificationErrorDetails(verificationError) : {}),
             }
         }
         const verificationMessage =
             verificationError instanceof Error ? verificationError.message : String(verificationError)
-        return formatResult({
+        return {
             ...syncResult,
             ...outcome,
+            cancelled:
+                syncResult.cancelled ||
+                (verificationError instanceof VerificationStageError &&
+                    verificationError.failureStage === 'verification_cancelled') ||
+                undefined,
+            phaseStatus: { ...syncResult.phaseStatus, verification: outcome.verificationStatus },
+            phaseDurations: {
+                ...syncResult.phaseDurations,
+                verification:
+                    verificationRequested && syncResult.success && !args.dryRun
+                        ? Date.now() - verificationStartedAt
+                        : undefined,
+                total: Date.now() - startedAt,
+            },
+            timedOut:
+                syncResult.timedOut ||
+                (verificationError instanceof VerificationStageError &&
+                    verificationError.failureStage === 'verification_timeout') ||
+                undefined,
             error:
                 verificationError === undefined
                     ? undefined
@@ -1873,15 +2056,46 @@ async function handleSync(
             remotePath: args.remotePath,
             diagnostics,
             ...(progressWarning ? { progressWarning } : {}),
-        })
+        }
     } catch (error) {
-        return formatError(error, {
-            ...sftpOperationOutcome(error),
+        const outcome = sftpOperationOutcome(error)
+        const phaseDurations = outcome.phaseDurations
+        const operationStatus = transportResult?.operationStatus ?? (dispatched ? 'unknown' : 'failed')
+        const failure = errorResult(error, {
+            ...outcome,
+            ...(phaseDurations && typeof phaseDurations === 'object'
+                ? { phaseDurations: { ...phaseDurations, total: Date.now() - startedAt } }
+                : {}),
+            operationStatus,
+            transferSuccess: transportResult?.success ?? false,
+            ...(!dispatched && !transportResult ? { failureStage: outcome.failureStage ?? 'preflight' } : {}),
+            ...syncInterruption(error, control),
             diagnostics,
             ...(progressWarning ? { progressWarning } : {}),
         })
+        if (failure.details && typeof failure.details === 'object' && 'operationStatus' in failure.details) {
+            failure.details = { ...failure.details, operationStatus }
+        }
+        return { ...transportResult, ...failure, isToolError: true }
     } finally {
         clearTimeout(timer)
+    }
+}
+
+function startBackgroundSync(args: z.infer<typeof syncSchema>, signal?: AbortSignal) {
+    try {
+        signal?.throwIfAborted()
+        const operation = sessionManager.startSyncOperation(args.alias, async (syncSignal, onProgress, onDispatch) => {
+            const { isToolError: _isToolError, ...result } = await runSync(args, undefined, {
+                signal: syncSignal,
+                onProgress,
+                onDispatch,
+            })
+            return result
+        })
+        return formatResult({ success: true, ...operation })
+    } catch (error) {
+        return formatError(error)
     }
 }
 
@@ -1891,10 +2105,12 @@ export function registerFileTools(server: McpServer): void {
     server.registerTool(
         'ssh_upload',
         {
-            description: '上传本地文件到远程服务器。timeout 限制单个 SFTP 操作，超时后远端传输状态可能未知。',
+            description:
+                '上传本地文件到远程服务器；timeout 限制单个 SFTP 操作。取消后停止后续传输、校验和提交；' +
+                '已派发但结果未确认的写入或 rename 返回 operationStatus=unknown',
             inputSchema: uploadSchema,
         },
-        (args) => handleUpload(args)
+        (args, extra) => runFileTransfer(args.alias, extra?.signal, (signal) => handleUpload(args, signal))
     )
 
     server.registerTool(
@@ -1905,7 +2121,7 @@ export function registerFileTools(server: McpServer): void {
                 '限制下载与失败诊断的总期限，取消或超期后停止远端探测。',
             inputSchema: downloadSchema,
         },
-        (args, extra) => handleDownload(args, extra)
+        (args, extra) => runFileTransfer(args.alias, extra?.signal, (signal) => handleDownload(args, signal))
     )
 
     server.registerTool(
@@ -1920,7 +2136,7 @@ export function registerFileTools(server: McpServer): void {
     server.registerTool(
         'ssh_write_file',
         {
-            description: '写入内容到远程文件。timeout 限制单个 SFTP 操作，超时后远端写入状态可能未知。',
+            description: '写入远程文件；mode 仅用于 POSIX 新文件，权限校验通过才写入，超时后远端写入状态可能未知',
             inputSchema: writeFileSchema,
         },
         (args, extra) => handleWriteFile(args, extra)
@@ -1950,10 +2166,12 @@ export function registerFileTools(server: McpServer): void {
         'ssh_mkdir',
         {
             description:
-                '以 SFTP 登录身份创建远程目录，连接 runAs 仅影响命令执行；返回实际 owner、group 和 mode，不自动修改权限；创建已确认后元信息读取失败时保持 success=true，metadataStatus=unavailable，可用 ssh_file_info 重新读取元信息',
+                '以 SFTP 登录身份创建远程目录，连接 runAs 仅影响命令执行；返回实际 owner、group 和 mode，不自动修改权限；' +
+                '取消后停止创建后续目录和读取元信息；创建已确认后元信息不可用时保持 success=true，metadataStatus=unavailable；' +
+                '已派发但结果未确认时返回 operationStatus=unknown 和 mkdirPath，可用 ssh_file_info 检查',
             inputSchema: mkdirSchema,
         },
-        (args) => handleMkdir(args)
+        (args, extra) => handleMkdir(args, extra?.signal)
     )
 
     server.registerTool(
@@ -1962,10 +2180,13 @@ export function registerFileTools(server: McpServer): void {
             description:
                 '智能文件同步（支持目录递归）\n' +
                 '\n' +
-                '只有直连且使用已校验 key path 或可用 SSH agent 的 session 才探测 rsync；password、inline ' +
-                'key 和 jump host session 使用 SFTP\n' +
-                '满足 rsync 条件且本地、远端均可用 rsync 时使用 rsync，否则使用 SFTP\n' +
+                '复用 OpenSSH 主连接时只使用 rsync；本机或远端能力预检超时返回 timedOut=true 和阶段耗时\n' +
+                '其他会话中，仅直连且使用已校验 key path 或可用 SSH agent 的会话探测 rsync；' +
+                '本地、远端均可用 rsync 时使用 rsync，其余情况使用 SFTP\n' +
                 'rsync 可实现增量传输，对大目录同步效率更高\n' +
+                'SFTP 目录传输和预览共用服务端字节预算（SSH_MCP_SFTP_MAX_BYTES，默认 10 GiB），与 verify 校验预算独立；' +
+                '超限返回 code=SFTP_SYNC_BYTE_LIMIT 和实际 maxBytes\n' +
+                'background=true 返回 operationId；使用 ssh_operation_status 查询，使用 ssh_operation_read 读取结果\n' +
                 '\n' +
                 '用途：\n' +
                 '- 同步本地目录到远程\n' +
@@ -1980,6 +2201,12 @@ export function registerFileTools(server: McpServer): void {
                 '- 排除文件: ssh_sync(..., exclude=["*.log", "node_modules"])',
             inputSchema: syncSchema,
         },
-        (args, extra) => handleSync(args, extra)
+        async (args, extra) => {
+            if (args.background) {
+                return startBackgroundSync(args, extra?.signal)
+            }
+            const { isToolError, ...result } = await runSync(args, extra)
+            return { ...formatResult(result), ...(isToolError ? { isError: true } : {}) }
+        }
     )
 }

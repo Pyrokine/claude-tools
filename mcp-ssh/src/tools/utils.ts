@@ -29,28 +29,20 @@ export function formatResult(data: unknown) {
     }
 }
 
-/**
- * 格式化错误响应
- */
-export function formatError(error: unknown, context: Record<string, unknown> = {}) {
+export function errorResult(error: unknown, context: Record<string, unknown> = {}) {
     const message = error instanceof Error ? error.message : String(error)
     const details =
         typeof error === 'object' && error !== null && 'details' in error
             ? (error as { details: unknown }).details
             : undefined
-    return {
-        content: [
-            {
-                type: 'text' as const,
-                text: JSON.stringify(
-                    { success: false, error: message, ...(details ? { details } : {}), ...context },
-                    null,
-                    2
-                ),
-            },
-        ],
-        isError: true,
-    }
+    return { success: false as const, error: message, ...(details ? { details } : {}), ...context }
+}
+
+/**
+ * 格式化错误响应
+ */
+export function formatError(error: unknown, context: Record<string, unknown> = {}) {
+    return { ...formatResult(errorResult(error, context)), isError: true }
 }
 
 /**

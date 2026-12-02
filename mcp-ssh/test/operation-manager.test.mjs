@@ -526,3 +526,83 @@ test('tracked operation retains a partial stderr preamble when the stream closes
     assert.equal(status.stderrBytes, Buffer.byteLength('profile warning without newline'))
     assert.equal(manager.read(started.operationId).stderr, 'profile warning without newline')
 })
+
+test('N148 bounded operation wait returns on timeout, cancellation, and command completion', async (t) => {
+    const channel = createChannel()
+    const manager = new OperationManager({
+        async openStream(_alias, _command, marker, _options, adopt) {
+            adopt(channel)
+            channel.stderr.write(`__MCP_SSH_OPERATION__:${marker}:4321:0\n`)
+        },
+        async cancelRemote() {
+            assert.fail('a status wait cannot cancel a command')
+        },
+    })
+    t.after(() => manager.close())
+    const { operationId } = await manager.start('fixture', 'synthetic')
+    assert.equal((await manager.wait(operationId, 1)).status, 'running')
+    await assert.rejects(manager.wait(operationId, 30_001), /waitMs/)
+    const controller = new AbortController()
+    const cancelled = assert.rejects(manager.wait(operationId, 30_000, controller.signal), /cancelled wait/)
+    const wait1 = manager.wait(operationId, 30_000)
+    const wait2 = manager.wait(operationId, 30_000)
+    controller.abort(new Error('cancelled wait'))
+    await cancelled
+    assert.equal(manager.status(operationId).status, 'running')
+    channel.emit('close', 0)
+    assert.deepEqual(
+        (await Promise.all([wait1, wait2])).map(({ status }) => status),
+        ['completed', 'completed']
+    )
+    assert.equal((await manager.wait(operationId, 30_000)).status, 'completed')
+})
+
+test('N254 alias disconnect signals background sync and shutdown waits for local cleanup', async (t) => {
+    const manager = new OperationManager({
+        async openStream() {
+            assert.fail('file sync must not open a tracked command')
+        },
+        async cancelRemote() {
+            assert.fail('file sync has no PID to signal')
+        },
+    })
+    t.after(() => manager.close())
+    const queued = manager.startSync('queued', () => assert.fail('disconnected operation must not run'))
+    manager.markAliasDisconnected('queued')
+    const queuedFinal = await manager.wait(queued.operationId, 2_000)
+    const queuedBody = JSON.parse(manager.read(queued.operationId).stdout)
+    assert.equal(queuedFinal.status, 'cancelled')
+    assert.equal(queuedBody.status, queuedFinal.status)
+    assert.equal(queuedBody.operationStatus, 'failed')
+    assert.equal(queuedBody.transferSuccess, false)
+    assert.equal(queuedBody.cancelled, true)
+
+    const started = createDeferred()
+    const cleanup = createDeferred()
+    const operation = manager.startSync('fixture', async (signal, _progress, onDispatch) => {
+        onDispatch()
+        started.resolve(signal)
+        await cleanup.promise
+        return { success: false, output: 'fixture result' }
+    })
+    t.after(() => cleanup.resolve())
+    const signal = await started.promise
+    assert.throws(() => manager.startSync('fixture', () => assert.fail('already active')), /already has an active/)
+    manager.markAliasDisconnected('fixture')
+    assert.equal(signal.aborted, true)
+    let completed = false
+    const shutdown = manager.waitForSyncs().then(() => {
+        completed = true
+    })
+    await waitForEvents()
+    assert.equal(completed, false)
+    cleanup.resolve()
+    await shutdown
+    const final = manager.status(operation.operationId)
+    const body = JSON.parse(manager.read(operation.operationId).stdout)
+    assert.equal(final.status, 'unknown')
+    assert.equal(body.status, final.status)
+    assert.equal(body.operationStatus, 'unknown')
+    assert.equal(body.transferSuccess, false)
+    assert.equal(body.output, 'fixture result')
+})

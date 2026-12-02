@@ -6,7 +6,7 @@ import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import ssh2, { type ServerHostKeyAlgorithm } from 'ssh2'
 import { validateKnownHostsPath } from './security.js'
-import { DEFAULT_EXEC_TIMEOUT_MS, type ConnectionFailureDetails } from './types.js'
+import { type ConnectionFailureDetails, DEFAULT_EXEC_TIMEOUT_MS } from './types.js'
 import { checkWindowsAcl, checkWindowsKnownHostsIntegrity, getWindowsPowerShellEnv } from './windows-acl.js'
 
 export interface HostKeyTrust {
@@ -31,26 +31,30 @@ function assertVerificationActive(signal?: AbortSignal, deadline?: number): void
     }
 }
 
+export function assertPosixKnownHostsIntegrity(filePath: string): void {
+    let current = filePath
+    for (;;) {
+        const stats = fs.statSync(current)
+        const trustedOwner = stats.uid === 0 || stats.uid === process.getuid?.()
+        const stickyDirectory = stats.isDirectory() && (stats.mode & 0o1000) !== 0
+        if (!trustedOwner || ((stats.mode & 0o022) !== 0 && !stickyDirectory)) {
+            throw new HostKeyError(`known_hosts has an untrusted owner or writer: ${current}`)
+        }
+        const parent = path.dirname(current)
+        if (parent === current) {
+            return
+        }
+        current = parent
+    }
+}
+
 function assertIntegrity(filePath: string, signal?: AbortSignal, deadline?: number): void {
     assertVerificationActive(signal, deadline)
     try {
         if (process.platform === 'win32') {
             checkWindowsKnownHostsIntegrity(filePath, deadline)
-            return
-        }
-        let current = filePath
-        for (;;) {
-            const stats = fs.statSync(current)
-            const trustedOwner = stats.uid === 0 || stats.uid === process.getuid?.()
-            const stickyDirectory = stats.isDirectory() && (stats.mode & 0o1000) !== 0
-            if (!trustedOwner || ((stats.mode & 0o022) !== 0 && !stickyDirectory)) {
-                throw new HostKeyError(`known_hosts has an untrusted owner or writer: ${current}`)
-            }
-            const parent = path.dirname(current)
-            if (parent === current) {
-                return
-            }
-            current = parent
+        } else {
+            assertPosixKnownHostsIntegrity(filePath)
         }
     } finally {
         assertVerificationActive(signal, deadline)

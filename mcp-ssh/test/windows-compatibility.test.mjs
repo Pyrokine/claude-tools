@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough, Readable, Writable } from 'node:stream'
 import test from 'node:test'
-import ssh2, { Client } from 'ssh2'
+import { Client } from 'ssh2'
 import { KnownHosts } from '../dist/known-hosts.js'
 
 import { classifyCommandRisk } from '../dist/command-risk.js'
@@ -48,7 +48,8 @@ import {
     windowsTemporaryPathScript,
 } from '../dist/windows-acl.js'
 
-const fixtureHostKey = ssh2.utils.parseKey(ssh2.utils.generateKeyPairSync('ed25519').public).getPublicSSH()
+// RFC 8032 test vector public key in SSH wire format.
+const fixtureHostKey = Buffer.from('AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea', 'base64')
 const fixtureTrustFile = path.join(os.homedir(), '.ssh', `known_hosts-fixture-${process.pid}`)
 
 function fixture(t, getManager = undefined) {
@@ -104,6 +105,21 @@ function content(response) {
     return JSON.parse(response.content[0].text)
 }
 
+function decodeWindowsControl(command, options) {
+    const isEncoded = command.startsWith('powershell.exe ')
+    const shell = isEncoded ? 'cmd' : 'powershell'
+    const length = buildRemoteCommand(command, shell, undefined, { FIXTURE_VALUE: 'space value' }).length
+    assert.ok(length <= 8191, `${shell} control command is ${length} characters`)
+    assert.equal(options.useLoginUser, true)
+    const runner = isEncoded ? Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le') : command
+    assert.match(runner, /\[Console\]::In.ReadLine\(\)/)
+    const [encoded, input, end, ...extra] = options.stdin.split('\n')
+    assert.ok(encoded)
+    assert.equal(end, '')
+    assert.equal(extra.length, 0)
+    return { script: Buffer.from(encoded, 'base64').toString('utf16le'), input }
+}
+
 function remoteFile(bytes, events = []) {
     return {
         stat(_name, callback) {
@@ -149,7 +165,7 @@ test(
         await manager.connect({ host: 'example.com', port: 22, username: 'test', alias: 'agent-fixture', agent: sock })
         assert.equal(connects[0].agent, sock)
         // A regular file is not an OpenSSH socket.
-        assert.equal(manager.getExternalTransferCapability('agent-fixture').rsyncEligible, false)
+        assert.equal((await manager.getExternalTransferCapability('agent-fixture')).rsyncEligible, false)
         manager.disconnect('agent-fixture')
         if (process.platform !== 'win32') {
             await assert.rejects(
@@ -633,8 +649,9 @@ test(
             manager.getSftp = originalSftp
             manager.sessions.delete(alias)
         })
-        manager.exec = async (_alias, command) => {
-            const decoded = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+        manager.exec = async (_alias, command, options) => {
+            const { script: decoded, input } = decodeWindowsControl(command, options)
+            assert.equal(input, '')
             if (decoded.includes('GetTempPath')) {
                 assert.match(decoded, /GetAccessRules/)
                 assert.match(decoded, /DeleteSubdirectoriesAndFiles/)
@@ -999,10 +1016,8 @@ test(
             reconnectAttempts: 0,
             manualClose: false,
         })
-        sessionManager.exec = async (_alias, command) => {
-            const decoded = command.startsWith('powershell.exe')
-                ? Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
-                : command
+        sessionManager.exec = async (_alias, command, options) => {
+            const decoded = options.useLoginUser ? decodeWindowsControl(command, options).script : command
             if (decoded.includes('GetTempPath')) {
                 order.push('path')
                 return {
@@ -1019,7 +1034,9 @@ test(
                 return { success: true, stdout: 'usable\r\n', stderr: '', exitCode: 0 }
             }
             order.push('exec')
-            assert.match(command, /^cmd\.exe \/D \/C "C:\\Temp\\mcp-ssh-script-/)
+            const runner = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+            assert.match(runner, /^& 'cmd' \/D \/V:OFF \/C '"C:\\Temp\\mcp-ssh-script-/)
+            assert.ok(runner.endsWith('; exit $LASTEXITCODE'))
             return { success: true, stdout: 'executed', stderr: '', exitCode: 0 }
         }
         sessionManager.getSftp = async () => ({
@@ -1062,19 +1079,27 @@ test('I005 Windows interpreter args reach the selected host after private script
     const alias = 'owned-windows-argv'
     const originalExec = sessionManager.exec
     const originalSftp = sessionManager.getSftp
+    const stdin = 'fixture input: 中文\n'
+    const cwd = 'C:\\Work Space 例'
+    const env = { FIXTURE_VALUE: 'two words 中文' }
     let invocation
-    sessionManager.exec = async (_alias, command) => {
-        const decoded = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
-        if (decoded.includes('GetTempPath')) {
-            const name = decoded.match(/mcp-ssh-script-[a-f0-9-]+\.(?:cmd|ps1)/)?.[0]
-            assert.ok(name)
-            return { success: true, stdout: `C:\\Temp\\${name}\r\n`, stderr: '', exitCode: 0 }
-        }
-        if (decoded.includes('SetAccessRuleProtection')) {
+    sessionManager.exec = async (_alias, command, options) => {
+        if (options.useLoginUser) {
+            const { script, input } = decodeWindowsControl(command, options)
+            assert.equal(input, '')
+            if (script.includes('GetTempPath')) {
+                const name = script.match(/mcp-ssh-script-[a-f0-9-]+\.(?:cmd|ps1)/)?.[0]
+                assert.ok(name)
+                return { success: true, stdout: `C:\\Temp Space 例\\${name}\r\n`, stderr: '', exitCode: 0 }
+            }
+            assert.match(script, /SetAccessRuleProtection/)
             return { success: true, stdout: 'usable\r\n', stderr: '', exitCode: 0 }
         }
-        invocation = decoded
-        return { success: true, stdout: 'owned', stderr: '', exitCode: 0 }
+        assert.equal(options.stdin, stdin)
+        assert.equal(options.cwd, cwd)
+        assert.deepEqual(options.env, env)
+        invocation = command
+        return { success: false, stdout: 'owned', stderr: '', exitCode: 23 }
     }
     sessionManager.getSftp = async () => ({
         createWriteStream() {
@@ -1095,32 +1120,55 @@ test('I005 Windows interpreter args reach the selected host after private script
         sessionManager.sessions.delete(alias)
     })
     const tool = tools(registerExecTools).get('ssh_exec_script')
-    for (const interpreter of ['cmd', 'powershell']) {
-        await t.test(interpreter, async () => {
-            sessionManager.sessions.set(alias, {
-                client: {},
-                connected: true,
-                manualClose: false,
-                reconnectAttempts: 0,
-                connectedAt: 1,
-                lastUsedAt: 1,
-                config: {
-                    host: 'example.com',
-                    username: 'owned',
-                    remotePlatform: 'windows',
-                    commandShell: interpreter,
-                    remotePathStyle: 'sftp-posix',
-                },
+    for (const commandShell of ['cmd', 'powershell']) {
+        for (const interpreter of ['cmd', 'powershell']) {
+            await t.test(`${commandShell} → ${interpreter}`, async () => {
+                sessionManager.sessions.set(alias, {
+                    client: {},
+                    connected: true,
+                    manualClose: false,
+                    reconnectAttempts: 0,
+                    connectedAt: 1,
+                    lastUsedAt: 1,
+                    config: {
+                        host: 'example.com',
+                        username: 'owned',
+                        remotePlatform: 'windows',
+                        commandShell,
+                        remotePathStyle: 'sftp-posix',
+                    },
+                })
+                const interpreterArgs =
+                    interpreter === 'cmd' ? ['/Q'] : ['-NoProfile', '-ExecutionPolicy', 'RemoteSigned']
+                const args = tool.schema.inputSchema.parse({
+                    alias,
+                    script: 'echo owned',
+                    interpreter,
+                    interpreterArgs,
+                    cwd,
+                    env,
+                    stdin,
+                })
+                const result = content(await tool.handler(args))
+                assert.equal(result.success, false, JSON.stringify(result))
+                assert.equal(result.exitCode, 23)
+                assert.equal(result.stdout, 'owned')
+                assert.equal(invocation.startsWith('powershell.exe '), commandShell === 'cmd')
+                const runner =
+                    commandShell === 'cmd'
+                        ? Buffer.from(invocation.split(' ').at(-1), 'base64').toString('utf16le')
+                        : invocation
+                assert.ok(runner.startsWith(`& '${interpreter}' `))
+                assert.ok(runner.includes(interpreterArgs.map((value) => `'${value}'`).join(' ')))
+                assert.match(
+                    runner,
+                    interpreter === 'cmd'
+                        ? /\/D \/V:OFF \/C '"C:\\Temp Space 例\\mcp-ssh-script-/
+                        : /-File 'C:\\Temp Space 例\\mcp-ssh-script-/
+                )
+                assert.ok(runner.endsWith('; exit $LASTEXITCODE'))
             })
-            const interpreterArgs = interpreter === 'cmd' ? ['/Q'] : ['-NoProfile', '-ExecutionPolicy', 'RemoteSigned']
-            const args = tool.schema.inputSchema.parse({ alias, script: 'echo owned', interpreter, interpreterArgs })
-            const result = content(await tool.handler(args))
-            assert.equal(result.success, true, JSON.stringify(result))
-            assert.ok(invocation.startsWith(`& '${interpreter}' `))
-            assert.ok(invocation.includes(interpreterArgs.map((value) => `'${value}'`).join(' ')))
-            assert.match(invocation, interpreter === 'cmd' ? /\/D \/V:OFF \/S \/C/ : /-File 'C:\\Temp\\mcp-ssh-script-/)
-            assert.ok(invocation.endsWith('; exit $LASTEXITCODE'))
-        })
+        }
     }
 })
 
@@ -1178,18 +1226,46 @@ test('S4: Windows rejects a shared temporary directory before writing script con
 })
 
 test('S4: remote script cleanup respects the caller timeout when SFTP stops responding', async (t) => {
-    const original = sessionManager.getSftp
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+    const startedAt = Date.now()
+    const total = 20
+    const setup = 8
+    const remotePath = 'C:\\Temp\\script.ps1'
+    const unlinked = []
+    let resolveDispatch
+    const dispatched = new Promise((resolve) => {
+        resolveDispatch = resolve
+    })
     let closed = 0
-    sessionManager.getSftp = async () => ({
-        unlink() {},
+    const sftp = {
+        unlink(name) {
+            unlinked.push(name)
+            resolveDispatch()
+        },
         end() {
             ++closed
         },
+    }
+    t.mock.method(sessionManager, 'getSftp', () => new Promise((resolve) => setTimeout(() => resolve(sftp), setup)))
+    const failed = assert.rejects(removeRemoteFile('fixture', remotePath, total), (error) => {
+        assert.equal(error.name, 'SftpOperationTimeoutError')
+        assert.equal(error.timeout, total - setup)
+        assert.equal(error.details.operationStatus, 'unknown')
+        assert.equal(Date.now() - startedAt, total)
+        return true
     })
-    t.after(() => {
-        sessionManager.getSftp = original
-    })
-    await assert.rejects(removeRemoteFile('fixture', 'C:\\Temp\\script.ps1', 20), /timed out after 20ms/)
+    t.mock.timers.tick(setup)
+    await dispatched
+    assert.equal(Date.now() - startedAt, setup)
+    t.mock.timers.tick(total - setup - 1)
+    assert.equal(closed, 0)
+    t.mock.timers.tick(1)
+    const settled = await Promise.race([
+        failed.then(() => true),
+        new Promise((resolve) => setImmediate(() => resolve(false))),
+    ])
+    assert.equal(settled, true, 'cleanup must settle at its original deadline')
+    assert.deepEqual(unlinked, [remotePath])
     assert.equal(closed, 1)
 })
 
@@ -1232,6 +1308,7 @@ test(
             hasJumpHost: false,
             routeSafeForOpenSsh: true,
             rsyncEligible: true,
+            rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
             decisionReason: 'direct_ssh_agent_socket',
             rsyncExecutable: 'C:\\Rsync Tools\\rsync.exe',
             rsyncProfile: 'msys2',
@@ -1259,7 +1336,7 @@ test(
         const args = fs.readFileSync(argsFile).toString('utf8').split('\n').filter(Boolean)
         assert.ok(args.includes('--protect-args'))
         assert.ok(args.some((arg) => arg.includes("--rsync-path=& 'C:\\Rsync Tools\\rsync.exe'")))
-        assert.ok(args.includes('tester@example.com:/c/Remote Files/target.txt'))
+        assert.ok(args.includes('tester@mcp-ssh-rsync:/c/Remote Files/target.txt'))
     }
 )
 
@@ -1294,6 +1371,7 @@ test('S8: remote shell mismatch falls back before rsync transfers data', async (
         hasJumpHost: false,
         routeSafeForOpenSsh: true,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'direct_ssh_agent_socket',
         commandShell: 'powershell',
         rsyncProfile: 'msys2',
@@ -1340,7 +1418,7 @@ test('S8: remote shell mismatch falls back before rsync transfers data', async (
     assert.equal(fs.existsSync(rsyncCalled), false)
 })
 
-test('S8: Windows rsync requires explicit profile even with an otherwise usable key path', (t) => {
+test('S8: Windows rsync requires explicit profile even with an otherwise usable key path', async (t) => {
     if (process.platform === 'win32') {
         t.skip('POSIX key mode fixture; Windows key DACL requires native runner')
         return
@@ -1352,6 +1430,7 @@ test('S8: Windows rsync requires explicit profile even with an otherwise usable 
     fs.chmodSync(keyPath, 0o600)
     const config = { host: 'example.com', username: 'tester', privateKeyPath: keyPath, remotePlatform: 'windows' }
     manager.sessions.set('win', {
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         client: {},
         config,
         connected: true,
@@ -1360,10 +1439,13 @@ test('S8: Windows rsync requires explicit profile even with an otherwise usable 
         reconnectAttempts: 0,
         manualClose: false,
     })
-    assert.equal(manager.getExternalTransferCapability('win').decisionReason, 'rsync_profile_required_for_windows')
-    assert.equal(manager.getExternalTransferCapability('win').rsyncEligible, false)
+    assert.equal(
+        (await manager.getExternalTransferCapability('win')).decisionReason,
+        'rsync_profile_required_for_windows'
+    )
+    assert.equal((await manager.getExternalTransferCapability('win')).rsyncEligible, false)
     config.rsyncProfile = 'native-win32'
-    assert.equal(manager.getExternalTransferCapability('win').rsyncEligible, true)
+    assert.equal((await manager.getExternalTransferCapability('win')).rsyncEligible, true)
     manager.operationManager.close()
 })
 
@@ -1432,8 +1514,9 @@ test(
             end() {},
         }
         sessionManager.getSftp = async () => sftp
-        sessionManager.exec = async (_alias, command) => {
-            const script = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+        sessionManager.exec = async (_alias, command, options) => {
+            const { script, input } = decodeWindowsControl(command, options)
+            assert.equal(input, '')
             assert.match(script, /Get-Acl -LiteralPath 'C:\\Remote Data'/)
             return { success: true, stdout: 'D:PAI(A;;FA;;;SY)\r\n', stderr: '', exitCode: 0 }
         }
@@ -1621,9 +1704,10 @@ test(
         for (const name of names) {
             fs.mkdirSync(path.join(nativeCollision, name), { recursive: true })
         }
-        const query = encodedPowershell(windowsCaseSemanticsScript(directory, names)).split(' ').at(-1)
+        const query = encodedPowershell(windowsCaseSemanticsScript(directory)).split(' ').at(-1)
         const nativeQuery = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', query], {
             env: getWindowsPowerShellEnv(),
+            input: `${Buffer.from(JSON.stringify(names)).toString('base64')}\n`,
             encoding: 'utf8',
             timeout: 10000,
         })
@@ -1774,9 +1858,16 @@ test('R1: public Windows upload refuses case collisions before any transfer or m
     if (!prepareCaseSensitiveDirectory(t, source)) {
         return
     }
-    fs.writeFileSync(path.join(source, 'a.txt'), 'lower')
-    fs.writeFileSync(path.join(source, 'A.txt'), 'upper')
-    assert.deepEqual(fs.readdirSync(source).sort(), ['A.txt', 'a.txt'])
+    const names = [
+        'a.txt',
+        'A.txt',
+        ...Array.from({ length: 48 }, (_, index) => `${index} ${'名称'.repeat(28)}.txt`),
+        "note '中文'.txt",
+    ]
+    for (const name of names) {
+        fs.writeFileSync(path.join(source, name), 'fixture')
+    }
+    assert.deepEqual(new Set(fs.readdirSync(source)), new Set(names))
     const alias = 'upload-case-regression'
     const originalSftp = sessionManager.getSftp
     const originalExec = sessionManager.exec
@@ -1790,11 +1881,14 @@ test('R1: public Windows upload refuses case collisions before any transfer or m
         reconnectAttempts: 0,
         manualClose: false,
     })
-    sessionManager.exec = async (_alias, command) => {
+    sessionManager.exec = async (_alias, command, options) => {
         events.push('query')
-        const script = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+        const { script, input } = decodeWindowsControl(command, options)
         assert.match(script, /GetFileInformationByHandleEx/)
         assert.match(script, /CompareStringOrdinal/)
+        assert.match(script, /\[Console\]::In.ReadLine\(\)/)
+        assert.ok(input.length > 8191)
+        assert.deepEqual(new Set(JSON.parse(Buffer.from(input, 'base64').toString('utf8'))), new Set(names))
         return {
             success: true,
             stdout: JSON.stringify({ caseSensitive: false, collision: ['A.txt', 'a.txt'] }),
@@ -1937,7 +2031,11 @@ test(
                                 assert.fail('no candidate must not require a shell')
                             }
                             assert.ok(options.timeout > 0)
-                            const script = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+                            const { script, input } = decodeWindowsControl(command, options)
+                            assert.deepEqual(
+                                new Set(JSON.parse(Buffer.from(input, 'base64').toString('utf8'))),
+                                new Set(spec.names)
+                            )
                             assert.match(script, /CreateFileW\(parent, 128, 7, IntPtr.Zero, 3, 128 \| 33554432/)
                             assert.match(script, /GetFileInformationByHandleEx\(handle, 23, out info, 4\)/)
                             assert.match(
@@ -2304,7 +2402,7 @@ test('R4: IdentityAgent none allows password and disables environment agent acro
     })
     assert.equal(connects[0].password, 'test')
     assert.equal(connects[0].agent, undefined)
-    assert.equal(manager.getExternalTransferCapability('disabled').agent, 'none')
+    assert.equal((await manager.getExternalTransferCapability('disabled')).agent, 'none')
     await assert.rejects(
         manager.connect({ host: 'example.com', port: 22, username: 'test', password: 'test', alias: 'disabled' }),
         /different session configuration/
@@ -2460,6 +2558,7 @@ test(
         const originalSftp = sessionManager.getSftp
         const commands = []
         sessionManager.sessions.set(alias, {
+            rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
             client: {},
             config: {
                 host: 'example.com',
@@ -2477,11 +2576,12 @@ test(
             reconnectAttempts: 0,
             manualClose: false,
         })
-        sessionManager.exec = async (_alias, command) => {
+        sessionManager.exec = async (_alias, command, options) => {
             commands.push(command)
-            if (command.includes('-EncodedCommand')) {
-                const decoded = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
-                assert.match(decoded, /\$parent = 'C:\\Target'/)
+            if (options.stdin !== undefined) {
+                const { script, input } = decodeWindowsControl(command, options)
+                assert.match(script, /\$parent = 'C:\\Target'/)
+                assert.deepEqual(JSON.parse(Buffer.from(input, 'base64').toString('utf8')).sort(), ['a.txt', '中.txt'])
                 return { success: true, stdout: '{"caseSensitive":true,"collision":null}', stderr: '', exitCode: 0 }
             }
             return { success: true, stdout: 'rsync', stderr: '', exitCode: 0 }
@@ -2502,7 +2602,7 @@ test(
                 }
             }
         })
-        const capability = sessionManager.getExternalTransferCapability(alias)
+        const capability = await sessionManager.getExternalTransferCapability(alias)
         assert.equal(capability.rsyncEligible, true)
         assert.equal(capability.agent, 'none')
         const result = content(
@@ -2552,6 +2652,7 @@ test('S8: rsync transfer failure never replays a possibly partial transfer via S
         hasJumpHost: false,
         routeSafeForOpenSsh: true,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'direct_ssh_agent_socket',
         commandShell: 'posix',
         remotePathStyle: 'posix',

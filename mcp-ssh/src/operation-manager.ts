@@ -6,6 +6,9 @@ import type {
     OperationReadResult,
     OperationStartOptions,
     OperationStatus,
+    SyncOperation,
+    SyncOperationResult,
+    TransferProgress,
 } from './types.js'
 import { ensureUtf8Boundary, utf8SafeEnd } from './utf8.js'
 
@@ -17,6 +20,7 @@ export const DEFAULT_OPERATION_RETENTION_MS = 60 * 60_000
 export const MAX_OPERATION_RETENTION_MS = 24 * 60 * 60_000
 export const DEFAULT_OPERATION_START_TIMEOUT_MS = 30_000
 export const MAX_OPERATION_START_TIMEOUT_MS = 600_000
+export const MAX_OPERATION_WAIT_MS = 30_000
 
 export class OperationStartError extends Error {
     constructor(
@@ -55,8 +59,15 @@ type PendingTermination =
 interface OperationRecord {
     operationId: string
     alias: string
-    command: string
     marker: string
+    sync?: {
+        controller: AbortController
+        completion?: Promise<void>
+        disconnected?: boolean
+        dispatched?: boolean
+        lastProgress?: TransferProgress
+    }
+    waiters?: Set<() => void>
     status: OperationStatus
     pid: number | null
     processGroup: boolean
@@ -111,40 +122,9 @@ export class OperationManager {
             )
         }
 
-        const operationId = `op_${randomUUID()}`
-        const marker = randomBytes(32).toString('hex')
-        const maxOutputBytes = this.normalizeMaxOutputBytes(options.maxOutputBytes)
-        const retentionMs = this.normalizeRetentionMs(options.retentionMs)
         const startTimeoutMs = this.normalizeStartTimeoutMs(options.startTimeoutMs)
-        const record: OperationRecord = {
-            operationId,
-            alias,
-            command,
-            marker,
-            status: 'starting',
-            pid: null,
-            processGroup: false,
-            markerVerified: false,
-            cancelRequested: false,
-            cancelInFlight: false,
-            pendingTermination: null,
-            startedAt: this.now(),
-            finishedAt: null,
-            expiresAt: null,
-            retentionMs,
-            exitCode: null,
-            signal: null,
-            stdout: Buffer.alloc(0),
-            stderr: Buffer.alloc(0),
-            stdoutBytes: 0,
-            stderrBytes: 0,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            maxOutputBytes,
-            markerBuffer: Buffer.alloc(0),
-            options: { ...options, maxOutputBytes, retentionMs, startTimeoutMs },
-        }
-        this.operations.set(operationId, record)
+        const record = this.createRecord(alias, { ...options, startTimeoutMs })
+        const { operationId, marker } = record
         this.pendingStarts.set(alias, operationId)
 
         const opening = this.dependencies.openStream(alias, command, marker, record.options, (stream) => {
@@ -221,8 +201,87 @@ export class OperationManager {
         return this.info(record)
     }
 
+    startSync(alias: string, run: SyncOperation): OperationInfo {
+        this.sweepExpired()
+        const active = Array.from(this.operations.values()).find(
+            (record) => record.alias === alias && record.sync && record.finishedAt === null
+        )
+        if (active) {
+            throw new OperationStartError(`Alias '${alias}' already has an active background sync`, {
+                alias,
+                operationId: active.operationId,
+                retryable: false,
+            })
+        }
+        const record = this.createRecord(alias)
+        const sync: NonNullable<OperationRecord['sync']> = { controller: new AbortController() }
+        record.sync = sync
+        const { signal } = sync.controller
+        sync.completion = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
+            try {
+                signal.throwIfAborted()
+                record.status = 'running'
+                const result = await run(
+                    signal,
+                    (progress) => {
+                        sync.lastProgress = progress
+                    },
+                    () => {
+                        sync.dispatched = true
+                    }
+                )
+                this.settleSync(record, result)
+            } catch (error) {
+                record.error = error instanceof Error ? error.message : String(error)
+                this.settleSync(record, {
+                    success: false,
+                    operationStatus: sync.dispatched ? 'unknown' : 'failed',
+                    cancelled: record.cancelRequested || undefined,
+                    error: record.error,
+                })
+            } finally {
+                sync.completion = undefined
+                this.finish(record)
+            }
+        })
+        return this.info(record)
+    }
+
     status(operationId: string): OperationInfo {
         return this.info(this.requireOperation(operationId))
+    }
+
+    async wait(operationId: string, waitMs: number, signal?: AbortSignal): Promise<OperationInfo> {
+        if (!Number.isSafeInteger(waitMs) || waitMs <= 0 || waitMs > MAX_OPERATION_WAIT_MS) {
+            throw new Error(`waitMs must be between 1 and ${MAX_OPERATION_WAIT_MS}`)
+        }
+        signal?.throwIfAborted()
+        const record = this.requireOperation(operationId)
+        if (record.finishedAt !== null) {
+            return this.info(record)
+        }
+        return new Promise((resolve, reject) => {
+            const waiters = (record.waiters ??= new Set())
+            const cleanup = (): void => {
+                clearTimeout(timer)
+                signal?.removeEventListener('abort', cancelWait)
+                waiters.delete(notify)
+                if (waiters.size === 0) {
+                    record.waiters = undefined
+                }
+            }
+            const notify = (): void => {
+                cleanup()
+                resolve(this.info(record))
+            }
+            const cancelWait = (): void => {
+                cleanup()
+                reject(signal!.reason)
+            }
+            const timer = setTimeout(notify, waitMs)
+            waiters.add(notify)
+            signal?.addEventListener('abort', cancelWait, { once: true })
+        })
     }
 
     read(
@@ -295,6 +354,25 @@ export class OperationManager {
                 verificationError: `Operation is ${record.status}`,
             }
         }
+        if (record.sync) {
+            if (record.sync.controller.signal.aborted) {
+                return {
+                    ...this.info(record),
+                    success: false,
+                    retryable: false,
+                    cancellationStatus: 'unknown',
+                    verificationError: 'Sync is already stopping; check its final status',
+                }
+            }
+            record.cancelRequested = true
+            record.sync.controller.abort(new Error('Background sync cancelled'))
+            return {
+                ...this.info(record),
+                success: true,
+                retryable: false,
+                cancellationStatus: 'requested',
+            }
+        }
         if (!record.markerVerified || record.pid === null) {
             return {
                 ...this.info(record),
@@ -358,12 +436,21 @@ export class OperationManager {
     markAliasDisconnected(alias: string): void {
         this.pendingStarts.delete(alias)
         for (const record of this.operations.values()) {
-            if (record.alias === alias && (record.status === 'starting' || record.status === 'running')) {
-                record.status = 'unknown'
-                record.error = 'SSH session disconnected before remote process state could be confirmed'
-                this.finish(record)
+            if (record.alias === alias && record.finishedAt === null) {
+                if (record.sync) {
+                    record.sync.disconnected = true
+                    record.sync.controller.abort(new Error('SSH session disconnected during background sync'))
+                } else {
+                    record.status = 'unknown'
+                    record.error = 'SSH session disconnected before remote process state could be confirmed'
+                    this.finish(record)
+                }
             }
         }
+    }
+
+    async waitForSyncs(): Promise<void> {
+        await Promise.all(Array.from(this.operations.values(), (record) => record.sync?.completion))
     }
 
     sweepExpired(): void {
@@ -377,6 +464,76 @@ export class OperationManager {
 
     close(): void {
         clearInterval(this.sweeper)
+    }
+
+    private settleSync(record: OperationRecord, result: SyncOperationResult): void {
+        const sync = record.sync!
+        const transferSuccess = result.success || result.transferSuccess === true
+        const transferUnconfirmed =
+            sync.dispatched &&
+            (result.operationStatus === 'unknown' || (sync.disconnected && result.operationStatus === undefined))
+        const operationStatus = transferSuccess ? 'completed' : transferUnconfirmed ? 'unknown' : 'failed'
+        const cancelled = !result.success && (result.cancelled || (!sync.dispatched && sync.controller.signal.aborted))
+        const status = result.success
+            ? 'completed'
+            : operationStatus === 'unknown'
+              ? 'unknown'
+              : cancelled
+                ? 'cancelled'
+                : 'failed'
+        const output = Buffer.from(
+            JSON.stringify(
+                {
+                    ...result,
+                    status,
+                    operationStatus,
+                    transferSuccess,
+                    cancelled: cancelled || undefined,
+                    ...(result.phaseStatus && { phaseStatus: { ...result.phaseStatus, operation: operationStatus } }),
+                },
+                null,
+                2
+            )
+        )
+        record.status = status
+        record.stdoutBytes = output.length
+        this.appendOutput(record, 'stdout', output)
+    }
+
+    private createRecord(alias: string, options: OperationStartOptions = {}): OperationRecord {
+        const operationId = `op_${randomUUID()}`
+        const marker = randomBytes(32).toString('hex')
+        const maxOutputBytes = this.normalizeMaxOutputBytes(options.maxOutputBytes)
+        const retentionMs = this.normalizeRetentionMs(options.retentionMs)
+        const record: OperationRecord = {
+            operationId,
+            alias,
+            marker,
+            status: 'starting',
+            pid: null,
+            processGroup: false,
+            markerVerified: false,
+            cancelRequested: false,
+            cancelInFlight: false,
+            pendingTermination: null,
+            startedAt: this.now(),
+            finishedAt: null,
+            expiresAt: null,
+            retentionMs,
+            exitCode: null,
+            signal: null,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.alloc(0),
+            stdoutBytes: 0,
+            stderrBytes: 0,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            maxOutputBytes,
+            markerBuffer: Buffer.alloc(0),
+            options: { ...options, maxOutputBytes, retentionMs },
+        }
+        this.operations.set(operationId, record)
+        return record
     }
 
     private attachStream(record: OperationRecord, stream: CommandChannel): void {
@@ -580,12 +737,16 @@ export class OperationManager {
         }
         record.finishedAt = this.now()
         record.expiresAt = record.finishedAt + record.retentionMs
+        for (const notify of record.waiters ?? []) {
+            notify()
+        }
     }
 
     private info(record: OperationRecord): OperationInfo {
         return {
             operationId: record.operationId,
             alias: record.alias,
+            ...(record.sync ? { kind: 'sync' as const, lastProgress: record.sync.lastProgress } : {}),
             status: record.status,
             pid: record.pid,
             processGroup: record.processGroup,

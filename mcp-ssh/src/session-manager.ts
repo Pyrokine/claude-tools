@@ -10,11 +10,12 @@
 
 import { createHash, randomUUID } from 'crypto'
 import * as fs from 'fs'
+import { isIP, type Socket } from 'node:net'
 import * as os from 'os'
 import * as path from 'path'
-import { Client, ClientChannel, ConnectConfig, ExecOptions as Ssh2ExecOptions, SFTPWrapper } from 'ssh2'
+import ssh2, { Client, ClientChannel, ConnectConfig, ExecOptions as Ssh2ExecOptions, SFTPWrapper } from 'ssh2'
 import { StringDecoder } from 'string_decoder'
-import { clearRsyncCache } from './file-ops.js'
+import { checkRsyncWindowsKeyAcl, clearRsyncCache } from './file-ops.js'
 import { ForwardManager } from './forward-manager.js'
 import { HostKeyError, type HostKeyTrust, KnownHosts } from './known-hosts.js'
 import { OpenSshConnection, OpenSshError } from './openssh.js'
@@ -49,6 +50,7 @@ import {
     SSHConnectionConfig,
     SSHSessionBrief,
     SSHSessionDetail,
+    type SyncOperation,
 } from './types.js'
 import { isUtf8ContinuationByte, retainUtf8Suffix } from './utf8.js'
 import { checkWindowsAcl } from './windows-acl.js'
@@ -72,6 +74,7 @@ interface Ssh2Session extends SessionState {
     backend?: 'ssh2'
     client: Client
     jumpClient?: Client
+    rsyncTarget?: ExternalTransferCapability['rsyncTarget']
 }
 
 type SSHSession = Ssh2Session | (SessionState & { backend: 'openssh'; transport: OpenSshConnection })
@@ -155,18 +158,30 @@ class ConnectionError extends Error {
     }
 }
 
+export class SessionChangedError extends Error {
+    constructor(alias: string) {
+        super(`SSH session '${alias}' changed during file transfer`)
+        this.name = 'SessionChangedError'
+    }
+}
+
 export class SessionManager {
     private sessions: Map<string, SSHSession> = new Map()
     /** per-alias connect 进行中的 Promise,防止并发 connect 同一 alias 时重复建连 */
     private connectInFlight: Map<string, InFlightConnection> = new Map()
     private pendingConnections: Map<string, PendingConnection> = new Map()
-    private preparingConnections = new Map<string, Set<AbortController>>()
+    private readonly preparingConnections = new Map<string | undefined, Set<AbortController>>()
+    private readonly activeTransfers = new Map<string, Set<AbortController>>()
+    private readonly ownedWork = new Map<Promise<unknown>, boolean>()
     private connectionGenerations: Map<string, number> = new Map()
     private cancellationSequence = 0
     private readonly knownHosts = new KnownHosts()
     private readonly ptyManager = new PtyManager()
     private readonly forwardManager = new ForwardManager()
     private readonly operationManager: OperationManager
+    private readonly localResources = new Set<{ stop: () => void; closed: Promise<void> }>()
+    private disconnectingAll?: Promise<void>
+    private shuttingDown = false
     private readonly persistPath: string
     private persistQueue: Promise<void> = Promise.resolve()
     private defaultKeepaliveInterval = 30000 // 30秒
@@ -191,6 +206,7 @@ export class SessionManager {
      * 建立 SSH 连接（per-alias mutex，防止并发 connect 同一 alias 重复建连）
      */
     async connect(config: SSHConnectionConfig, preparationGeneration?: number, signal?: AbortSignal): Promise<string> {
+        this.assertRunning()
         signal?.throwIfAborted()
         const platform = config.remotePlatform ?? 'posix'
         const shell = config.commandShell ?? (platform === 'windows' ? 'powershell' : 'posix')
@@ -260,7 +276,10 @@ export class SessionManager {
             }
         }
         signal?.addEventListener('abort', onAbort, { once: true })
-        const connectAttempt = Promise.race([this.connectInternal(config, alias, pendingConnection), cancellation])
+        const connectAttempt = Promise.race([
+            this.trackWork(this.connectInternal(config, alias, pendingConnection)),
+            cancellation,
+        ])
         const promise = connectAttempt.finally(() => {
             signal?.removeEventListener('abort', onAbort)
             if (this.connectInFlight.get(alias)?.promise === promise) {
@@ -279,29 +298,20 @@ export class SessionManager {
         prepare: (signal: AbortSignal) => Promise<T>
     ): Promise<{ result: T; generation?: number }> {
         const generation = this.cancellationSequence
-        const controller = new AbortController()
-        const attempts =
-            alias === undefined ? undefined : (this.preparingConnections.get(alias) ?? new Set<AbortController>())
-        if (alias !== undefined) {
-            attempts!.add(controller)
-            this.preparingConnections.set(alias, attempts!)
-        }
-        try {
-            const result = await prepare(controller.signal)
-            controller.signal.throwIfAborted()
-            return { result, generation }
-        } finally {
-            attempts?.delete(controller)
-            if (alias !== undefined && attempts?.size === 0 && this.preparingConnections.get(alias) === attempts) {
-                this.preparingConnections.delete(alias)
-            }
-        }
+        const result = await this.runOwnedWork(this.preparingConnections, alias, async (signal) => {
+            const prepared = await prepare(signal)
+            signal.throwIfAborted()
+            return prepared
+        })
+        this.assertRunning()
+        return { result, generation }
     }
 
     /**
      * 重新连接
      */
     async reconnect(alias: string): Promise<void> {
+        this.assertRunning()
         const session = this.sessions.get(alias)
         if (!session) {
             throw new Error(`Session ${alias} not found`)
@@ -359,45 +369,83 @@ export class SessionManager {
         return pendingCancelled
     }
 
-    /** 断开所有活跃会话（SIGINT/SIGTERM 时调用） */
-    async disconnectAll(): Promise<void> {
-        const aliases = new Set([
-            ...this.sessions.keys(),
-            ...this.pendingConnections.keys(),
-            ...this.preparingConnections.keys(),
-        ])
-        for (const alias of aliases) {
-            this.disconnect(alias)
+    readonly trackLocalResource = (
+        resource: { once(event: 'close', listener: () => void): unknown },
+        stop: () => void
+    ): void => {
+        const entry = { stop, closed: new Promise<void>((resolve) => resource.once('close', resolve)) }
+        this.localResources.add(entry)
+        void entry.closed.then(() => this.localResources.delete(entry))
+        if (this.disconnectingAll || this.shuttingDown) {
+            stop()
         }
+    }
+
+    assertRunning(): void {
+        if (this.shuttingDown || this.disconnectingAll) {
+            throw new CommandError('SSH server is shutting down', { code: 'shutting_down', retryable: false })
+        }
+    }
+
+    withFileTransfer<T>(alias: string, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+        return this.runOwnedWork(this.activeTransfers, alias, run, true)
+    }
+
+    shutdown(): Promise<void> {
+        this.shuttingDown = true
+        return this.disconnectAll()
+    }
+
+    disconnectAll(): Promise<void> {
+        this.disconnectingAll ??= Promise.resolve()
+            .then(async () => {
+                const reason = new Error('SSH server is shutting down')
+                for (const groups of [this.preparingConnections.values(), this.activeTransfers.values()]) {
+                    for (const controllers of groups) {
+                        for (const controller of controllers) {
+                            controller.abort(reason)
+                        }
+                    }
+                }
+                const aliases = new Set([...this.sessions.keys(), ...this.pendingConnections.keys()])
+                const draining = new Set<string>()
+                for (const alias of aliases) {
+                    if (this.activeTransfers.has(alias)) {
+                        // Keep the original connection available for cleanup of files it already owns.
+                        draining.add(alias)
+                        this.cancelPendingConnection(alias)
+                        this.operationManager.markAliasDisconnected(alias)
+                    } else {
+                        this.disconnect(alias)
+                    }
+                }
+                const transfers = Array.from(this.ownedWork).filter(([, fileTransfer]) => fileTransfer)
+                if (transfers.length > 0) {
+                    await Promise.allSettled(transfers.map(([work]) => work))
+                }
+                for (const alias of draining) {
+                    this.disconnect(alias)
+                }
+                for (const entry of this.localResources) {
+                    entry.stop()
+                }
+                await Promise.all([this.operationManager.waitForSyncs(), Promise.allSettled(this.ownedWork.keys())])
+                while (this.localResources.size > 0) {
+                    await Promise.all(Array.from(this.localResources, (entry) => entry.closed))
+                }
+            })
+            .finally(() => {
+                this.disconnectingAll = undefined
+            })
+        return this.disconnectingAll
     }
 
     /**
      * 获取会话
      */
     getSession(alias: string): SSHSession {
-        const session = this.sessions.get(alias)
-        if (!session) {
-            throw new Error(`Session '${alias}' not found. Use ssh_connect first.`)
-        }
-        if (session.backend === 'openssh') {
-            session.transport.assertCurrent()
-        }
-        if (!this.isAlive(session)) {
-            if (session.backend === 'openssh') {
-                throw new OpenSshError('The bound OpenSSH master is no longer available', {
-                    code: 'master_unavailable',
-                    backend: 'openssh',
-                    alias,
-                    retryable: false,
-                })
-            }
-            throw (
-                session.connectionError ??
-                new Error(`Session '${alias}' is disconnected. Use ssh_connect to reconnect.`)
-            )
-        }
-        session.lastUsedAt = Date.now()
-        return session
+        this.assertRunning()
+        return this.getLiveSession(alias)
     }
 
     getOpenSshConnection(alias: string): OpenSshConnection | undefined {
@@ -502,7 +550,12 @@ export class SessionManager {
         return config.commandShell ?? (config.remotePlatform === 'windows' ? 'powershell' : 'posix')
     }
 
-    getExternalTransferCapability(alias: string): ExternalTransferCapability {
+    async getExternalTransferCapability(
+        alias: string,
+        deadline?: number,
+        signal?: AbortSignal
+    ): Promise<ExternalTransferCapability> {
+        signal?.throwIfAborted()
         const session = this.getSession(alias)
         const config = session.config
         if (session.backend === 'openssh') {
@@ -536,29 +589,39 @@ export class SessionManager {
         const hasJumpHost = Boolean(config.jumpHost)
         const routeSafeForOpenSsh = !hasJumpHost
         const expandedKeyPath = config.privateKeyPath ? expandTilde(config.privateKeyPath) : undefined
-        const keyPathUsable = authMethod === 'key-path' && this.isOpenSshKeyPathUsable(expandedKeyPath!)
-        const agent = session.authAgent ?? config.agent
-        const agentAvailable = authMethod === 'agent' && this.isSshAgentAvailable(agent)
         const profileRequired =
             (process.platform === 'win32' || config.remotePlatform === 'windows') && !config.rsyncProfile
-        const rsyncEligible = routeSafeForOpenSsh && (keyPathUsable || agentAvailable) && !profileRequired
+        const keyPathStatus =
+            routeSafeForOpenSsh &&
+            !profileRequired &&
+            expandedKeyPath !== undefined &&
+            (await this.isOpenSshKeyPathUsable(expandedKeyPath, deadline, signal))
+        const keyPathUsable = keyPathStatus === true
+        const agent = session.authAgent ?? config.agent
+        const agentAvailable = (authMethod === 'agent' || keyPathUsable) && this.isSshAgentAvailable(agent)
+        const authEligible = routeSafeForOpenSsh && (keyPathUsable || agentAvailable) && !profileRequired
+        const rsyncEligible = authEligible && session.rsyncTarget !== undefined
         const decisionReason = hasJumpHost
             ? 'jump_host_route_requires_live_ssh_session'
             : authMethod === 'password'
               ? 'password_not_forwarded_to_openssh'
               : authMethod === 'inline-key'
                 ? 'inline_private_key_not_written_to_disk'
-                : authMethod === 'key-path' && !keyPathUsable
-                  ? 'key_path_not_openssh_compatible'
-                  : authMethod === 'agent' && !agentAvailable
-                    ? agent
-                        ? 'ssh_agent_not_openssh_compatible'
-                        : 'ssh_agent_socket_unavailable'
-                    : profileRequired
-                      ? 'rsync_profile_required_for_windows'
+                : profileRequired
+                  ? 'rsync_profile_required_for_windows'
+                  : keyPathStatus === 'timeout'
+                    ? 'rsync_preflight_timeout'
+                    : authEligible && !session.rsyncTarget
+                      ? 'rsync_session_identity_unavailable'
                       : authMethod === 'key-path'
-                        ? 'direct_openssh_compatible_key_path'
-                        : 'direct_ssh_agent_socket'
+                        ? keyPathUsable
+                            ? 'direct_openssh_compatible_key_path'
+                            : 'key_path_not_openssh_compatible'
+                        : agentAvailable
+                          ? 'direct_ssh_agent_socket'
+                          : agent
+                            ? 'ssh_agent_not_openssh_compatible'
+                            : 'ssh_agent_socket_unavailable'
         return {
             alias,
             identity: this.sessionIdentity(session),
@@ -570,6 +633,7 @@ export class SessionManager {
             hasJumpHost,
             routeSafeForOpenSsh,
             rsyncEligible,
+            rsyncTarget: session.rsyncTarget,
             decisionReason,
             agent: config.agent === 'none' ? 'none' : agentAvailable ? agent : undefined,
             rsyncExecutable: config.rsyncExecutable,
@@ -591,6 +655,25 @@ export class SessionManager {
         return this.execDirect(alias, command, options, { cwd: options.cwd })
     }
 
+    execWindowsControl(
+        alias: string,
+        script: string,
+        options: Pick<ExecOptions, 'timeout' | 'signal' | 'maxOutputSize' | 'stdin'>
+    ): Promise<ExecResult> {
+        // Windows OpenSSH's default cmd shell limits the command line length.
+        const runner =
+            "$ErrorActionPreference = 'Stop'; " +
+            '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' +
+            '& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString(' +
+            '[Convert]::FromBase64String([Console]::In.ReadLine()))))'
+        const launcher = this.getCommandShell(alias) === 'powershell' ? runner : encodedPowershell(runner)
+        return this.exec(alias, launcher, {
+            ...options,
+            useLoginUser: true,
+            stdin: `${Buffer.from(script, 'utf16le').toString('base64')}\n${options.stdin ?? ''}\n`,
+        })
+    }
+
     operationStart(alias: string, command: string, options: OperationStartOptions = {}): Promise<OperationInfo> {
         if (options.runAs || (this.getSession(alias).config.runAs && !options.useLoginUser)) {
             this.requirePosixPrivilege(alias)
@@ -600,6 +683,15 @@ export class SessionManager {
 
     operationStatus(operationId: string): OperationInfo {
         return this.operationManager.status(operationId)
+    }
+
+    operationWait(operationId: string, waitMs: number, signal?: AbortSignal): Promise<OperationInfo> {
+        return this.operationManager.wait(operationId, waitMs, signal)
+    }
+
+    startSyncOperation(alias: string, run: SyncOperation): OperationInfo {
+        this.getSession(alias)
+        return this.operationManager.startSync(alias, run)
     }
 
     operationRead(
@@ -892,8 +984,8 @@ export class SessionManager {
     /**
      * 获取 SFTP 客户端
      */
-    getSftp(alias: string): Promise<SFTPWrapper> {
-        const session = this.requireSsh2Session(alias, 'SFTP')
+    getSftp(alias: string, forCleanup: boolean = false): Promise<SFTPWrapper> {
+        const session = this.requireSsh2Session(alias, 'SFTP', forCleanup)
         return new Promise((resolve, reject) => {
             session.client.sftp((err, sftp) => {
                 if (!this.isCurrentSession(alias, session)) {
@@ -921,8 +1013,6 @@ export class SessionManager {
         )
     }
 
-    // ===== PTY 委托 =====
-
     ptyWrite(ptyId: string, data: string): PtyWriteResult {
         return this.ptyManager.write(ptyId, data)
     }
@@ -934,6 +1024,8 @@ export class SessionManager {
     ptyResize(ptyId: string, rows: number, cols: number): boolean {
         return this.ptyManager.resize(ptyId, rows, cols)
     }
+
+    // ===== PTY 委托 =====
 
     ptyClose(ptyId: string): PtyCloseResult {
         return this.ptyManager.close(ptyId)
@@ -959,8 +1051,6 @@ export class SessionManager {
             localHost
         )
     }
-
-    // ===== Forward 委托 =====
 
     async forwardRemote(
         alias: string,
@@ -993,8 +1083,64 @@ export class SessionManager {
         return this.forwardManager.list()
     }
 
-    private requireSsh2Session(alias: string, capability: string): Ssh2Session {
-        const session = this.getSession(alias)
+    // ===== Forward 委托 =====
+
+    private trackWork<T>(promise: Promise<T>, fileTransfer: boolean = false): Promise<T> {
+        this.ownedWork.set(promise, fileTransfer)
+        const release = () => this.ownedWork.delete(promise)
+        void promise.then(release, release)
+        return promise
+    }
+
+    private async runOwnedWork<K, T>(
+        groups: Map<K, Set<AbortController>>,
+        key: K,
+        run: (signal: AbortSignal) => Promise<T>,
+        fileTransfer: boolean = false
+    ): Promise<T> {
+        this.assertRunning()
+        const controller = new AbortController()
+        const controllers = groups.get(key) ?? new Set<AbortController>()
+        groups.set(key, controllers)
+        controllers.add(controller)
+        try {
+            return await this.trackWork(run(controller.signal), fileTransfer)
+        } finally {
+            controllers.delete(controller)
+            if (controllers.size === 0 && groups.get(key) === controllers) {
+                groups.delete(key)
+            }
+        }
+    }
+
+    private getLiveSession(alias: string): SSHSession {
+        const session = this.sessions.get(alias)
+        if (!session) {
+            throw new Error(`Session '${alias}' not found. Use ssh_connect first.`)
+        }
+        if (session.backend === 'openssh') {
+            session.transport.assertCurrent()
+        }
+        if (!this.isAlive(session)) {
+            if (session.backend === 'openssh') {
+                throw new OpenSshError('The bound OpenSSH master is no longer available', {
+                    code: 'master_unavailable',
+                    backend: 'openssh',
+                    alias,
+                    retryable: false,
+                })
+            }
+            throw (
+                session.connectionError ??
+                new Error(`Session '${alias}' is disconnected. Use ssh_connect to reconnect.`)
+            )
+        }
+        session.lastUsedAt = Date.now()
+        return session
+    }
+
+    private requireSsh2Session(alias: string, capability: string, forCleanup: boolean = false): Ssh2Session {
+        const session = forCleanup ? this.getLiveSession(alias) : this.getSession(alias)
         if (session.backend === 'openssh') {
             throw new OpenSshError(`The OpenSSH backend does not support ${capability}`, {
                 code: 'unsupported_backend',
@@ -1020,23 +1166,27 @@ export class SessionManager {
         }
     }
 
-    private isOpenSshKeyPathUsable(keyPath: string): boolean {
+    private async isOpenSshKeyPathUsable(
+        keyPath: string,
+        deadline?: number,
+        signal?: AbortSignal
+    ): Promise<boolean | 'timeout'> {
+        let stats: fs.Stats
         try {
-            const stats = fs.statSync(keyPath)
-            if (!stats.isFile()) {
-                return false
-            }
-            if (process.platform === 'win32' && checkWindowsAcl(keyPath) !== 'key_path_usable') {
-                return false
-            }
-            if (process.platform !== 'win32' && (stats.mode & 0o077) !== 0) {
-                return false
-            }
-            const currentUid = process.getuid?.()
-            return currentUid === undefined || stats.uid === currentUid
+            stats = fs.statSync(keyPath)
         } catch {
             return false
         }
+        if (deadline !== undefined && Date.now() >= deadline) {
+            return 'timeout'
+        }
+        const currentUid = process.getuid?.()
+        if (!stats.isFile() || (currentUid !== undefined && stats.uid !== currentUid)) {
+            return false
+        }
+        return process.platform === 'win32'
+            ? checkRsyncWindowsKeyAcl(keyPath, deadline, signal)
+            : (stats.mode & 0o077) === 0
     }
 
     private sessionIdentity(session: SSHSession): string {
@@ -1507,7 +1657,15 @@ export class SessionManager {
 
             timeoutId = setTimeout(() => {
                 endDecoders()
-                rejectOnce(this.createCommandTimeoutError(alias, timeout, context, outputPreview()))
+                rejectOnce(
+                    this.createCommandTimeoutError(
+                        alias,
+                        timeout,
+                        context,
+                        outputPreview(),
+                        !options.pty && options.stdin === undefined
+                    )
+                )
             }, timeout)
 
             this.openCommandChannel(
@@ -1656,7 +1814,7 @@ export class SessionManager {
             }
         }
         if (config.backend === 'openssh') {
-            const transport = await OpenSshConnection.connect(config, pendingConnection.signal)
+            const transport = await OpenSshConnection.connect(config, pendingConnection.signal, this.trackLocalResource)
             if (!this.isCurrentPendingConnection(alias, pendingConnection)) {
                 transport.close()
                 throw new Error(`Connection for alias '${alias}' was cancelled before ready`)
@@ -1681,6 +1839,7 @@ export class SessionManager {
         const verificationSignal = AbortSignal.any([pendingConnection.signal, verificationController.signal])
         let verificationDeadline: number | undefined
         let hostKey: HostKeyTrust | undefined
+        let hostPublicKey: string | undefined
         let hostKeyError: unknown
         let hostKeyAlgorithm: string | undefined
         const generation = pendingConnection.generation
@@ -1712,6 +1871,12 @@ export class SessionManager {
                                 return
                             } else {
                                 hostKey = trust
+                                if (!config.jumpHost && !hostPublicKey) {
+                                    const parsed = ssh2.utils.parseKey(key)
+                                    if (!(parsed instanceof Error) && !Array.isArray(parsed)) {
+                                        hostPublicKey = `${parsed.type} ${key.toString('base64')}`
+                                    }
+                                }
                                 callback(true)
                             }
                         },
@@ -1833,7 +1998,8 @@ export class SessionManager {
                 jumpSession.client,
                 config.host,
                 config.port ?? 22,
-                readyTimeout
+                readyTimeout,
+                pendingConnection.signal
             )
         }
 
@@ -1897,8 +2063,10 @@ export class SessionManager {
                 }
                 settled = true
                 clearPendingConnection()
+                const address = (client as Client & { _sock?: Socket })._sock?.remoteAddress
                 const session: SSHSession = {
                     client,
+                    rsyncTarget: address && isIP(address) && hostPublicKey ? { address, hostPublicKey } : undefined,
                     jumpClient: jumpSession?.client,
                     config,
                     authAgent: typeof connectConfig.agent === 'string' ? connectConfig.agent : undefined,
@@ -1956,6 +2124,11 @@ export class SessionManager {
                 client.setNoDelay(true)
             } catch (error) {
                 rejectConnection(error)
+            } finally {
+                const socket = (client as Client & { _sock?: Socket })._sock
+                if (socket && !socket.closed) {
+                    this.trackLocalResource(socket, () => socket.destroy())
+                }
             }
         })
     }
@@ -2022,15 +2195,23 @@ export class SessionManager {
         jumpClient: Client,
         targetHost: string,
         targetPort: number,
-        timeout: number
+        timeout: number,
+        signal: AbortSignal
     ): Promise<ClientChannel> {
+        signal.throwIfAborted()
         return new Promise((resolve, reject) => {
             let settled = false
-            const timer = setTimeout(() => {
-                if (settled) {
-                    return
-                }
+            const finish = (): void => {
                 settled = true
+                clearTimeout(timer)
+                signal.removeEventListener('abort', abort)
+            }
+            const abort = (): void => {
+                finish()
+                reject(signal.reason)
+            }
+            const timer = setTimeout(() => {
+                finish()
                 reject(
                     new ConnectionError(`Jump host forwarding to ${targetHost}:${targetPort} timed out`, {
                         failureStage: 'ready_timeout',
@@ -2041,26 +2222,31 @@ export class SessionManager {
                 )
             }, timeout)
 
-            jumpClient.forwardOut('127.0.0.1', 0, targetHost, targetPort, (error, stream) => {
-                if (settled) {
-                    this.closeClientChannel(stream)
-                    return
-                }
-                settled = true
-                clearTimeout(timer)
-                if (error) {
-                    reject(
-                        new ConnectionError(`Jump host forwarding to ${targetHost}:${targetPort} failed`, {
-                            failureStage: 'transport_or_handshake',
-                            connectionStep: 'jump_forward',
-                            retryable: true,
-                            suggestion: '检查跳板机到目标地址的网络路径、目标端口和防火墙',
-                        })
-                    )
-                } else {
-                    resolve(stream)
-                }
-            })
+            signal.addEventListener('abort', abort, { once: true })
+            try {
+                jumpClient.forwardOut('127.0.0.1', 0, targetHost, targetPort, (error, stream) => {
+                    if (settled) {
+                        this.closeClientChannel(stream)
+                        return
+                    }
+                    finish()
+                    if (error) {
+                        reject(
+                            new ConnectionError(`Jump host forwarding to ${targetHost}:${targetPort} failed`, {
+                                failureStage: 'transport_or_handshake',
+                                connectionStep: 'jump_forward',
+                                retryable: true,
+                                suggestion: '检查跳板机到目标地址的网络路径、目标端口和防火墙',
+                            })
+                        )
+                    } else {
+                        resolve(stream)
+                    }
+                })
+            } catch (error) {
+                finish()
+                reject(error)
+            }
         })
     }
 
@@ -2070,7 +2256,10 @@ export class SessionManager {
 
     private isCurrentPendingConnection(alias: string, pending: PendingConnection): boolean {
         return (
-            this.pendingConnections.get(alias) === pending && this.getConnectionGeneration(alias) === pending.generation
+            !this.shuttingDown &&
+            !this.disconnectingAll &&
+            this.pendingConnections.get(alias) === pending &&
+            this.getConnectionGeneration(alias) === pending.generation
         )
     }
 
@@ -2095,6 +2284,11 @@ export class SessionManager {
 
     private invalidateAliasResources(alias: string): void {
         // 连接身份变化后，旧 client 上的 operation、PTY、forward 和传输能力缓存均不再有效
+        const syncs = this.activeTransfers.get(alias)
+        this.activeTransfers.delete(alias)
+        for (const controller of syncs ?? []) {
+            controller.abort(new SessionChangedError(alias))
+        }
         this.operationManager.markAliasDisconnected(alias)
         this.ptyManager.closeByAlias(alias)
         this.forwardManager.closeByAlias(alias)
@@ -2175,6 +2369,8 @@ export class SessionManager {
     private scheduleReconnect(alias: string): void {
         const session = this.sessions.get(alias)
         if (
+            this.shuttingDown ||
+            this.disconnectingAll ||
             !session ||
             session.backend === 'openssh' ||
             session.connectionError ||
@@ -2224,7 +2420,8 @@ export class SessionManager {
         alias: string,
         timeout: number,
         context: CommandContext,
-        preview?: OutputPreview
+        preview?: OutputPreview,
+        suggestTrackedOperation: boolean = false
     ): CommandError {
         const output = preview ? this.outputMetadata(preview) : undefined
         return new CommandError(`Command timed out after ${timeout}ms`, {
@@ -2244,13 +2441,16 @@ export class SessionManager {
             stderrBytes: preview?.stderrBytes,
             recommendedReadCommand: this.recommendedReadCommand(),
             output,
-            suggestions: context.loadProfile
-                ? ['设置 loadProfile=false 后重试', '提高 timeout', '长时间交互命令改用 ssh_pty_start']
-                : [
-                      '提高 timeout',
-                      '长时间交互命令改用 ssh_pty_start',
-                      '大输出命令重定向到远端文件后用 ssh_read_file 分块读取',
-                  ],
+            suggestions: [
+                '确认原命令的远端状态后，再决定是否重新执行',
+                ...(suggestTrackedOperation
+                    ? ['尚未启动且无需 PTY 或 stdin 的长命令，用 ssh_operation_start 跟踪执行']
+                    : []),
+                ...(context.loadProfile ? ['后续执行可设置 loadProfile=false，跳过 shell profile'] : []),
+                '后续执行可提高 timeout',
+                '长时间交互命令改用 ssh_pty_start',
+                ...(!context.loadProfile ? ['大输出命令重定向到远端文件后用 ssh_read_file 分块读取'] : []),
+            ],
         })
     }
 

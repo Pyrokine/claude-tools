@@ -234,6 +234,7 @@ const configListSchema = z.object({
 
 async function handleConnect(args: z.infer<typeof connectSchema>) {
     try {
+        sessionManager.assertRunning()
         const template = getTemplate(args.template)
         const backend = args.backend ?? template.backend ?? 'ssh2'
         const configPath = args.configPath ?? template.configPath
@@ -317,7 +318,8 @@ async function handleConnect(args: z.infer<typeof connectSchema>) {
                         controlPath,
                         readyTimeout,
                     },
-                    signal
+                    signal,
+                    sessionManager.trackLocalResource
                 )
             )
             const { result: resolved, generation } = prepared

@@ -96,6 +96,7 @@ export interface ExternalTransferCapability {
     hasJumpHost: boolean
     routeSafeForOpenSsh: boolean
     rsyncEligible: boolean
+    rsyncTarget?: { address: string; hostPublicKey: string }
     decisionReason: string
     agent?: string
     rsyncExecutable?: string
@@ -187,9 +188,26 @@ export interface OperationStartOptions {
     startTimeoutMs?: number
 }
 
+export type SyncOperationResult = Record<string, unknown> & {
+    success: boolean
+    operationStatus?: 'completed' | 'failed' | 'unknown'
+    transferSuccess?: boolean
+    cancelled?: boolean
+    timedOut?: boolean
+    phaseStatus?: Record<string, unknown>
+}
+
+export type SyncOperation = (
+    signal: AbortSignal,
+    onProgress: (progress: TransferProgress) => void,
+    onDispatch: () => void
+) => Promise<SyncOperationResult>
+
 export interface OperationInfo {
     operationId: string
     alias: string
+    kind?: 'sync'
+    lastProgress?: TransferProgress
     status: OperationStatus
     pid: number | null
     processGroup: boolean

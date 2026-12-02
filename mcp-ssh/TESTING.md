@@ -22,6 +22,13 @@
 
 ## 本地隔离回归
 
+从仓库根目录使用[共用自动验收入口](../.github/scripts/README_zh.md)，工具链与 profile 由 `.github/validation.json` 维护
+Linux 常规与最低组合分别安装依赖、构建和执行，源码、HOME、node_modules、Cargo target 与结果目录独立；原生 OpenSSH、rsync 和 strace 使用自有非 root 账户及其 passwd home
+Windows 从 PowerShell 7 启动共用入口，保留 Git Bash、Node 与 Windows PowerShell 5.1 实际继承的 `PSModulePath`，同时执行既有受控模块路径冲突回归
+
+预算类回归先确认目标阶段已经开始，再注入超时或关闭；Nagle 用例等待真实 TCP 连接，SFTP OPEN 故障等待当前会话持久化完成，锁竞争分别断言准备和锁阶段的期限
+自动入口记录源码快照及每步结果，随后继续完成本清单的公开 MCP 调用与适用原生场景
+
 `test/run-tests.mjs`
 为测试进程创建私有 HOME/USERPROFILE，清除继承的 agent、模板和路径策略变量；测试中的 config、密钥、信任记录与持久化文件均使用合成数据，连接替身先调用实际
 hostVerifier，再发送 ready
@@ -118,6 +125,18 @@ DACL；真实握手在认证前失败，公开错误说明结果未知且未回�
 自动入口：`test/finding-regressions.test.mjs`、`test/ssh-regressions.test.mjs`
 
 验收：诊断消费结果的 shell；后续断开保留已完成单条、batch results 与 executed；缺少 shell 的失败不伪造诊断
+
+### R-07～R-12 SSH 端点与传输状态
+
+自动入口：`test/openssh.test.mjs`、`test/finding-regressions.test.mjs`、`test/operation-manager.test.mjs`
+
+验收：Linux 本地 loopback sshd 分别以合成密钥路径和独立 SSH agent 连入，双向 rsync 文件与 SHA-256 校验均成功，信任记录保持原样；缺少同一远端的身份信息时使用当前 SFTP 会话并报告原因
+
+独立下载停在等待本地写句柄关闭时，上传停在清理已确认的远端临时文件时，关停等待两项完成再退出；连接代次变化后，旧请求不在新连接设置 ACL 或清理临时文件
+
+远端探测消耗部分预检预算后，本机探测只能用剩余预算；Windows 密钥 ACL 检查区分超时和不适用，目录名称检查在受管进程中可取消，取消后不创建正在检查的目录
+
+下载预览和执行均拒绝被目录占用的普通文件路径，排除该路径时预览继续；排队或读取删除基线期间断开返回 `cancelled`，派发后仍未确认的结果保留 `unknown`
 
 ### SSH-08 rsync 统计
 
@@ -264,7 +283,7 @@ Windows 的 cmd／PowerShell 控制核对所选解释器、独立参数、私有
 
 **预期**：
 
-- 返回数组，每项含 host/user/port/keyPath 等字段
+- 返回 `hosts` 数组，每项含 `host` 及已配置的 `hostName`、`user`、`port`、`identityFile` 等字段
 - Host 多别名（`Host a b c`）一次返回多条
 - 全局默认 `Host *` 字段被合并到具体 host
 - 错误格式（缺 HostName）不导致整个 list 崩溃
@@ -971,9 +990,9 @@ Host 加载身份单独核验
 
 **前置条件**：已构建的源码、已安装的 MCP SDK 和 ssh2，进程启动前使用临时 HOME/TMP；SFTP 协议在内存通道中传递，SDK 使用 InMemoryTransport
 
-**步骤**：执行 `test/finding-regressions.test.mjs` 中的 `MKDIR-METADATA` 用例，经注册的 `ssh_mkdir` 执行非递归创建，使用真实 ssh2 SFTP 协议类确认 MKDIR 成功应答，再分别制造后续 SFTP 获取超时／拒绝、STAT 无应答超时和 STATUS permission denied；对照正常 STAT、主 MKDIR permission denied，以及目录已创建但主 MKDIR 成功应答未返回的超时
+**步骤**：执行 `test/finding-regressions.test.mjs` 中的 `MKDIR-METADATA` 用例，经注册的 `ssh_mkdir` 执行非递归创建，使用真实 ssh2 SFTP 协议类确认 MKDIR 成功应答，再分别制造后续 SFTP 获取超时／拒绝、STAT 无应答超时和 STATUS permission denied；对照正常 STAT、主 MKDIR permission denied，以及目录已创建但主 MKDIR 未返回应答时的超时或通道关闭
 
-**预期**：已确认创建时保持 `success=true`、`operationStatus="completed"`、`retryable=false`，元信息故障使用 `metadataStatus="unavailable"` 和独立 `metadataError`，后者保留原错误或超时详情；缺失的属主、组和权限字段省略，目录仍存在，单次调用仅派发一次 MKDIR，迟到的元信息 SFTP 资源关闭且不派发 STAT；正常响应字段保持，主创建失败／未知继续返回原错误并停止元信息请求，所有自有 SFTP wrapper 关闭
+**预期**：已确认创建时保持 `success=true`、`operationStatus="completed"`、`retryable=false`，元信息故障使用 `metadataStatus="unavailable"` 和独立 `metadataError`，后者保留原错误或超时详情；缺失的属主、组和权限字段省略，目录仍存在，单次调用仅派发一次 MKDIR，迟到的元信息 SFTP 资源关闭且不派发 STAT；主创建被拒绝时保留服务端错误，已派发但应答不可用时返回 `operationStatus="unknown"`、`failureStage="mkdir"` 及 `mkdirPath`，两种情况均停止元信息请求，所有自有 SFTP wrapper 关闭
 
 **验证范围**：实际 SDK 注册及调用、ssh2 SFTP 编解码和本地临时目录；真实 SSH 传输、远端 sshd 和现场账号权限使用独立环境验收
 
@@ -1102,6 +1121,22 @@ mode
 - 显式哈希校验的摘要与对比结果位于 `transportVerification` 和顶层 `verification`，超期时保留已完成字节数并返回 `unknown`
 - 用户请求的 `verifyOwner`、`verifyMode` 或目录 `verify` 结果位于顶层 `verification`
 
+### sync-sftp-preview-01
+
+自动入口：`test/finding-regressions.test.mjs` 中的 `R-SSH-04`、`N122` 和 `N153`
+
+**步骤**：预览单文件上传、下载以及目录同步，单文件使用已有目录或以分隔符结尾的目标路径，比较目标文件存在与缺失时的 `wouldOverwrite`，用合成 SFTP 元数据触发目录字节上限和文件上限
+
+**预期**：单文件按实际目标判断覆盖，预览只读元数据，目录预览与实际传输共用遍历上限，达到上限时停止后续内容传输，已传文件数和字节数仍可查询
+
+### sync-sftp-background-outcome-01
+
+自动入口：`test/finding-regressions.test.mjs` 中的 `R-SSH-01` 至 `R-SSH-03`
+
+**步骤**：确认首个文件已传输、子目录 MKDIR 已派发后取消，分别在单文件下载完成后的元信息读取和请求的哈希校验期间断开 alias 或取消任务，再读取终态与结果
+
+**预期**：MKDIR 应答未知时，终态为 `unknown`，结果保留已传文件数和字节数，迟到应答不启动后续上传；断开时保留已确认下载结果；显式取消传输后的校验时，终态为 `cancelled`，哈希流关闭，结果保留 `transferSuccess=true`
+
 ### sync-exclude-01
 
 **步骤**：建立 `sub/cache/ignored.log` 和 `other/cache/kept.log`，调用 `ssh_sync(..., exclude=["sub/cache/**"])`
@@ -1205,9 +1240,9 @@ mode 条目，生成本地与远端 manifest；再分别清除目标 manifest �
 
 ### sync-shared-sftp-01: listDir sharedSftp 复用（D.1 验证）
 
-**步骤**：sync 一个深度 5+ 的目录树（建 5 层嵌套测试目录），观察底层 SFTP 子会话数
+**步骤**：在浅目录和至少 5 层的嵌套目录中放入相同文件，分别执行 SFTP 上传和下载，记录每个子会话打开与关闭，区分元信息准备和递归传输
 
-**预期**：sync 期间 SFTP 子会话数 ≤ 1-2，不随目录深度线性增长（依赖 sshd MaxSessions 默认 10）
+**预期**：每次同步同时打开的 SFTP 子会话不超过 2 个，递归遍历和传输复用子会话；元信息准备单独计数，累计打开次数不随目录深度线性增长
 
 ### sync-parallel-01: SFTP 并发上传（D.7 验证）
 
@@ -1284,8 +1319,8 @@ config 的 `IdentityFile`、`IdentityAgent` 覆盖引号、`~\\`、盘符、UNC 
 
 ### win-script-operation-01（S4、S6）
 
-在隔离 Windows OpenSSH 主机用 PowerShell 和 cmd 分别执行含空格路径、中文字符的 `ssh_exec_script`，确认 `.ps1` 的 UTF-8
-BOM 和 `.cmd` 的代码页 65001 使内容正确执行；检查临时 `.ps1/.cmd`
+在保留默认 `cmd` shell 的隔离 Windows OpenSSH 主机，分别建立 `commandShell="powershell"` 和 `commandShell="cmd"` 的连接，执行含空格路径、中文字符的
+`ssh_exec_script`；每种连接 shell 分别运行 PowerShell 与 cmd 脚本，cmd 带 `/Q` 参数，核对执行标记、`cwd`、`env`、`stdin` 和实际退出码，覆盖退出码 0 与非零；确认 `.ps1` 的 UTF-8 BOM 和 `.cmd` 的代码页 65001 使内容正确执行；检查临时 `.ps1/.cmd`
 在脚本正文写入前为私有 DACL；拒绝 ACL 操作时脚本不执行且空文件被清理；启动 tracked
 operation，读取 PID、创建时间、marker 校验状态；对正确身份取消并确认进程树结束；将 PID 重用、创建时间不符、marker
 不符和进程元数据不可读分别故障注入；不得仅因关闭 SSH
@@ -1309,7 +1344,7 @@ fallback 原因；模拟 rsync 传输开始后失败，不应再启动 SFTP 重�
 的权限；创建名称后核对目录项确实同时存在，文件系统不支持或标志无法启用时，仅将依赖该前置的子用例标为条件 SKIP，保留具体原因；不同名称的用例继续执行
 
 **步骤**：在区分大小写的本地文件系统建立 `a.txt` 和
-`A.txt`，分别上传到已存在的 Windows 大小写敏感和不敏感目录；使用密码 SFTP 和密钥 rsync 两条路径；覆盖
+`A.txt`，分别上传到已存在的 Windows 大小写敏感和不敏感目录；用默认 `cmd` 启动的 Windows OpenSSH 测试端验证超出 cmd 命令行长度的名称列表，列表包含空格、Unicode 和单引号；使用密码 SFTP 和密钥 rsync 两条路径；覆盖
 file-directory、嵌套目录、Unicode 名称、exclude、默认跳过链接、
 followSymlinks、循环目录链接和 dry-run；故障注入父目录不存在、exec 不可用、超时、截断响应和缺字段；无候选目录使用只支持 SFTP
 的账号，POSIX 目标也执行大小写不同的文件上传

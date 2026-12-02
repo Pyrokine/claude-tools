@@ -558,12 +558,17 @@ export async function createOpenSshDirectoryManifest(
         request.maxTotalBytes ?? DIRECTORY_VERIFY_DEFAULT_MAX_TOTAL_BYTES,
         DIRECTORY_VERIFY_MAX_TOTAL_BYTES
     )
-    const rootBytes = await connection.capture(`realpath -ze -- ${escapeShellArg(rootPath)}`, remaining(), 64 * 1024)
+    const rootBytes = await connection.capture(
+        `realpath -ze -- ${escapeShellArg(rootPath)}`,
+        remaining(),
+        64 * 1024,
+        control?.signal
+    )
     if (rootBytes.at(-1) !== 0) {
         throw new Error('OpenSSH realpath did not return a complete path')
     }
     const root = new TextDecoder('utf8', { fatal: true }).decode(rootBytes.subarray(0, -1))
-    if (((await connection.stat(root, remaining())).mode & 0o170000) !== 0o040000) {
+    if (((await connection.stat(root, remaining(), true, control?.signal)).mode & 0o170000) !== 0o040000) {
         throw new Error('remote directory verification root is not a directory')
     }
     const entries: ManifestEntry[] = []
@@ -663,7 +668,8 @@ export async function createOpenSshDirectoryManifest(
                     throw new Error('OpenSSH manifest field exceeded its byte budget')
                 }
             },
-            remaining()
+            remaining(),
+            control?.signal
         )
     } catch (error) {
         if (error !== limit) {
@@ -692,7 +698,8 @@ export async function createOpenSshDirectoryManifest(
                 'sha256',
                 remaining(),
                 Math.min(maxFileBytes, maxTotalBytes - hashedBytes),
-                entry.size
+                entry.size,
+                control?.signal
             )
             hashedBytes += entry.size
         }

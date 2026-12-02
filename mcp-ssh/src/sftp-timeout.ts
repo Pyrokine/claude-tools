@@ -7,7 +7,7 @@ export class SftpOperationTimeoutError extends Error {
     readonly details: Record<string, unknown>
 
     constructor(readonly timeout: number) {
-        super(`SFTP operation timed out after ${timeout}ms; remote transfer state is unknown`)
+        super(`SFTP operation timed out after ${timeout}ms`)
         this.name = 'SftpOperationTimeoutError'
         this.details = {
             operationStatus: 'unknown',
@@ -28,7 +28,7 @@ export function normalizeSftpOperationTimeout(timeout: number | undefined): numb
 export function withSftpOperationTimeout<T>(
     operation: Promise<T>,
     timeout: number | undefined,
-    onTimeout: () => void,
+    onTimeout?: () => void,
     signal?: AbortSignal
 ): Promise<T> {
     const normalizedTimeout = normalizeSftpOperationTimeout(timeout)
@@ -46,7 +46,7 @@ export function withSftpOperationTimeout<T>(
         const cancel = (error: unknown): void =>
             settle(() => {
                 try {
-                    onTimeout()
+                    onTimeout?.()
                 } catch {
                     // 保留取消或超时的原始错误
                 }
@@ -76,16 +76,32 @@ export function sftpOperationOutcome(error: unknown): Record<string, unknown> {
     return sftpOperationOutcome('cause' in error ? error.cause : undefined)
 }
 
+function readSftpStatusCode(error: unknown): number | undefined {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    return typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 0xffffffff ? code : undefined
+}
+
+export function isConfirmedSftpStatusError(error: unknown): boolean {
+    const code = readSftpStatusCode(error)
+    // 6/7 表示连接不可用，操作结果仍未知
+    return code !== undefined && code !== 6 && code !== 7
+}
+
+type SftpWriteFailure = { stage: string; sftpStatusCode?: number }
+
 /** 按流记录请求状态，CLOSE 以服务端应答为准 */
 export class SftpWriteState {
     acknowledgedBytes = 0
     remoteCreated = false
     private pending = 0
-    private unknownStage?: string
-    private failureStage?: string
+    private unknownFailure?: SftpWriteFailure
+    private failure?: SftpWriteFailure
     private stage = 'open'
 
-    constructor(readonly remotePath: string) {}
+    constructor(
+        readonly remotePath: string,
+        private readonly onDispatch?: () => void
+    ) {}
 
     track(sftp: SFTPWrapper, signal?: AbortSignal): SFTPWrapper {
         return new Proxy(sftp, {
@@ -116,16 +132,15 @@ export class SftpWriteState {
                     this.stage = stage
                     ++this.pending
                     try {
-                        return Reflect.apply(method, target, [
+                        const result = Reflect.apply(method, target, [
                             ...args,
                             (error: unknown, ...values: unknown[]) => {
                                 --this.pending
                                 if (error) {
-                                    this.failureStage ??= stage
-                                    const code = typeof error === 'object' && 'code' in error ? error.code : undefined
-                                    // 数值 STATUS 为明确应答，6/7 表示连接丢失
-                                    if (typeof code !== 'number' || code === 6 || code === 7) {
-                                        this.unknownStage ??= stage
+                                    const failure = { stage, sftpStatusCode: readSftpStatusCode(error) }
+                                    this.failure ??= failure
+                                    if (!isConfirmedSftpStatusError(error)) {
+                                        this.unknownFailure ??= failure
                                     }
                                 } else if (stage === 'write') {
                                     this.acknowledgedBytes += Number(values[0])
@@ -140,9 +155,11 @@ export class SftpWriteState {
                                 }
                             },
                         ])
+                        this.onDispatch?.()
+                        return result
                     } catch (error) {
                         --this.pending
-                        this.failureStage ??= stage
+                        this.failure ??= { stage }
                         throw error
                     }
                 }
@@ -151,12 +168,14 @@ export class SftpWriteState {
     }
 
     outcome(error: unknown): Record<string, unknown> {
+        const failure = this.unknownFailure ?? this.failure
         return {
             ...sftpOperationOutcome(error),
-            operationStatus: this.pending > 0 || this.unknownStage ? 'unknown' : 'failed',
+            operationStatus: this.pending > 0 || this.unknownFailure ? 'unknown' : 'failed',
             retryable: false,
             remotePath: this.remotePath,
-            failureStage: this.unknownStage ?? this.failureStage ?? this.stage,
+            failureStage: failure?.stage ?? this.stage,
+            ...(failure?.sftpStatusCode === undefined ? {} : { sftpStatusCode: failure.sftpStatusCode }),
             acknowledgedBytes: this.acknowledgedBytes,
         }
     }

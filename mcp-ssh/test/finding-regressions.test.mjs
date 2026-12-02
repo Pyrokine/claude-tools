@@ -18,7 +18,9 @@ import { OperationManager } from '../dist/operation-manager.js'
 import { PtyManager } from '../dist/pty-manager.js'
 import { SessionManager, sessionManager } from '../dist/session-manager.js'
 import {
+    clearRsyncCache,
     createEmptyRemoteFile,
+    downloadFile,
     getFileInfo,
     prepareWindowsRemotePrivateFile,
     syncFiles,
@@ -26,19 +28,30 @@ import {
     writeFile,
 } from '../dist/file-ops.js'
 import { registerExecTools } from '../dist/tools/exec.js'
+import { registerOperationTools } from '../dist/tools/operation.js'
 import { registerConnectionTools } from '../dist/tools/connection.js'
 import { parseProxyJump } from '../dist/ssh-config.js'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { SftpWriteState } from '../dist/sftp-timeout.js'
+import { createOpenSshDirectoryManifest } from '../dist/directory-verification.js'
 import { formatFilePermissions } from '../dist/file-mode.js'
+import { OpenSshConnection } from '../dist/openssh.js'
 import sftpProtocol from 'ssh2/lib/protocol/SFTP.js'
 
 function temporary(t) {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-findings-')))
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
     return directory
+}
+
+function deferred() {
+    let resolve
+    const promise = new Promise((done) => {
+        resolve = done
+    })
+    return { promise, resolve }
 }
 
 function handlers(register) {
@@ -55,10 +68,66 @@ function content(response) {
     return JSON.parse(response.content[0].text)
 }
 
+async function connectTools(t, ...registers) {
+    const server = new McpServer({ name: 'ssh-feedback-fixture', version: '1.0.0' })
+    for (const register of registers) {
+        register(server)
+    }
+    const client = new Client({ name: 'ssh-feedback-client', version: '1.0.0' })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+    t.after(async () => {
+        await client.close()
+        await server.close()
+    })
+    return async (name, args, options) => {
+        const response = await client.callTool({ name, arguments: args }, undefined, options)
+        const text = response.content[0].text
+        return text.startsWith('{') ? JSON.parse(text) : { error: text }
+    }
+}
+
+async function cancelFileTool(t, name, args, controller) {
+    let complete
+    const completed = new Promise((resolve) => {
+        complete = resolve
+    })
+    const call = await connectTools(t, (server) => {
+        registerFileTools({
+            registerTool(tool, definition, handler) {
+                return server.registerTool(tool, definition, async (input, extra) => {
+                    const response = await handler(input, extra)
+                    if (tool === name) {
+                        complete(content(response))
+                    }
+                    return response
+                })
+            },
+        })
+    })
+    // The SDK drops the cancelled response on the wire; observe the registered handler's result as well.
+    await assert.rejects(call(name, args, { signal: controller.signal, timeout: 5000 }), /fixture cancellation/)
+    return completed
+}
+
+const patchRestorers = new WeakMap()
+
 function patch(t, object, name, value) {
+    let restorers = patchRestorers.get(t)
+    if (!restorers) {
+        restorers = []
+        patchRestorers.set(t, restorers)
+        t.after(() => {
+            for (const restore of restorers.reverse()) {
+                restore()
+            }
+            patchRestorers.delete(t)
+        })
+    }
     const original = object[name]
     object[name] = value
-    t.after(() => {
+    restorers.push(() => {
         if (original === undefined) {
             delete object[name]
         } else {
@@ -118,10 +187,10 @@ function sftpFixture() {
     }
 }
 
-function sftpSession(t, sftp) {
+function sftpSession(t, sftp, style = 'posix') {
     patch(t, sessionManager, 'getSftp', async () => (typeof sftp === 'function' ? sftp() : sftp))
     patch(t, sessionManager, 'getRemotePlatform', () => 'posix')
-    patch(t, sessionManager, 'getRemotePathStyle', () => 'posix')
+    patch(t, sessionManager, 'getRemotePathStyle', () => style)
     patch(t, sessionManager, 'getExternalTransferCapability', () => ({
         rsyncEligible: false,
         decisionReason: 'fixture',
@@ -139,7 +208,9 @@ test('MH-SSH-01 public directory verification shares the transfer deadline and k
                 fs.mkdirSync(remote)
                 fs.writeFileSync(path.join(direction === 'upload' ? local : remote, 'data.txt'), 'DATA')
                 t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
-                let transferred = false
+                const localFile = path.join(local, 'data.txt')
+                let uploadFinished = false
+                const targetWritten = () => (direction === 'download' ? fs.existsSync(localFile) : uploadFinished)
                 let blockedStream
                 let releaseMetadata
                 let blockedMetadata = false
@@ -157,18 +228,14 @@ test('MH-SSH-01 public directory verification shares the transfer deadline and k
                         createWriteStream(name, options) {
                             const stream = fs.createWriteStream(name, options)
                             stream.once('finish', () => {
-                                transferred = true
+                                uploadFinished = true
                             })
                             return stream
                         },
                     }
                 })
                 t.mock.method(fs, 'createReadStream', (name, options) => {
-                    if (
-                        stage === 'hash' &&
-                        String(name) === path.join(local, 'data.txt') &&
-                        (direction === 'download' || transferred)
-                    ) {
+                    if (stage === 'hash' && String(name) === localFile && targetWritten()) {
                         blockedStream = new Readable({ read() {} })
                         globalThis.queueMicrotask(() => t.mock.timers.tick(251))
                         return blockedStream
@@ -180,11 +247,7 @@ test('MH-SSH-01 public directory verification shares the transfer deadline and k
                     'readdir',
                     /** @type {typeof filePromises.readdir} */ (
                         (name, options) => {
-                            if (
-                                stage === 'metadata' &&
-                                String(name) === local &&
-                                (direction === 'download' || transferred)
-                            ) {
+                            if (stage === 'metadata' && String(name) === local && targetWritten()) {
                                 blockedMetadata = true
                                 globalThis.queueMicrotask(() => t.mock.timers.tick(251))
                                 return new Promise((resolve) => {
@@ -239,6 +302,9 @@ test('MH-SSH-01 public directory verification shares the transfer deadline and k
                 assert.equal(result.transferSuccess, true, JSON.stringify(result))
                 assert.equal(result.filesTransferred, 1)
                 assert.equal(result.bytesTransferred, 4)
+                assert.equal(result.phaseStatus.operation, 'completed')
+                assert.equal(result.phaseStatus.verification, stage === 'success' ? 'matched' : 'error')
+                assert.ok(result.phaseDurations.verification >= (stage === 'success' ? 0 : 250))
                 assert.equal(
                     fs.readFileSync(path.join(direction === 'upload' ? remote : local, 'data.txt')).toString('utf8'),
                     'DATA'
@@ -324,6 +390,89 @@ test('MH-SSH-01 download deletion baselines stop before transfer when their budg
     assert.deepEqual(fs.readdirSync(local), [])
     release([])
     await Promise.resolve()
+})
+
+test('W-07 background deletion baseline distinguishes cancellation, deadline, and failure', async (t) => {
+    for (const interruption of ['cancel', 'timeout', 'failure']) {
+        await t.test(interruption, { timeout: 5000 }, async (t) => {
+            const root = temporary(t)
+            const alias = `baseline-${interruption}`
+            const source = path.join(root, 'source')
+            const target = path.join(root, 'target')
+            fs.mkdirSync(source)
+            fs.mkdirSync(target)
+            fs.writeFileSync(path.join(target, 'unchanged'), 'keep')
+            sessionManager.sessions.set(alias, {
+                client: { end() {} },
+                connected: true,
+                config: { host: 'example.invalid', username: 'fixture' },
+            })
+            t.after(() => sessionManager.sessions.delete(alias))
+            if (interruption === 'timeout') {
+                t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            }
+            let notifyEntered
+            const entered = new Promise((resolve) => {
+                notifyEntered = resolve
+            })
+            let baselineReply
+            sftpSession(t, () => ({
+                ...sftpFixture(),
+                stat(name, callback) {
+                    if (name === target) {
+                        baselineReply = callback
+                        notifyEntered()
+                    } else {
+                        fs.stat(name, callback)
+                    }
+                },
+                mkdir: () => assert.fail('baseline failure must stop before transfer'),
+                createWriteStream: () => assert.fail('baseline failure must stop before transfer'),
+            }))
+            const call = await connectTools(t, registerFileTools, registerOperationTools)
+            const started = await call('ssh_sync', {
+                alias,
+                direction: 'upload',
+                localPath: source,
+                remotePath: target,
+                delete: true,
+                verify: { deletions: true },
+                background: true,
+                operationTimeout: 1000,
+            })
+            assert.equal(started.success, true, JSON.stringify(started))
+            const args = { operationId: started.operationId }
+            const watchdog = new AbortController()
+            const stage = await Promise.race([
+                entered.then(() => 'baseline'),
+                sessionManager.operationWait(args.operationId, 4000, watchdog.signal).then(({ status }) => status),
+            ])
+            watchdog.abort()
+            assert.equal(stage, 'baseline')
+            if (interruption === 'cancel') {
+                assert.equal((await call('ssh_operation_cancel', args)).cancellationStatus, 'requested')
+            } else if (interruption === 'timeout') {
+                t.mock.timers.tick(1001)
+            } else {
+                baselineReply(Object.assign(new Error('fixture baseline access denied'), { code: 3 }))
+            }
+            const final = await call('ssh_operation_status', { ...args, waitMs: 2000 })
+            assert.equal(final.status, interruption === 'cancel' ? 'cancelled' : 'failed')
+            const result = JSON.parse((await call('ssh_operation_read', args)).stdout)
+            assert.equal(result.transferSuccess, false)
+            assert.equal(result.cancelled, interruption === 'cancel' ? true : undefined)
+            assert.equal(result.timedOut, interruption === 'timeout' ? true : undefined)
+            assert.equal(
+                result.verification.failureStage,
+                {
+                    cancel: 'verification_cancelled',
+                    timeout: 'verification_timeout',
+                    failure: 'remote_probe',
+                }[interruption]
+            )
+            assert.equal(fs.readFileSync(path.join(target, 'unchanged'), 'utf8'), 'keep')
+        })
+    }
 })
 
 test('SSH-05/12: full operation buffers stop copying and mixed UTF-8 pages make progress', async (t) => {
@@ -499,6 +648,150 @@ test('SSH-14: close without exit status preserves unknown; exit signals remain r
     assert.equal(signalled.operationStatus, 'failed')
 })
 
+test('S16 exec timeout suggests tracking only a new eligible command and keeps the original result', async (t) => {
+    const manager = new SessionManager(path.join(temporary(t), 'sessions.json'))
+    const config = { host: 'example.com', port: 22, username: 'fixture' }
+    let dispatched = 0
+    let closed = 0
+    function open(command) {
+        ++dispatched
+        const stream = new PassThrough({ autoDestroy: false })
+        stream.stderr = new PassThrough()
+        stream.close = () => {
+            ++closed
+        }
+        process.nextTick(() => {
+            stream.emit('data', Buffer.from('output so far'))
+            stream.stderr.emit('data', Buffer.from('stderr so far'))
+            if (command === 'exit 9') {
+                stream.emit('close', 9)
+            }
+        })
+        return stream
+    }
+    manager.sessions.set('fixture', {
+        config,
+        connected: true,
+        client: { exec: (command, _options, callback) => callback(null, open(command)) },
+    })
+    manager.sessions.set('openssh-fixture', {
+        config,
+        connected: true,
+        backend: 'openssh',
+        transport: { assertCurrent() {}, isAlive: () => true, open },
+    })
+    patch(t, sessionManager, 'exec', manager.exec.bind(manager))
+    const call = await connectTools(t, registerExecTools)
+    const args = { alias: 'fixture', command: 'printf synthetic', timeout: 30 }
+    for (const [options, suggestTracking] of [
+        [{}, true],
+        [{ runAs: 'app', loadProfile: true }, true],
+        [{ alias: 'openssh-fixture' }, true],
+        [{ pty: true }, false],
+        [{ stdin: '' }, false],
+    ]) {
+        const result = await call('ssh_exec', { ...args, ...options })
+        assert.equal(result.success, false)
+        assert.equal(result.details?.timedOut, true, JSON.stringify(result))
+        assert.equal(result.details.failureKind, 'timeout')
+        assert.equal(result.details.remoteProcessKnown, false)
+        assert.equal(result.details.stdoutHead, 'output so far')
+        assert.equal(result.details.stderrHead, 'stderr so far')
+        assert.match(result.details.suggestions[0], /确认原命令的远端状态/)
+        const tracking = result.details.suggestions.find((suggestion) => suggestion.includes('ssh_operation_start'))
+        if (suggestTracking) {
+            assert.match(tracking, /尚未启动.*ssh_operation_start/)
+        } else {
+            assert.equal(tracking, undefined)
+        }
+        if (options.runAs) {
+            assert.equal(result.details.runAs, options.runAs)
+            assert.equal(result.details.loadProfile, true)
+            assert.ok(result.details.suggestions.some((suggestion) => suggestion.includes('loadProfile=false')))
+        }
+        assert.equal(result.details.operationId, undefined)
+    }
+    assert.equal(dispatched, 5)
+    assert.equal(closed, 5)
+    const result = await call('ssh_exec', { ...args, command: 'exit 9' })
+    assert.equal(result.failureKind, 'remote_command')
+    assert.equal(result.exitCode, 9)
+    assert.equal(result.stdout, 'output so far')
+    assert.equal(result.timedOut, undefined)
+})
+
+test('S02 read_file timeout reports the stage and closes the owned SFTP channel', async (t) => {
+    for (const [scenario, failureStage, options] of [
+        ['acquire', 'sftp_acquisition', {}],
+        ['stat', 'stat', {}],
+        ['read', 'read', {}],
+        ['encoding probe', 'read', { offset: 1 }],
+        ['line range', 'read', { lineRange: '2-3' }],
+    ]) {
+        await t.test(scenario, async (t) => {
+            const channel = deferred()
+            const stats = { size: 8, mode: 0o100600 }
+            let statReply
+            let ended = 0
+            const readOptions = []
+            const stream = new PassThrough()
+            const sftp = {
+                stat(_remotePath, callback) {
+                    statReply = callback
+                    if (scenario !== 'stat') {
+                        callback(null, stats)
+                    }
+                },
+                createReadStream(_remotePath, options) {
+                    readOptions.push(options)
+                    return stream
+                },
+                end() {
+                    ++ended
+                    stream.destroy()
+                },
+            }
+            sftpSession(t, () => (scenario === 'acquire' ? channel.promise : sftp))
+            const call = await connectTools(t, registerFileTools)
+            const result = await call('ssh_read_file', {
+                alias: 'fixture',
+                remotePath: '/synthetic',
+                timeout: 30,
+                ...options,
+            })
+            if (scenario === 'acquire') {
+                assert.equal(statReply, undefined)
+                channel.resolve(sftp)
+            } else if (scenario === 'stat') {
+                assert.equal(typeof statReply, 'function')
+                statReply(null, stats)
+            }
+            await new Promise((resolve) => setImmediate(resolve))
+            assert.equal(result.success, false)
+            assert.equal(result.failureStage, failureStage)
+            assert.equal(result.operationStatus, 'unknown')
+            assert.equal(result.retryable, true)
+            assert.equal(result.timeout, 30)
+            assert.match(result.error, /SFTP operation timed out/)
+            assert.ok(ended > 0)
+            assert.equal(stream.destroyed, true)
+            if (scenario === 'acquire') {
+                assert.equal(statReply, undefined)
+            }
+            assert.deepEqual(
+                readOptions,
+                scenario === 'read'
+                    ? [{ start: 0, end: 7 }]
+                    : scenario === 'encoding probe'
+                      ? [{ start: 0, end: 1 }]
+                      : scenario === 'line range'
+                        ? [undefined]
+                        : []
+            )
+        })
+    }
+})
+
 test('SSH-02: a late SFTP resource cannot OPEN or MKDIR after cancellation', async (t) => {
     const directory = temporary(t)
     const source = path.join(directory, 'source')
@@ -620,7 +913,69 @@ test('SSH-15: completed single-file bytes remain visible when hash verification 
     assert.equal(result.filesTransferred, 1)
     assert.equal(result.bytesTransferred, 4)
     assert.equal(result.verification.status, 'unknown')
-    assert.equal(result.operationStatus, 'unknown')
+    assert.equal(result.operationStatus, 'completed')
+    assert.equal(result.phaseStatus.operation, 'completed')
+    assert.equal(result.timedOut, true)
+})
+
+test('single-file SFTP times transfer, post-transfer metadata and requested verification separately', async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const target = path.join(root, 'target')
+    fs.writeFileSync(source, 'DATA')
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+    let transferClosed = false
+    let metadataRead = false
+    sftpSession(t, () => {
+        const sftp = sftpFixture()
+        return {
+            ...sftp,
+            createWriteStream(name, options) {
+                const stream = sftp.createWriteStream(name, options)
+                stream.once('close', () => {
+                    t.mock.timers.tick(17)
+                    transferClosed = true
+                })
+                return stream
+            },
+            stat(name, callback) {
+                if (transferClosed && !metadataRead && path.normalize(name) === target) {
+                    metadataRead = true
+                    t.mock.timers.tick(23)
+                }
+                sftp.stat(name, callback)
+            },
+            createReadStream(name) {
+                assert.equal(metadataRead, true)
+                t.mock.timers.tick(31)
+                return sftp.createReadStream(name)
+            },
+        }
+    })
+    const capability = sessionManager.getExternalTransferCapability
+    patch(t, sessionManager, 'getExternalTransferCapability', (alias) => {
+        t.mock.timers.tick(13)
+        return capability(alias)
+    })
+    const result = content(
+        await handlers(registerFileTools).get('ssh_sync')({
+            alias: 'fixture',
+            localPath: source,
+            remotePath: target,
+            direction: 'upload',
+            verify: { sha256: true },
+        })
+    )
+    assert.equal(result.success, true, JSON.stringify(result))
+    assert.equal(result.phaseStatus.operation, 'completed')
+    assert.equal(result.phaseStatus.verification, 'matched')
+    assert.deepEqual(result.phaseDurations, {
+        capabilityPreflight: 13,
+        operation: 17,
+        postTransferMetadata: 23,
+        verification: 31,
+        total: 84,
+    })
 })
 
 test('SSH-02: directory cancellation before a delayed stat cannot issue MKDIR', async (t) => {
@@ -728,18 +1083,24 @@ test('SSH-08: real sync consumer counts complete rsync streams beyond preview li
         username: 'fixture',
         port: 22,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'fixture',
         commandShell: 'posix',
     }))
     patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: '/usr/bin/rsync', stderr: '' }))
     patch(t, sessionManager, 'getSftp', async () => sftpFixture())
     let direction
-    patch(t, childProcess, 'spawn', (command) => {
+    const spawn = childProcess.spawn
+    patch(t, childProcess, 'spawn', (command, args, options) => {
+        if (command === 'powershell.exe') {
+            return spawn(command, args, options)
+        }
         const child = new EventEmitter()
         child.stdout = new PassThrough()
         child.stderr = new PassThrough()
         child.kill = () => true
         setImmediate(() => {
+            child.emit('spawn')
             if (command === 'rsync') {
                 const output = Buffer.from(
                     Array.from(
@@ -771,7 +1132,7 @@ test('SSH-08: real sync consumer counts complete rsync streams beyond preview li
     }
 })
 
-test('I009 and I051 rsync prepares download parents and parses split progress without losing statistics', async (t) => {
+test('I009/I051/N234/N251/N255 rsync separates progress and verification from the transfer outcome', async (t) => {
     const root = temporary(t)
     const source = path.join(root, 'source')
     fs.writeFileSync(source, 'owned')
@@ -782,29 +1143,52 @@ test('I009 and I051 rsync prepares download parents and parses split progress wi
         username: 'fixture',
         port: 22,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'owned',
         commandShell: 'posix',
     }))
     patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: '/usr/bin/rsync', stderr: '' }))
-    patch(t, sessionManager, 'getSftp', async () => sftpFixture())
+    let hashStream
+    let remoteHashStarted
+    const hashing = new Promise((resolve) => {
+        remoteHashStarted = resolve
+    })
+    patch(t, sessionManager, 'getSftp', async () => ({
+        ...sftpFixture(),
+        createReadStream(name) {
+            assert.equal(name, source)
+            hashStream = new Readable({ read() {} })
+            remoteHashStarted()
+            return hashStream
+        },
+    }))
     let rsyncCalls = 0
-    patch(t, childProcess, 'spawn', (command, args) => {
+    const spawn = childProcess.spawn
+    patch(t, childProcess, 'spawn', (command, args, options) => {
+        if (command === 'powershell.exe') {
+            return spawn(command, args, options)
+        }
         const child = new EventEmitter()
         child.stdout = new PassThrough()
         child.stderr = new PassThrough()
         child.kill = () => true
         setImmediate(() => {
+            child.emit('spawn')
             if (command === 'rsync') {
                 ++rsyncCalls
+                assert.ok(args.includes('-avz'))
                 assert.ok(args.includes('--progress'))
-                if (!fs.existsSync(path.dirname(args.at(-1)))) {
+                assert.equal(args.includes('--no-owner'), rsyncCalls === 2)
+                assert.equal(args.includes('--no-group'), rsyncCalls === 2)
+                if (rsyncCalls === 1 && !fs.existsSync(path.dirname(args.at(-1)))) {
                     child.stderr.write('Local parent does not exist')
                     child.emit('close', 11)
                     return
                 }
                 const output =
+                    (rsyncCalls === 2 ? '\r1,024 50% 1.00kB/s 0:00:01'.repeat(9_000) : '') +
                     '\r1,024 50% 1.00kB/s 0:00:01\r2,048 100% 1.00kB/s 0:00:00\r' +
-                    '>f+++++++++ owned\nNumber of regular files transferred: 1\n'
+                    `${rsyncCalls === 1 ? '>' : '<'}f+++++++++ owned\nNumber of regular files transferred: 1\n`
                 for (let offset = 0; offset < output.length; offset += 7) {
                     child.stdout.write(output.slice(offset, offset + 7))
                 }
@@ -831,6 +1215,24 @@ test('I009 and I051 rsync prepares download parents and parses split progress wi
             [2048, 100],
         ]
     )
+    assert.equal(result.lastProgress.transferred, 2048)
+    const call = await connectTools(t, registerFileTools)
+    const tree = path.join(root, 'tree')
+    fs.mkdirSync(tree)
+    fs.copyFileSync(source, path.join(tree, 'owned'))
+    const noOwnership = await call('ssh_sync', {
+        alias: 'owned-rsync',
+        localPath: tree,
+        remotePath: target,
+        direction: 'upload',
+        preserveOwnerGroup: false,
+    })
+    assert.equal(noOwnership.success, true, JSON.stringify(noOwnership))
+    assert.equal(noOwnership.lastProgress.percent, 100)
+    assert.equal(noOwnership.filesTransferred, 1)
+    assert.equal(noOwnership.commandSummary.preserveOwnerGroup, false)
+    assert.equal(noOwnership.output, '<f+++++++++ owned\nNumber of regular files transferred: 1\n')
+    assert.equal(noOwnership.outputTruncated, undefined)
     fs.writeFileSync(path.join(root, 'blocked'), 'preserved')
     const failed = await syncFiles('owned-rsync', path.join(root, 'blocked', 'target'), source, 'download', {
         onProgress() {},
@@ -838,8 +1240,39 @@ test('I009 and I051 rsync prepares download parents and parses split progress wi
     assert.equal(failed.success, false)
     assert.equal(failed.operationStatus, 'failed')
     assert.equal(failed.failureStage, 'local_prepare')
-    assert.equal(rsyncCalls, 1)
+    assert.equal(rsyncCalls, 2)
     assert.equal(fs.readFileSync(path.join(root, 'blocked')).toString('utf8'), 'preserved')
+
+    const controller = new AbortController()
+    const sync = handlers(registerFileTools).get('ssh_sync')
+    const pending = sync(
+        {
+            alias: 'owned-rsync',
+            localPath: source,
+            remotePath: source,
+            direction: 'upload',
+            verify: { sha256: true },
+            operationTimeout: 6000,
+        },
+        { signal: controller.signal }
+    )
+    let timer
+    const stage = await Promise.race([
+        hashing.then(() => 'hashing'),
+        pending.then(() => 'completed'),
+        new Promise((resolve) => {
+            timer = setTimeout(() => resolve('timeout'), 5000)
+        }),
+    ]).finally(() => clearTimeout(timer))
+    controller.abort(new Error('cancel verification only'))
+    assert.equal(stage, 'hashing', 'sync must enter verification before cancellation')
+    const cancelled = content(await pending)
+    assert.equal(cancelled.transferSuccess, true)
+    assert.equal(cancelled.phaseStatus.operation, 'completed')
+    assert.equal(cancelled.phaseStatus.verification, 'error')
+    assert.equal(cancelled.verification.failureStage, 'verification_cancelled')
+    assert.equal(cancelled.verification.timedOut, undefined)
+    assert.equal(hashStream.destroyed, true)
 })
 
 test('SSH-11: public config selection skips overridden ProxyJump validation', async (t) => {
@@ -969,12 +1402,12 @@ test('SSH-17: parser rejection closes the channel while keeping raw bytes readab
 })
 
 test('SSH-R8-03: public SFTP single-file verification hashes each endpoint once', async (t) => {
+    sftpSession(t, sftpFixture())
     for (const direction of ['upload', 'download']) {
         const root = temporary(t)
         const source = path.join(root, 'source')
         const target = path.join(root, 'target')
         fs.writeFileSync(source, 'bounded content')
-        sftpSession(t, sftpFixture())
         const hashes = []
         const createHash = crypto.createHash
         const original = crypto.createHash
@@ -1075,6 +1508,7 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
         'stat-denied',
         'mkdir-denied',
         'mkdir-timeout',
+        'mkdir-channel-close',
     ]) {
         await t.test(condition, async (t) => {
             const remotePath = path.join(temporary(t), 'created')
@@ -1138,7 +1572,9 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
                         return
                     }
                     fs.mkdirSync(name, { mode: 0o751 })
-                    if (condition !== 'mkdir-timeout') {
+                    if (condition === 'mkdir-channel-close') {
+                        pair.server.end()
+                    } else if (condition !== 'mkdir-timeout') {
                         pair.server.status(request, STATUS_CODE.OK)
                     }
                 })
@@ -1211,13 +1647,20 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
                 assert.equal(statRequests, 0)
                 assert.equal(result.metadataStatus, undefined)
                 assert.equal(result.metadataError, undefined)
-                if (condition === 'mkdir-timeout') {
-                    assert.equal(result.operationStatus, 'unknown')
-                    assert.equal(result.retryable, true)
-                    assert.ok(result.timeout > 0 && result.timeout <= input.arguments.timeout)
-                    assert.match(result.error, /SFTP operation timed out/)
-                } else {
+                if (condition === 'mkdir-denied') {
                     assert.deepEqual(result, { success: false, error: 'Directory creation denied' })
+                } else {
+                    assert.equal(result.operationStatus, 'unknown')
+                    assert.equal(result.failureStage, 'mkdir')
+                    assert.equal(result.mkdirPath, remotePath)
+                    if (condition === 'mkdir-timeout') {
+                        assert.equal(result.retryable, true)
+                        assert.ok(result.timeout > 0 && result.timeout <= input.arguments.timeout)
+                        assert.match(result.error, /SFTP operation timed out/)
+                    } else {
+                        assert.equal(result.retryable, false)
+                        assert.match(result.error, /No response from server/)
+                    }
                 }
                 return
             }
@@ -1271,6 +1714,335 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
     }
 })
 
+test('M23-S01: SDK mkdir cancellation stops new work and keeps acknowledged creation', async (t) => {
+    for (const phase of ['preflight', 'recursive-parent', 'mkdir-pending', 'mkdir-acknowledged', 'metadata']) {
+        await t.test(phase, { timeout: 6000 }, async (t) => {
+            const root = temporary(t)
+            const parent = path.join(root, 'parent')
+            const recursive = phase === 'preflight' || phase === 'recursive-parent'
+            const remotePath = path.join(recursive ? parent : root, 'created')
+            const controller = new AbortController()
+            const cancel = () => controller.abort(new Error('fixture cancellation'))
+            const mkdirPaths = []
+            const statPaths = []
+            sftpSession(
+                t,
+                {
+                    stat(name, callback) {
+                        statPaths.push(name)
+                        if (phase === 'preflight' || phase === 'metadata') {
+                            cancel()
+                            return
+                        }
+                        fs.stat(name, callback)
+                    },
+                    mkdir(name, callback) {
+                        mkdirPaths.push(name)
+                        fs.mkdirSync(name)
+                        if (phase !== 'metadata') {
+                            cancel()
+                        }
+                        if (phase !== 'mkdir-pending') {
+                            callback(null)
+                        }
+                    },
+                    end() {},
+                },
+                process.platform === 'win32' ? 'win32' : 'posix'
+            )
+            const result = await cancelFileTool(
+                t,
+                'ssh_mkdir',
+                { alias: 'fixture', remotePath, recursive, timeout: 1000 },
+                controller
+            )
+            assert.equal(result.cancelled, true)
+            assert.equal(result.retryable, false)
+            assert.deepEqual(mkdirPaths, phase === 'preflight' ? [] : [recursive ? parent : remotePath])
+            if (recursive) {
+                assert.equal(result.operationStatus, 'failed')
+                assert.equal(fs.existsSync(remotePath), false)
+                assert.equal(fs.existsSync(parent), phase === 'recursive-parent')
+                assert.deepEqual(statPaths, phase === 'preflight' ? [remotePath] : [remotePath, parent, root])
+                return
+            }
+            assert.equal(fs.existsSync(remotePath), true)
+            assert.deepEqual(statPaths, phase === 'metadata' ? [remotePath] : [])
+            if (phase === 'mkdir-pending') {
+                assert.equal(result.success, false)
+                assert.equal(result.operationStatus, 'unknown')
+                assert.equal(result.mkdirPath, remotePath)
+                return
+            }
+            assert.equal(result.success, true)
+            assert.equal(result.operationStatus, 'completed')
+            assert.equal(result.metadataStatus, 'unavailable')
+        })
+    }
+})
+
+test('M23-S01: SDK upload cancellation respects the completed transfer and atomic commit boundaries', async (t) => {
+    for (const phase of [
+        'parent-stat',
+        'target-stat',
+        'capability',
+        'upload-open',
+        'owner',
+        'digest',
+        'session-changed',
+        'rename-setup',
+        'rename-pending',
+        'rename-acknowledged',
+        'close-acknowledged',
+    ]) {
+        await t.test(phase, { timeout: 6000 }, async (t) => {
+            const root = temporary(t)
+            const localPath = path.join(root, 'source')
+            const remotePath = path.join(root, 'target')
+            fs.writeFileSync(localPath, 'replacement')
+            fs.writeFileSync(remotePath, 'original')
+            const controller = new AbortController()
+            const cancel = () => controller.abort(new Error('fixture cancellation'))
+            const fixture = sftpFixture()
+            const hashing = ['owner', 'digest', 'session-changed'].includes(phase)
+            const statPaths = []
+            const uploads = []
+            const removals = []
+            const renames = []
+            let acquired = 0
+            let lateChannelClosed = false
+            let digestStream
+            const sftp = {
+                ...fixture,
+                _extensions: { 'posix-rename@openssh.com': '1' },
+                stat(name, callback) {
+                    statPaths.push(name)
+                    if (
+                        (phase === 'parent-stat' && name === root) ||
+                        (phase === 'target-stat' && name === remotePath)
+                    ) {
+                        cancel()
+                        return
+                    }
+                    fixture.stat(name, callback)
+                },
+                open(_name, flags, _mode, _callback) {
+                    assert.equal(flags, 'wx')
+                    cancel()
+                },
+                createWriteStream(name, options) {
+                    uploads.push(name)
+                    if (phase === 'upload-open') {
+                        this.open(name, options.flags, options.mode, () => {})
+                        return new Writable()
+                    }
+                    const stream = fixture.createWriteStream(name, options)
+                    if (phase === 'close-acknowledged') {
+                        stream.once('close', cancel)
+                    }
+                    return stream
+                },
+                createReadStream() {
+                    digestStream = new Readable({ read() {} })
+                    if (phase === 'session-changed') {
+                        clearRsyncCache('fixture')
+                    }
+                    cancel()
+                    return digestStream
+                },
+                ext_openssh_rename(source, target, callback) {
+                    renames.push([source, target])
+                    cancel()
+                    if (phase === 'rename-acknowledged') {
+                        fs.renameSync(source, target)
+                        callback(null)
+                    }
+                },
+                unlink(name, callback) {
+                    removals.push(name)
+                    fs.unlink(name, callback)
+                },
+            }
+            sftpSession(
+                t,
+                async () => {
+                    ++acquired
+                    if ((phase === 'capability' && acquired === 3) || (phase === 'rename-setup' && acquired === 6)) {
+                        cancel()
+                        await new Promise((resolve) => setImmediate(resolve))
+                        return {
+                            ...sftp,
+                            end() {
+                                lateChannelClosed = true
+                            },
+                        }
+                    }
+                    return sftp
+                },
+                process.platform === 'win32' ? 'win32' : 'posix'
+            )
+            patch(t, sessionManager, 'exec', (_alias, _command, { signal }) => {
+                assert.equal(phase, 'owner')
+                return new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+                    cancel()
+                })
+            })
+            const result = await cancelFileTool(
+                t,
+                'ssh_upload',
+                {
+                    alias: 'fixture',
+                    localPath,
+                    remotePath,
+                    atomic: phase !== 'close-acknowledged',
+                    verifySize: true,
+                    verifyMd5: hashing,
+                    verifyOwner: phase === 'owner' ? 'fixture-user' : undefined,
+                    timeout: 1000,
+                },
+                controller
+            )
+            await new Promise((resolve) => setImmediate(resolve))
+            assert.equal(lateChannelClosed, phase === 'capability' || phase === 'rename-setup')
+            assert.equal(digestStream?.destroyed, phase === 'digest' || phase === 'session-changed' ? true : undefined)
+            assert.equal(
+                fs.readFileSync(remotePath, 'utf8'),
+                phase === 'rename-acknowledged' || phase === 'close-acknowledged' ? 'replacement' : 'original'
+            )
+            if (phase === 'parent-stat' || phase === 'target-stat' || phase === 'capability') {
+                assert.deepEqual(statPaths, phase === 'parent-stat' ? [root] : [root, remotePath])
+                assert.equal(acquired, ['parent-stat', 'target-stat', 'capability'].indexOf(phase) + 1)
+                assert.deepEqual([uploads, renames, removals], [[], [], []])
+                assert.equal(result.operationStatus, 'failed')
+                assert.equal(result.failureStage, 'preflight')
+                assert.equal(result.acknowledgedBytes, 0)
+                return
+            }
+            assert.equal(uploads.length, 1)
+            const [written] = uploads
+            assert.deepEqual(
+                renames,
+                phase.startsWith('rename-') && phase !== 'rename-setup' ? [[written, remotePath]] : []
+            )
+            assert.deepEqual(removals, ['owner', 'digest', 'rename-setup'].includes(phase) ? [written] : [])
+            if (phase === 'rename-acknowledged') {
+                assert.equal(result.success, true)
+                assert.equal(result.targetReplaced, true)
+                return
+            }
+            assert.equal(result.cancelled, true)
+            assert.equal(result.retryable, false)
+            if (phase === 'upload-open') {
+                assert.equal(result.operationStatus, 'unknown')
+                assert.equal(result.failureStage, 'open')
+                assert.equal(result.acknowledgedBytes, 0)
+                assert.equal(result.targetReplaced, false)
+                return
+            }
+            assert.equal(result.transferSuccess, true)
+            assert.equal(result.acknowledgedBytes, Buffer.byteLength('replacement'))
+            if (phase === 'close-acknowledged') {
+                assert.deepEqual(statPaths, [root, remotePath])
+                assert.equal(result.operationStatus, 'completed')
+            } else if (phase === 'rename-pending') {
+                assert.equal(result.operationStatus, 'unknown')
+                assert.equal(result.targetReplaced, null)
+                assert.match(result.cleanupWarning, /rename outcome is unknown/)
+            } else {
+                assert.equal(result.operationStatus, 'failed')
+                assert.equal(result.targetReplaced, false)
+            }
+            if (hashing || phase === 'close-acknowledged') {
+                assert.equal(result.verification.failureStage, 'verification_cancelled')
+            }
+            if (phase === 'session-changed') {
+                assert.match(result.cleanupWarning, /SSH session changed/)
+            }
+        })
+    }
+})
+
+test('M23-S01: SDK cancellation cleans only safely owned Windows upload temporary files', async (t) => {
+    for (const phase of ['acl', 'cleanup-refused', 'content-open']) {
+        await t.test(phase, { timeout: 6000 }, async (t) => {
+            const root = temporary(t)
+            const localPath = path.join(root, 'source')
+            const remotePath = path.join(root, 'target')
+            fs.writeFileSync(localPath, 'replacement')
+            const controller = new AbortController()
+            const cancel = () => controller.abort(new Error('fixture cancellation'))
+            const opened = []
+            const cleanup = []
+            sftpSession(
+                t,
+                {
+                    ...sftpFixture(),
+                    open(_name, _flags, _mode, _callback) {
+                        cancel()
+                    },
+                    createWriteStream(name, options) {
+                        opened.push({ name, flags: options.flags })
+                        if (opened.length === 2) {
+                            this.open(name, options.flags, options.mode, () => {})
+                            return new Writable()
+                        }
+                        return fs.createWriteStream(name, options)
+                    },
+                    unlink(name, callback) {
+                        cleanup.push(name)
+                        if (phase === 'cleanup-refused') {
+                            callback(new Error('fixture cleanup refused'))
+                        } else {
+                            fs.unlink(name, callback)
+                        }
+                    },
+                },
+                process.platform === 'win32' ? 'win32' : 'posix'
+            )
+            patch(t, sessionManager, 'getRemotePlatform', () => 'windows')
+            patch(t, sessionManager, 'exec', async (_alias, _command, { signal }) => {
+                assert.equal(fs.statSync(opened[0].name).size, 0)
+                if (phase === 'content-open') {
+                    return { success: true, stdout: 'usable' }
+                }
+                return new Promise((_resolve, reject) => {
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+                    cancel()
+                })
+            })
+            const result = await cancelFileTool(
+                t,
+                'ssh_upload',
+                { alias: 'fixture', localPath, remotePath, atomic: true, timeout: 1000 },
+                controller
+            )
+            assert.equal(result.success, false)
+            assert.equal(result.cancelled, true)
+            assert.equal(result.targetReplaced, false)
+            assert.equal(fs.existsSync(remotePath), false)
+            const [{ name: temporaryPath }] = opened
+            assert.equal(fs.existsSync(temporaryPath), phase !== 'acl')
+            if (phase === 'content-open') {
+                assert.deepEqual(opened, [
+                    { name: temporaryPath, flags: 'wx' },
+                    { name: temporaryPath, flags: 'w' },
+                ])
+                assert.deepEqual(cleanup, [])
+                assert.equal(result.operationStatus, 'unknown')
+                assert.match(result.cleanupWarning, /open outcome is unknown/)
+                return
+            }
+            assert.deepEqual(opened, [{ name: temporaryPath, flags: 'wx' }])
+            assert.deepEqual(cleanup, [temporaryPath])
+            assert.equal(result.operationStatus, 'failed')
+            if (phase === 'cleanup-refused') {
+                assert.match(result.error, /fixture cleanup refused/)
+            }
+        })
+    }
+})
+
 test('F398: SFTP rate is shared across recursive concurrent files in both directions', async (t) => {
     for (const direction of ['upload', 'download']) {
         const root = temporary(t)
@@ -1301,6 +2073,7 @@ test('F398: SFTP rate is shared across recursive concurrent files in both direct
 })
 
 test('SSH-R8-01/F398: cancellation waits for owned rsync and preserves partial deletion/progress', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
     const root = temporary(t)
     const source = path.join(root, 'source')
     fs.writeFileSync(source, 'owned')
@@ -1310,6 +2083,7 @@ test('SSH-R8-01/F398: cancellation waits for owned rsync and preserves partial d
         username: 'fixture',
         port: 22,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'fixture',
         commandShell: 'posix',
     }))
@@ -1318,6 +2092,9 @@ test('SSH-R8-01/F398: cancellation waits for owned rsync and preserves partial d
     const spawn = childProcess.spawn
     let owned
     patch(t, childProcess, 'spawn', (command, args, options) => {
+        if (command === 'powershell.exe') {
+            return spawn(command, args, options)
+        }
         if (command === 'rsync') {
             assert.ok(args.includes('--bwlimit=8K'))
             owned = spawn(
@@ -1329,7 +2106,12 @@ test('SSH-R8-01/F398: cancellation waits for owned rsync and preserves partial d
                 ],
                 options
             )
-            owned.stdout.once('data', () => setImmediate(() => controller.abort(new Error('owned cancellation'))))
+            owned.stdout.once('data', () =>
+                setImmediate(() => {
+                    controller.abort(new Error('owned cancellation'))
+                    t.mock.timers.tick(5001)
+                })
+            )
             return owned
         }
         const child = new EventEmitter()
@@ -1354,6 +2136,7 @@ test('SSH-R8-01/F398: cancellation waits for owned rsync and preserves partial d
     })
     assert.equal(result.success, false, JSON.stringify(result))
     assert.equal(result.cancelled, true)
+    assert.equal(result.timedOut, undefined)
     assert.equal(result.operationStatus, 'unknown')
     assert.equal(result.stats.deleted, 1)
     assert.equal(result.lastProgress.transferred, 1024)
@@ -1892,3 +2675,2595 @@ test('M16-S02: Windows ACL cancellation removes only the created private file', 
     await rejected
     assert.deepEqual(removed, ['/owned-private'])
 })
+
+test('N043/N081 script stdin goes only to the execution channel and an unknown run is identified', async (t) => {
+    const scriptPath = path.join(temporary(t), 'owned-script')
+    const script = 'wc -c'
+    const stdin = 'synthetic input: 中文\n'
+    const calls = []
+    const input = []
+    const sftp = sftpFixture()
+    sftp.unlink = fs.unlink
+    sftpSession(t, sftp)
+    patch(t, sessionManager, 'listSessionDetails', () => [{ alias: 'fixture', username: 'login' }])
+    const execute = async (_alias, command, options) => {
+        calls.push(command)
+        input.push(options.stdin)
+        if (command.startsWith('mktemp ')) {
+            fs.writeFileSync(scriptPath, '', { flag: 'wx' })
+            return { success: true, exitCode: 0, stdout: `${scriptPath}\n`, stderr: '' }
+        }
+        if (command.startsWith('chown ') || command.startsWith('chmod ')) {
+            return { success: true, exitCode: 0, stdout: '', stderr: '' }
+        }
+        assert.equal(fs.readFileSync(scriptPath, 'utf8'), script)
+        if (options.stdin === '') {
+            throw Object.assign(new Error('Synthetic execution timed out'), { details: { timedOut: true } })
+        }
+        return { success: true, exitCode: 0, stdout: 'done', stderr: '' }
+    }
+    patch(t, sessionManager, 'exec', execute)
+    patch(t, sessionManager, 'execAsUser', (alias, command, user, options) => {
+        assert.equal(user, 'app')
+        return execute(alias, command, options)
+    })
+    const call = await connectTools(t, registerExecTools)
+    const args = { alias: 'fixture', script }
+    assert.equal((await call('ssh_exec_script', { ...args, stdin, targetUser: 'app' })).success, true)
+    const unknown = await call('ssh_exec_script', { ...args, stdin: '' })
+    assert.equal(unknown.operationStatus, 'unknown')
+    assert.equal(unknown.remoteProcessKnown, false)
+    assert.match(unknown.trackingHint, /ssh_operation_start/)
+    assert.equal(unknown.operationId, undefined)
+    assert.equal((await call('ssh_exec_script', args)).success, true)
+    assert.deepEqual(input, [undefined, undefined, stdin, undefined, undefined, '', undefined, undefined, undefined])
+    assert.ok(calls.every((command) => !command.includes(stdin)))
+    assert.equal(fs.existsSync(scriptPath), false)
+})
+
+test('S12 script upload preserves SFTP status and never dispatches the interpreter after a failed write', async (t) => {
+    const script = 'printf synthetic'
+    const { STATUS_CODE } = sftpProtocol
+    for (const [stage, code, operationStatus] of [
+        ['write', STATUS_CODE.FAILURE, 'failed'],
+        ['close', STATUS_CODE.FAILURE, 'failed'],
+        ['write', STATUS_CODE.CONNECTION_LOST, 'unknown'],
+        ['write', 'ECONNRESET', 'unknown'],
+    ]) {
+        await t.test(`${stage} ${code}`, async (t) => {
+            const scriptPath = path.join(temporary(t), 'owned-script')
+            const commands = []
+            const requests = []
+            const failure = Object.assign(new Error('Failure'), { code })
+            patch(t, sessionManager, 'listSessionDetails', () => [])
+            patch(t, sessionManager, 'exec', async (_alias, command) => {
+                commands.push(command)
+                assert.match(command, /^mktemp /)
+                fs.writeFileSync(scriptPath, '', { flag: 'wx' })
+                return { success: true, exitCode: 0, stdout: `${scriptPath}\n`, stderr: '' }
+            })
+            sftpSession(t, {
+                open(name, _flags, callback) {
+                    assert.equal(name, scriptPath)
+                    requests.push('open')
+                    callback(null, Buffer.from('handle'))
+                },
+                write(_handle, _chunk, _start, length, _offset, callback) {
+                    requests.push('write')
+                    callback(stage === 'write' ? failure : null, length)
+                },
+                close(_handle, callback) {
+                    requests.push('close')
+                    callback(failure)
+                },
+                createWriteStream(name) {
+                    let handle
+                    this.open(name, 'w', (error, value) => {
+                        assert.ifError(error)
+                        handle = value
+                    })
+                    const write = (chunk, callback) => this.write(handle, chunk, 0, chunk.length, 0, callback)
+                    const close = (callback) => this.close(handle, callback)
+                    return new Writable({
+                        write(chunk, _encoding, callback) {
+                            write(chunk, callback)
+                        },
+                        final: close,
+                    })
+                },
+                unlink(name, callback) {
+                    requests.push('cleanup')
+                    fs.unlink(name, callback)
+                },
+                end() {},
+            })
+            const call = await connectTools(t, registerExecTools)
+            const result = await call('ssh_exec_script', { alias: 'fixture', script, keepScript: true })
+            assert.equal(result.success, false)
+            assert.equal(result.error, 'Failure')
+            assert.equal(result.operationStatus, operationStatus)
+            assert.equal(result.failureStage, stage)
+            assert.equal(result.sftpStatusCode, typeof code === 'number' ? code : undefined)
+            assert.equal(result.acknowledgedBytes, stage === 'close' ? Buffer.byteLength(script) : 0)
+            assert.equal(result.retryable, false)
+            assert.equal(result.trackingHint, undefined)
+            assert.equal(commands.length, 1)
+            assert.deepEqual(
+                requests,
+                stage === 'close' ? ['open', 'write', 'close', 'cleanup'] : ['open', 'write', 'cleanup']
+            )
+            assert.equal(fs.existsSync(scriptPath), false)
+        })
+    }
+})
+
+test('N121 a POSIX mode is verified on an exclusive handle before sending file contents', async (t) => {
+    const files = new Map()
+    const handle = Buffer.from('synthetic-handle')
+    let opened = 0
+    let active
+    sftpSession(t, {
+        open(name, flags, mode, callback) {
+            ++opened
+            assert.equal(flags, 'wx')
+            if (files.has(name)) {
+                callback(Object.assign(new Error('destination exists'), { code: 4 }))
+                return
+            }
+            active = { mode: name.endsWith('/masked') ? 0o600 : mode, text: '', name }
+            files.set(name, active)
+            callback(null, handle)
+        },
+        fstat(input, callback) {
+            assert.equal(input, handle)
+            callback(null, { mode: 0o100000 | active.mode })
+        },
+        createWriteStream(name, options) {
+            assert.deepEqual(options, { handle })
+            assert.equal(name, active.name)
+            return new Writable({
+                write(chunk, _encoding, callback) {
+                    active.text += chunk.toString('utf8')
+                    callback()
+                },
+            })
+        },
+        end() {},
+    })
+    const call = await connectTools(t, registerFileTools)
+    const args = { alias: 'fixture', remotePath: '/fresh', content: 'payload' }
+    const success = await call('ssh_write_file', { ...args, mode: '0700' })
+    assert.equal(success.success, true, JSON.stringify(success))
+    assert.equal(success.mode, 0o700)
+    assert.equal(success.permissions, '-rwx------')
+    assert.equal(files.get('/fresh').text, 'payload')
+    const existing = await call('ssh_write_file', { ...args, content: 'replacement', mode: '0644' })
+    assert.equal(existing.success, false)
+    assert.equal(files.get('/fresh').mode, 0o700)
+    assert.equal(files.get('/fresh').text, 'payload')
+    const masked = await call('ssh_write_file', { ...args, remotePath: '/masked', mode: '0644' })
+    assert.equal(masked.success, false)
+    assert.equal(masked.failureStage, 'mode_verification')
+    assert.equal(masked.remoteCreated, true)
+    assert.equal(masked.acknowledgedBytes, 0)
+    assert.equal(masked.mode, 0o600)
+    assert.equal(files.get('/masked').text, '')
+    assert.equal((await call('ssh_write_file', { ...args, mode: '0600', append: true })).success, false)
+    assert.match((await call('ssh_write_file', { ...args, mode: '4755' })).error, /Invalid|octal/i)
+    await t.test('Windows rejects a POSIX mode before an SFTP request', async (t) => {
+        patch(t, sessionManager, 'getRemotePlatform', () => 'windows')
+        assert.match((await call('ssh_write_file', { ...args, mode: '600' })).error, /POSIX/)
+    })
+    assert.equal(opened, 3)
+})
+
+test('N122 SFTP preview lists scoped matches and sizes in both directions without moving files', async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const target = path.join(root, 'missing', 'target')
+    fs.mkdirSync(path.join(source, 'nested'), { recursive: true })
+    fs.writeFileSync(path.join(source, 'one'), 'abc')
+    fs.writeFileSync(path.join(source, 'ignored.txt'), 'excluded')
+    fs.writeFileSync(path.join(source, 'nested', 'two'), '中文')
+    fs.writeFileSync(path.join(source, 'nested', 'other'), 'excluded')
+    const sftp = sftpFixture()
+    for (const method of ['mkdir', 'createWriteStream', 'createReadStream']) {
+        sftp[method] = () => assert.fail(`dry run called ${method}`)
+    }
+    sftpSession(t, sftp)
+    const call = await connectTools(t, registerFileTools)
+    for (const direction of ['upload', 'download']) {
+        const result = await call('ssh_sync', {
+            alias: 'fixture',
+            direction,
+            localPath: direction === 'upload' ? source : target,
+            remotePath: direction === 'upload' ? target : source,
+            dryRun: true,
+            delete: true,
+            exclude: ['*.txt', 'nested/other'],
+        })
+        assert.equal(result.success, true, JSON.stringify(result))
+        assert.equal(result.dryRun, true)
+        assert.equal(result.preview.fileCount, 2)
+        assert.equal(result.preview.estimatedBytes, 9)
+        assert.equal(result.preview.truncated, false)
+        assert.deepEqual(result.preview.files, [
+            { path: 'one', size: 3 },
+            { path: 'nested/two', size: 6 },
+        ])
+        assert.match(result.output, /delete option is not supported/)
+        assert.equal(fs.existsSync(path.dirname(target)), false)
+    }
+})
+
+test('R-SSH-04 SFTP single-file previews use the effective target without spending traversal bytes', async (t) => {
+    const root = temporary(t)
+    const localFile = path.join(root, 'upload.txt')
+    const remoteDirectory = path.join(root, 'remote')
+    const remoteFile = path.join(remoteDirectory, 'download.txt')
+    const targetDirectory = path.join(root, 'local')
+    const newDirectory = path.join(root, 'missing')
+    fs.mkdirSync(remoteDirectory)
+    fs.mkdirSync(targetDirectory)
+    fs.writeFileSync(localFile, 'upload')
+    fs.writeFileSync(remoteFile, 'download')
+    const configured = Number(process.env.SSH_MCP_SFTP_MAX_BYTES)
+    const size = (Number.isSafeInteger(configured) && configured > 0 ? configured : 10 * 1024 ** 3) + 1
+    const attrs = Object.assign(fs.statSync(remoteFile), { size })
+    const fixture = sftpFixture()
+    sftpSession(
+        t,
+        {
+            ...fixture,
+            stat(name, callback) {
+                if (path.normalize(name) === remoteFile) {
+                    callback(null, attrs)
+                } else {
+                    fixture.stat(name, callback)
+                }
+            },
+            readdir(name, callback) {
+                assert.equal(path.normalize(name), remoteDirectory)
+                callback(null, [{ filename: path.basename(remoteFile), attrs }])
+            },
+            mkdir() {
+                assert.fail('preview must not send MKDIR')
+            },
+            createReadStream() {
+                assert.fail('preview or oversized directory must not read file contents')
+            },
+            createWriteStream() {
+                assert.fail('preview must not open a write stream')
+            },
+        },
+        process.platform === 'win32' ? 'win32' : 'posix'
+    )
+    const call = await connectTools(t, registerFileTools)
+    const preview = { alias: 'fixture', dryRun: true, exclude: ['*.txt'] }
+    const upload = await call('ssh_sync', {
+        ...preview,
+        direction: 'upload',
+        localPath: localFile,
+        remotePath: remoteDirectory,
+    })
+    assert.equal(upload.success, true, JSON.stringify(upload))
+    assert.deepEqual(upload.preview.files, [{ path: 'upload.txt', size: 6 }])
+    assert.equal(upload.commandSummary.remoteTargetExists, false)
+    assert.equal(upload.commandSummary.wouldOverwrite, false)
+    assert.equal(fs.existsSync(path.join(remoteDirectory, 'upload.txt')), false)
+
+    for (const [localPath, wouldOverwrite] of [
+        [newDirectory + path.sep, false],
+        [targetDirectory, false],
+        [targetDirectory, true],
+    ]) {
+        if (wouldOverwrite) {
+            fs.writeFileSync(path.join(targetDirectory, 'download.txt'), 'keep')
+        }
+        const download = await call('ssh_sync', {
+            ...preview,
+            direction: 'download',
+            localPath,
+            remotePath: remoteFile,
+        })
+        assert.equal(download.success, true, JSON.stringify(download))
+        assert.equal(download.preview.fileCount, 1)
+        assert.equal(download.preview.estimatedBytes, size)
+        assert.deepEqual(download.preview.files, [{ path: 'download.txt', size }])
+        assert.equal(download.commandSummary.wouldOverwrite, wouldOverwrite)
+        assert.equal(fs.existsSync(newDirectory), false)
+    }
+    assert.equal(fs.readFileSync(path.join(targetDirectory, 'download.txt'), 'utf8'), 'keep')
+    fs.mkdirSync(path.join(newDirectory, 'download.txt'), { recursive: true })
+    const blocked = await call('ssh_sync', {
+        ...preview,
+        direction: 'download',
+        localPath: newDirectory,
+        remotePath: remoteFile,
+    })
+    assert.equal(blocked.success, false)
+    assert.match(blocked.output, /non-regular local target/)
+    for (const dryRun of [true, false]) {
+        const directory = await call('ssh_sync', {
+            alias: 'fixture',
+            direction: 'download',
+            localPath: targetDirectory,
+            remotePath: remoteDirectory,
+            dryRun,
+        })
+        assert.equal(directory.success, false)
+        assert.equal(directory.filesTransferred, 0)
+        assert.match(directory.output, /SFTP sync byte budget exceeded/)
+    }
+})
+
+test('S06 recursive SFTP byte limits include the configured cap and keep completed transfer counts', async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const oversized = path.join(source, 'nested', 'large')
+    fs.mkdirSync(path.dirname(oversized), { recursive: true })
+    fs.writeFileSync(path.join(source, 'completed'), 'x')
+    fs.writeFileSync(oversized, 'fixture')
+    const configured = Number(process.env.SSH_MCP_SFTP_MAX_BYTES)
+    const maxBytes = Number.isInteger(configured) && configured > 0 ? configured : 10 * 1024 ** 3
+    for (const method of ['statSync', 'lstatSync']) {
+        const stat = fs[method]
+        patch(t, fs, method, (name, ...options) => {
+            const result = stat(name, ...options)
+            if (typeof name === 'string' && path.normalize(name) === oversized) {
+                result.size = maxBytes
+            }
+            return result
+        })
+    }
+    syncBuiltinESMExports()
+    t.after(() => syncBuiltinESMExports())
+    const sftp = sftpFixture()
+    let transfers = 0
+    sftpSession(
+        t,
+        {
+            ...sftp,
+            createReadStream(name) {
+                ++transfers
+                assert.equal(path.basename(name), 'completed')
+                return sftp.createReadStream(name)
+            },
+            createWriteStream(name, options) {
+                ++transfers
+                assert.equal(path.basename(name), 'completed')
+                return sftp.createWriteStream(name, options)
+            },
+        },
+        process.platform === 'win32' ? 'win32' : 'posix'
+    )
+    const call = await connectTools(t, registerFileTools)
+    for (const direction of ['upload', 'download']) {
+        const target = path.join(root, `${direction}-target`)
+        const args = {
+            alias: 'fixture',
+            direction,
+            localPath: direction === 'upload' ? source : target,
+            remotePath: direction === 'upload' ? target : source,
+        }
+        const allowed = await call('ssh_sync', { ...args, exclude: ['completed'], dryRun: true })
+        assert.equal(allowed.success, true, JSON.stringify(allowed))
+        assert.equal(allowed.preview.estimatedBytes, maxBytes)
+        assert.equal(allowed.preview.maxBytes, maxBytes)
+        for (const dryRun of [true, false]) {
+            const before = transfers
+            const result = await call('ssh_sync', { ...args, dryRun, verify: { sha256: true, maxTotalBytes: 1 } })
+            assert.equal(result.success, false)
+            assert.equal(result.transferSuccess, false)
+            assert.equal(result.failureStage, 'sftp_traversal')
+            assert.equal(result.code, 'SFTP_SYNC_BYTE_LIMIT')
+            assert.equal(result.maxBytes, maxBytes)
+            assert.equal(result.filesTransferred, dryRun ? 0 : 1)
+            assert.equal(result.bytesTransferred, dryRun ? 0 : 1)
+            assert.equal(transfers - before, dryRun ? 0 : 1)
+        }
+        assert.equal(fs.readFileSync(path.join(target, 'completed'), 'utf8'), 'x')
+        assert.equal(fs.existsSync(path.join(target, 'nested', 'large')), false)
+    }
+    patch(t, sessionManager, 'getRemotePlatform', () => 'windows')
+    const windows = await call('ssh_sync', {
+        alias: 'fixture',
+        direction: 'upload',
+        localPath: source,
+        remotePath: path.join(root, 'windows-target'),
+        dryRun: true,
+    })
+    assert.equal(windows.success, false)
+    assert.equal(windows.transferSuccess, false)
+    assert.equal(windows.failureStage, 'sftp_traversal')
+    assert.equal(windows.code, 'SFTP_SYNC_BYTE_LIMIT')
+    assert.equal(windows.maxBytes, maxBytes)
+    assert.equal(fs.existsSync(path.join(root, 'windows-target')), false)
+})
+
+test('recursive SFTP budgets streamed payload across files and counts completed bytes', async (t) => {
+    patch(t, process.env, 'SSH_MCP_SFTP_MAX_BYTES', '12')
+    patch(t, process.env, 'SSH_MCP_SFTP_PARALLEL', '2')
+    const { syncFiles: limitedSync } = await import('../dist/file-ops.js?sftp-payload-budget')
+    for (const direction of ['upload', 'download']) {
+        await t.test(direction, async (t) => {
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            const nested = path.join(source, 'nested')
+            fs.mkdirSync(nested, { recursive: true })
+            fs.writeFileSync(path.join(source, 'prefix'), 'abc')
+            const names = ['left', 'right']
+            for (const name of names) {
+                fs.writeFileSync(path.join(nested, name), 'fresh')
+            }
+
+            // The directory scan has an older size; the file opened by the transfer has its current size.
+            const scanned = new Set()
+            if (direction === 'upload') {
+                const lstat = fs.lstatSync
+                patch(t, fs, 'lstatSync', (name, ...args) => {
+                    const info = lstat(name, ...args)
+                    if (typeof name === 'string' && path.dirname(name) === nested && !scanned.has(name)) {
+                        scanned.add(name)
+                        info.size = 2
+                    }
+                    return info
+                })
+                t.after(() => syncBuiltinESMExports())
+                syncBuiltinESMExports()
+            }
+            sftpSession(
+                t,
+                () => {
+                    const sftp = sftpFixture()
+                    return {
+                        ...sftp,
+                        readdir(name, callback) {
+                            sftp.readdir(name, (error, entries) => {
+                                if (direction === 'download' && !error && path.normalize(name.toString()) === nested) {
+                                    for (const entry of entries) {
+                                        entry.attrs.size = 2
+                                    }
+                                }
+                                callback(error, entries)
+                            })
+                        },
+                    }
+                },
+                process.platform === 'win32' ? 'win32' : 'posix'
+            )
+            const run = (destination, options) =>
+                limitedSync(
+                    'fixture',
+                    direction === 'upload' ? source : destination,
+                    direction === 'upload' ? destination : source,
+                    direction,
+                    options
+                )
+            const single = await run(path.join(root, 'within-budget'), { exclude: ['right'] })
+            assert.equal(single.success, true, JSON.stringify(single))
+            assert.equal(single.filesTransferred, 2)
+            assert.equal(single.bytesTransferred, 8)
+
+            scanned.clear()
+            const target = path.join(root, 'with-limit')
+            if (direction === 'download') {
+                fs.mkdirSync(path.join(target, 'nested'), { recursive: true })
+                for (const name of names) {
+                    fs.writeFileSync(path.join(target, 'nested', name), 'keep')
+                }
+            }
+            const result = await run(target)
+            assert.equal(result.success, false)
+            assert.equal(result.code, 'SFTP_SYNC_BYTE_LIMIT')
+            assert.equal(result.maxBytes, 12)
+            assert.equal(result.filesTransferred, 2)
+            assert.equal(result.bytesTransferred, 8)
+            assert.equal(result.stats.failed, 1)
+            assert.equal(fs.readFileSync(path.join(target, 'prefix'), 'utf8'), 'abc')
+            const nestedTarget = path.join(target, 'nested')
+            const copies = fs
+                .readdirSync(nestedTarget)
+                .map((name) => fs.readFileSync(path.join(nestedTarget, name), 'utf8'))
+            assert.equal(copies.filter((payload) => payload === 'fresh').length, 1)
+            if (direction === 'download') {
+                assert.deepEqual(copies.sort(), ['fresh', 'keep'])
+            }
+        })
+    }
+})
+
+test('N153 preview detects the transfer limit and a transfer reports any completed files', async (t) => {
+    const fileLimit = Number(process.env.SSH_MCP_SFTP_MAX_FILES)
+    if (Number.isInteger(fileLimit) && fileLimit > 0 && fileLimit !== 10_000) {
+        t.skip('fixture exercises the default 10,000-file service limit')
+        return
+    }
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const target = path.join(root, 'missing', 'target')
+    const subdir = path.join(source, 'nested')
+    fs.mkdirSync(subdir, { recursive: true })
+    fs.writeFileSync(path.join(source, 'completed'), 'done')
+    const base = sftpFixture()
+    let reads = 0
+    let entries = 100
+    sftpSession(t, {
+        ...base,
+        readdir(name, callback) {
+            if (path.normalize(name) === subdir) {
+                const attrs = fs.statSync(path.join(source, 'completed'))
+                callback(
+                    null,
+                    Array.from({ length: entries }, (_, index) => ({ filename: `item-${index}`, attrs }))
+                )
+                return
+            }
+            base.readdir(name, callback)
+        },
+        createReadStream(name) {
+            ++reads
+            assert.equal(path.normalize(name), path.join(source, 'completed'))
+            return fs.createReadStream(name)
+        },
+    })
+    const call = await connectTools(t, registerFileTools)
+    const args = {
+        alias: 'fixture',
+        direction: 'download',
+        localPath: target,
+        remotePath: source,
+        verify: { maxEntries: 50_000 },
+    }
+    const sample = await call('ssh_sync', { ...args, verify: undefined, dryRun: true })
+    assert.equal(sample.preview.fileCount, 101)
+    assert.equal(sample.preview.estimatedBytes, 404)
+    assert.equal(sample.preview.files.length, 100)
+    assert.equal(sample.preview.truncated, true)
+    entries = 10_000
+    const preview = await call('ssh_sync', { ...args, dryRun: true })
+    assert.equal(preview.success, false)
+    assert.equal(preview.code, 'SFTP_SYNC_FILE_LIMIT')
+    assert.equal(preview.maxFiles, 10_000)
+    assert.equal(preview.filesTransferred, 0)
+    assert.equal(reads, 0)
+    assert.equal(fs.existsSync(target), false)
+    const partial = await call('ssh_sync', args)
+    assert.equal(partial.success, false)
+    assert.equal(partial.code, 'SFTP_SYNC_FILE_LIMIT')
+    assert.equal(partial.filesTransferred, 1)
+    assert.equal(partial.bytesTransferred, 4)
+    assert.equal(reads, 1)
+    assert.equal(fs.readFileSync(path.join(target, 'completed'), 'utf8'), 'done')
+})
+
+test('N148/N254 a background sync survives the start and status requests and keeps its result', async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const remote = path.join(root, 'remote')
+    fs.writeFileSync(source, 'transfer data')
+    fs.mkdirSync(remote)
+    let entered
+    const startedWriting = new Promise((resolve) => {
+        entered = resolve
+    })
+    let acknowledge
+    const readyToClose = new Promise((resolve) => {
+        acknowledge = resolve
+    })
+    const sftp = {
+        ...sftpFixture(),
+        createWriteStream(name, options) {
+            const output = fs.createWriteStream(name, options)
+            const emit = output.emit.bind(output)
+            output.emit = (event, ...args) => {
+                if (event === 'close') {
+                    entered()
+                    void readyToClose.then(() => emit(event, ...args))
+                    return true
+                }
+                return emit(event, ...args)
+            }
+            return output
+        },
+    }
+    t.after(acknowledge)
+    sftpSession(t, sftp)
+    patch(t, sessionManager, 'getSession', () => ({ config: {} }))
+    const call = await connectTools(t, registerFileTools, registerOperationTools)
+    const start = new AbortController()
+    const operation = await call(
+        'ssh_sync',
+        {
+            alias: 'fixture',
+            localPath: source,
+            remotePath: remote,
+            direction: 'upload',
+            background: true,
+            operationTimeout: 5_000,
+        },
+        { signal: start.signal }
+    )
+    assert.equal(operation.status, 'starting')
+    assert.equal(operation.kind, 'sync')
+    assert.equal(operation.pid, null)
+    await startedWriting
+    start.abort(new Error('start request no longer needed'))
+    const args = { operationId: operation.operationId }
+    const current = await call('ssh_operation_status', { ...args, waitMs: 1 })
+    assert.equal(current.status, 'running')
+    assert.equal(current.waitTimedOut, true)
+    assert.equal(current.lastProgress.transferred, 13)
+    const cancelledWait = new AbortController()
+    const waiting = call('ssh_operation_status', { ...args, waitMs: 5_000 }, { signal: cancelledWait.signal })
+    const rejected = assert.rejects(waiting, /cancel/i)
+    cancelledWait.abort(new Error('status request cancelled'))
+    await rejected
+    assert.equal((await call('ssh_operation_status', args)).status, 'running')
+    acknowledge()
+    const final = await call('ssh_operation_status', { ...args, waitMs: 5_000 })
+    assert.equal(final.status, 'completed')
+    assert.equal(final.waitTimedOut, false)
+    const read = await call('ssh_operation_read', args)
+    const result = JSON.parse(read.stdout)
+    assert.equal(result.transferSuccess, true)
+    assert.equal(result.filesTransferred, 1)
+    assert.equal(fs.readFileSync(path.join(remote, 'source'), 'utf8'), 'transfer data')
+    assert.equal((await call('ssh_operation_cancel', args)).cancellationStatus, 'not_applicable')
+})
+
+test('N254 cancelling a background sync with OPEN in flight preserves an unknown result', async (t) => {
+    const root = temporary(t)
+    const local = path.join(root, 'source')
+    const remote = path.join(root, 'not-created')
+    fs.writeFileSync(local, 'will not be sent')
+    let openStarted
+    const opened = new Promise((resolve) => {
+        openStarted = resolve
+    })
+    const { SFTP } = sftpProtocol
+    sftpSession(t, {
+        ...sftpFixture(),
+        open(_name, _flags, _attributes, callback) {
+            openStarted(callback)
+        },
+        createWriteStream: SFTP.prototype.createWriteStream,
+        write() {
+            assert.fail('late OPEN must not write after cancellation')
+        },
+    })
+    patch(t, sessionManager, 'getSession', () => ({ config: {} }))
+    const call = await connectTools(t, registerFileTools, registerOperationTools)
+    const operation = await call('ssh_sync', {
+        alias: 'fixture',
+        localPath: local,
+        remotePath: remote,
+        direction: 'upload',
+        background: true,
+        operationTimeout: 5_000,
+    })
+    const lateOpen = await opened
+    const args = { operationId: operation.operationId }
+    const cancelled = await call('ssh_operation_cancel', args)
+    assert.equal(cancelled.cancellationStatus, 'requested')
+    const final = await call('ssh_operation_status', { ...args, waitMs: 5_000 })
+    assert.equal(final.status, 'unknown')
+    assert.equal(final.cancelRequested, true)
+    const result = JSON.parse((await call('ssh_operation_read', args)).stdout)
+    assert.equal(result.transferSuccess, false)
+    assert.equal(result.filesTransferred, 0)
+    assert.equal(result.operationStatus, 'unknown')
+    lateOpen(null, Buffer.from('late-fixture-handle'))
+    assert.equal(fs.existsSync(remote), false)
+})
+
+test(
+    'R-SSH-01 cancelling after MKDIR dispatch keeps earlier files and the unknown directory outcome',
+    { timeout: 10_000 },
+    async (t) => {
+        const root = temporary(t)
+        const local = path.join(root, 'local')
+        const remote = path.join(root, 'remote')
+        const child = path.join(remote, 'pending')
+        fs.mkdirSync(path.join(local, 'pending'), { recursive: true })
+        fs.writeFileSync(path.join(local, 'completed.txt'), 'done')
+        fs.writeFileSync(path.join(local, 'pending', 'not-sent.txt'), 'pending')
+        fs.mkdirSync(remote)
+        let sentMkdir
+        const dispatched = new Promise((resolve) => {
+            sentMkdir = resolve
+        })
+        const base = sftpFixture()
+        const writes = []
+        sftpSession(
+            t,
+            {
+                ...base,
+                mkdir(name, callback) {
+                    assert.equal(path.normalize(name), child)
+                    fs.mkdirSync(name)
+                    sentMkdir(callback)
+                },
+                createWriteStream(name, options) {
+                    writes.push(path.normalize(name))
+                    return base.createWriteStream(name, options)
+                },
+            },
+            process.platform === 'win32' ? 'win32' : 'posix'
+        )
+        patch(t, sessionManager, 'getSession', () => ({ config: {} }))
+        const call = await connectTools(t, registerFileTools, registerOperationTools)
+        const { operationId } = await call('ssh_sync', {
+            alias: 'fixture',
+            localPath: local,
+            remotePath: remote,
+            direction: 'upload',
+            background: true,
+            operationTimeout: 5_000,
+        })
+        const lateReply = await dispatched
+        const args = { operationId }
+        assert.equal(fs.readFileSync(path.join(remote, 'completed.txt'), 'utf8'), 'done')
+        assert.equal((await call('ssh_operation_cancel', args)).cancellationStatus, 'requested')
+        const final = await call('ssh_operation_status', { ...args, waitMs: 5_000 })
+        assert.equal(final.status, 'unknown')
+        assert.equal(final.cancelRequested, true)
+        const result = JSON.parse((await call('ssh_operation_read', args)).stdout)
+        assert.equal(result.success, false)
+        assert.equal(result.transferSuccess, false)
+        assert.equal(result.filesTransferred, 1)
+        assert.equal(result.bytesTransferred, 4)
+        assert.equal(result.operationStatus, 'unknown')
+        assert.equal(result.failureStage, 'mkdir')
+        assert.equal(path.normalize(result.mkdirPath), child)
+        assert.equal(result.remotePath, remote)
+        assert.equal(result.cancelled, true)
+        lateReply(null)
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual(writes, [path.join(remote, 'completed.txt')])
+    }
+)
+
+test('R-SSH-02 and R-SSH-03 background single-file downloads retain a completed transfer when later work stops', async (t) => {
+    for (const interruption of ['disconnect', 'cancel-verification']) {
+        await t.test(interruption, { timeout: 10_000 }, async (t) => {
+            const root = temporary(t)
+            const alias = `review-${interruption}`
+            const remote = 'C:\\fixture\\sample.txt'
+            const source = path.join(root, 'source.txt')
+            const destination = path.join(root, 'local')
+            const target = path.join(destination, 'sample.txt')
+            fs.writeFileSync(source, 'done')
+            fs.mkdirSync(destination)
+            let blocked
+            let hashStream
+            const entered = new Promise((resolve) => {
+                blocked = resolve
+            })
+            patch(t, sessionManager, 'persistSessions', () => {})
+            sessionManager.sessions.set(alias, {
+                backend: 'ssh2',
+                connected: true,
+                client: { end() {} },
+                config: { host: 'example.invalid', username: 'fixture', remotePlatform: 'windows', agent: 'none' },
+            })
+            t.after(async () => {
+                sessionManager.operationManager.markAliasDisconnected(alias)
+                sessionManager.sessions.delete(alias)
+                await sessionManager.operationManager.waitForSyncs()
+            })
+            patch(t, sessionManager, 'getSftp', async () => ({
+                ...sftpFixture(),
+                stat(name, callback) {
+                    if (name === path.win32.dirname(remote)) {
+                        fs.stat(root, callback)
+                    } else {
+                        assert.equal(name, remote)
+                        if (interruption === 'disconnect' && fs.existsSync(target)) {
+                            blocked()
+                        } else {
+                            fs.stat(source, callback)
+                        }
+                    }
+                },
+                createReadStream(name) {
+                    assert.equal(name, remote)
+                    if (interruption === 'cancel-verification' && fs.existsSync(target)) {
+                        hashStream = new Readable({ read() {} })
+                        blocked()
+                        return hashStream
+                    }
+                    return fs.createReadStream(source)
+                },
+            }))
+            const call = await connectTools(t, registerFileTools, registerOperationTools, registerConnectionTools)
+            const started = await call('ssh_sync', {
+                alias,
+                localPath: destination,
+                remotePath: remote,
+                direction: 'download',
+                background: true,
+                operationTimeout: 5_000,
+                ...(interruption === 'cancel-verification' ? { verify: { sha256: true } } : {}),
+            })
+            assert.equal(started.success, true, JSON.stringify(started))
+            const { operationId } = started
+            const watchdog = new AbortController()
+            const gate = await Promise.race([
+                entered.then(() => 'entered'),
+                sessionManager.operationWait(operationId, 6_000, watchdog.signal).then(({ status }) => status),
+            ])
+            watchdog.abort()
+            assert.equal(gate, 'entered', sessionManager.operationRead(operationId).stdout)
+            assert.equal(fs.readFileSync(target, 'utf8'), 'done')
+            const args = { operationId }
+            if (interruption === 'disconnect') {
+                assert.equal((await call('ssh_disconnect', { alias })).success, true)
+                assert.throws(() => sessionManager.getRemotePathStyle(alias), /not found/)
+            } else {
+                assert.equal((await call('ssh_operation_cancel', args)).cancellationStatus, 'requested')
+            }
+            const final = await call('ssh_operation_status', { ...args, waitMs: 5_000 })
+            const result = JSON.parse((await call('ssh_operation_read', args)).stdout)
+            assert.equal(result.transferSuccess, true, JSON.stringify(result))
+            assert.equal(result.filesTransferred, 1)
+            assert.equal(result.bytesTransferred, 4)
+            assert.equal(result.phaseStatus.operation, 'completed')
+            if (interruption === 'disconnect') {
+                assert.equal(final.status, 'completed')
+                assert.equal(result.success, true)
+                assert.equal(result.transportVerification.status, 'error')
+            } else {
+                assert.equal(final.status, 'cancelled')
+                assert.equal(final.cancelRequested, true)
+                assert.equal(result.success, false)
+                assert.equal(result.cancelled, true)
+                assert.equal(result.verificationStatus, 'error')
+                assert.equal(result.verification.failureStage, 'verification_cancelled')
+                assert.equal(hashStream.destroyed, true)
+            }
+        })
+    }
+})
+
+test('B-07 foreground SFTP publication remains attributed to its original connection', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source.txt')
+    const target = path.join(root, 'download.txt')
+    fs.writeFileSync(source, 'from original session')
+    const alias = 'publication-binding'
+    const session = (host) => ({ client: { end() {} }, connected: true, config: { host, username: 'fixture' } })
+    sessionManager.sessions.set(alias, session('original.example.invalid'))
+    patch(t, sessionManager, 'persistSessions', () => {})
+    t.after(() => sessionManager.sessions.delete(alias))
+    let replacementRequests = 0
+    patch(t, sessionManager, 'getSftp', async () => {
+        if (sessionManager.getSession(alias).config.host === 'replacement.example.invalid') {
+            ++replacementRequests
+        }
+        return sftpFixture()
+    })
+    const rename = filePromises.rename
+    patch(t, filePromises, 'rename', async (from, to) => {
+        await rename(from, to)
+        assert.equal(to, target)
+        assert.equal(sessionManager.disconnect(alias), true)
+        sessionManager.sessions.set(alias, session('replacement.example.invalid'))
+    })
+    const call = await connectTools(t, registerFileTools)
+    const result = await call('ssh_sync', {
+        alias,
+        direction: 'download',
+        localPath: target,
+        remotePath: source,
+        verify: { sha256: true },
+    })
+    assert.equal(result.success, false, JSON.stringify(result))
+    assert.equal(result.transferSuccess, true)
+    assert.equal(result.phaseStatus.operation, 'completed')
+    assert.equal(result.verification.failureStage, 'verification_session_changed')
+    assert.equal(result.transportVerification.failureStage, 'verification_session_changed')
+    assert.equal(result.transportVerification.remote, undefined)
+    assert.equal(result.cancelled, undefined)
+    assert.equal(replacementRequests, 0)
+    assert.equal(fs.readFileSync(target, 'utf8'), 'from original session')
+})
+
+test('incremental SSH-01: every OpenSSH manifest stage receives cancellation', { timeout: 5000 }, async (t) => {
+    for (const blocked of ['capture', 'stat', 'consume', 'hash']) {
+        await t.test(blocked, async () => {
+            const controller = new AbortController()
+            let enter
+            const entered = new Promise((resolve) => {
+                enter = resolve
+            })
+            const calls = []
+            const step = (name, signal, value) => {
+                calls.push(name)
+                assert.equal(signal, controller.signal)
+                if (name === blocked) {
+                    enter()
+                    return new Promise((_resolve, reject) =>
+                        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+                    )
+                }
+                return Promise.resolve(value)
+            }
+            const connection = {
+                capture(_command, _timeout, _limit, signal) {
+                    return step('capture', signal, Buffer.from('/synthetic\0'))
+                },
+                stat(_path, _timeout, _follow, signal) {
+                    return step('stat', signal, { mode: 0o040755 })
+                },
+                consume(_command, callback, _timeout, signal) {
+                    if (blocked !== 'consume') {
+                        callback(
+                            Buffer.from(
+                                [
+                                    '',
+                                    'd',
+                                    '0',
+                                    '755',
+                                    '1',
+                                    '/synthetic',
+                                    'item',
+                                    'f',
+                                    '4',
+                                    '644',
+                                    '1',
+                                    '/synthetic/item',
+                                    '',
+                                ].join('\0')
+                            )
+                        )
+                    }
+                    return step('consume', signal)
+                },
+                hashFile(_path, _algorithm, _timeout, _limit, _size, signal) {
+                    return step('hash', signal, 'synthetic-hash')
+                },
+            }
+            const pending = createOpenSshDirectoryManifest(
+                connection,
+                '/synthetic',
+                { sha256: true },
+                3000,
+                undefined,
+                false,
+                { deadline: Date.now() + 3000, signal: controller.signal }
+            )
+            const rejected = assert.rejects(pending, /manifest cancelled/)
+            await entered
+            controller.abort(new Error('manifest cancelled'))
+            await rejected
+            assert.equal(calls.at(-1), blocked)
+        })
+    }
+})
+
+test('incremental SSH-02: concurrent cancellation retains unacknowledged uploads', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    fs.mkdirSync(source)
+    for (const name of ['a', 'b', 'c', 'd']) {
+        fs.writeFileSync(path.join(source, name), name)
+    }
+    let dispatched
+    const sent = new Promise((resolve) => {
+        dispatched = resolve
+    })
+    const target = '/synthetic-target'
+    const outstanding = new Set()
+    let completed = false
+    const checkReady = () => {
+        if (outstanding.size === 2 && completed) {
+            setImmediate(dispatched)
+        }
+    }
+    const sftp = {
+        stat(name, callback) {
+            if (name === target || name === '/') {
+                callback(null, { mode: 0o040755, size: 0, uid: 1, gid: 1, mtime: 0, atime: 0 })
+            } else if (!name.endsWith('/a')) {
+                callback(Object.assign(new Error('missing'), { code: 2 }))
+            }
+        },
+        open(name, _flags, _mode, callback) {
+            callback(null, Buffer.from(name))
+        },
+        write(handle, _buffer, _offset, length, _position, callback) {
+            const name = handle.toString()
+            if (name.endsWith('/d')) {
+                callback(null, length)
+            } else {
+                outstanding.add(name)
+                checkReady()
+            }
+        },
+        close(_handle, callback) {
+            callback(null)
+            completed = true
+            checkReady()
+        },
+        createWriteStream(name, options) {
+            let handle
+            this.open(name, options.flags, options.mode, (error, value) => {
+                assert.ifError(error)
+                handle = value
+            })
+            const write = (chunk, callback) => this.write(handle, chunk, 0, chunk.length, 0, callback)
+            const close = (callback) => this.close(handle, callback)
+            return new Writable({
+                write(chunk, _encoding, callback) {
+                    write(chunk, callback)
+                },
+                final(callback) {
+                    close(callback)
+                },
+            })
+        },
+        end() {},
+    }
+    sftpSession(t, sftp)
+    patch(t, sessionManager, 'getSession', () => ({}))
+    const sync = handlers(registerFileTools).get('ssh_sync')
+    const started = content(
+        await sync({
+            alias: 'concurrent-synthetic',
+            localPath: source,
+            remotePath: target,
+            direction: 'upload',
+            background: true,
+            operationTimeout: 3000,
+        })
+    )
+    assert.equal(started.success, true)
+    await sent
+    assert.equal((await sessionManager.operationCancel(started.operationId)).cancellationStatus, 'requested')
+    const final = await sessionManager.operationWait(started.operationId, 2000)
+    const result = JSON.parse(sessionManager.operationRead(started.operationId).stdout)
+    assert.equal(final.status, 'unknown')
+    assert.equal(result.success, false)
+    assert.equal(result.cancelled, true)
+    assert.equal(result.operationStatus, 'unknown')
+    assert.equal(result.filesTransferred, 1)
+    assert.deepEqual(result.uncertainWrites.map((write) => write.remotePath).sort(), [`${target}/b`, `${target}/c`])
+})
+
+test(
+    'incremental SSH-03: shutdown waits for owned transfer and leaves external process alive',
+    { timeout: 10000, skip: process.platform === 'win32' },
+    async (t) => {
+        const root = temporary(t)
+        const source = path.join(root, 'source')
+        fs.writeFileSync(source, 'synthetic')
+        sftpSession(t, sftpFixture())
+        patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+            host: 'synthetic',
+            username: 'fixture',
+            port: 22,
+            rsyncEligible: true,
+            rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+            decisionReason: 'fixture',
+            commandShell: 'posix',
+        }))
+        patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: 'rsync', stderr: '' }))
+        const spawn = childProcess.spawn
+        const env = { PATH: '/usr/bin:/bin', HOME: root }
+        const external = spawn(process.execPath, ['-e', 'process.stdout.write("ready"); setInterval(() => {}, 1000)'], {
+            env,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        })
+        t.after(() => external.kill('SIGKILL'))
+        await new Promise((resolve) => external.stdout.once('data', resolve))
+        let owned
+        let shutdownCompleted = false
+        let ready
+        const started = new Promise((resolve) => {
+            ready = resolve
+        })
+        patch(t, childProcess, 'spawn', (command, args, options) => {
+            if (command === 'rsync') {
+                owned = spawn(
+                    process.execPath,
+                    [
+                        '-e',
+                        "require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], " +
+                            "{ stdio: 'inherit' }); process.stdout.write('>f+++++++++ partial\\n'); " +
+                            'setInterval(() => {}, 1000)',
+                    ],
+                    { ...options, env }
+                )
+                owned.stdout.once('data', ready)
+                return owned
+            }
+            const child = new EventEmitter()
+            child.stdout = new PassThrough()
+            child.stderr = new PassThrough()
+            child.kill = () => true
+            setImmediate(() => child.emit('close', 0))
+            return child
+        })
+        syncBuiltinESMExports()
+        t.after(() => {
+            syncBuiltinESMExports()
+            if (!shutdownCompleted && owned?.pid) {
+                try {
+                    process.kill(-owned.pid, 'SIGKILL')
+                } catch (error) {
+                    if (error.code !== 'ESRCH') {
+                        throw error
+                    }
+                }
+            }
+        })
+        const pending = syncFiles('shutdown-synthetic', source, '/synthetic', 'upload', { operationTimeout: 5000 })
+        await started
+        await sessionManager.disconnectAll()
+        shutdownCompleted = true
+        const result = await pending
+        assert.equal(result.operationStatus, 'unknown')
+        assert.equal(result.cancelled, true)
+        assert.equal(result.stats.added, 1)
+        assert.ok(owned.exitCode !== null || owned.signalCode !== null)
+        assert.equal(external.exitCode, null)
+        assert.equal(external.signalCode, null)
+    }
+)
+
+test(
+    'R-08 shutdown drains standalone downloads and confirmed upload temporary files',
+    { timeout: 5000, skip: process.platform === 'win32' },
+    async (t) => {
+        const root = temporary(t)
+        const source = path.join(root, 'source')
+        const download = path.join(root, 'download')
+        const upload = path.join(root, 'upload')
+        fs.writeFileSync(source, 'new content')
+        fs.writeFileSync(download, 'keep download')
+        patch(t, sessionManager, 'persistSessions', () => {})
+        const tools = handlers(registerFileTools)
+        let uploadTemp
+        const verification = deferred()
+        const removal = deferred()
+        const downloadOpen = deferred()
+        const downloadClose = deferred()
+        let uploadCloseCount = 0
+        const fileWriter = fs.createWriteStream
+        patch(t, fs, 'createWriteStream', (name, options) => {
+            if (String(name).startsWith(path.join(root, '.download.mcp-tmp-'))) {
+                fs.writeFileSync(name, 'in progress', { flag: 'wx' })
+                return new Writable({
+                    write(_chunk, _encoding, callback) {
+                        callback()
+                    },
+                    destroy(error, callback) {
+                        downloadClose.resolve(() => callback(error))
+                    },
+                })
+            }
+            return fileWriter(name, options)
+        })
+        syncBuiltinESMExports()
+        t.after(() => syncBuiltinESMExports())
+        sessionManager.sessions.set('standalone-upload', {
+            config: { host: 'upload.example.invalid', username: 'fixture' },
+            connected: true,
+            client: {
+                end() {
+                    ++uploadCloseCount
+                },
+                sftp(callback) {
+                    callback(null, {
+                        ...sftpFixture(),
+                        stat(name, done) {
+                            if (name === uploadTemp) {
+                                verification.resolve(() => fs.stat(name, done))
+                            } else {
+                                fs.stat(name, done)
+                            }
+                        },
+                        createWriteStream(name, options) {
+                            uploadTemp = name
+                            return fileWriter(name, options)
+                        },
+                        unlink(name, done) {
+                            assert.equal(name, uploadTemp)
+                            removal.resolve(() => fs.unlink(name, done))
+                        },
+                    })
+                },
+            },
+        })
+        sessionManager.sessions.set('standalone-download', {
+            config: { host: 'download.example.invalid', username: 'fixture' },
+            connected: true,
+            client: {
+                end() {},
+                sftp(callback) {
+                    callback(null, {
+                        ...sftpFixture(),
+                        createReadStream() {
+                            return new Readable({
+                                read() {
+                                    downloadOpen.resolve()
+                                },
+                            })
+                        },
+                    })
+                },
+            },
+        })
+        t.after(() => {
+            sessionManager.sessions.delete('standalone-upload')
+            sessionManager.sessions.delete('standalone-download')
+        })
+        const sending = tools.get('ssh_upload')({
+            alias: 'standalone-upload',
+            localPath: source,
+            remotePath: upload,
+            atomic: true,
+            verifySize: true,
+            timeout: 2000,
+        })
+        const receiving = tools.get('ssh_download')({
+            alias: 'standalone-download',
+            localPath: download,
+            remotePath: source,
+            timeout: 2000,
+        })
+        let drained = false
+        const beforeResponse = (stage, response, description) =>
+            Promise.race([
+                stage.promise,
+                response.then((result) =>
+                    assert.fail(`Transfer finished before ${description}: ${result.content[0].text}`)
+                ),
+            ])
+        const [finishVerification] = await Promise.all([
+            beforeResponse(verification, sending, 'upload verification'),
+            beforeResponse(downloadOpen, receiving, 'download streaming'),
+        ])
+        const shutdown = sessionManager.disconnectAll().then(() => {
+            drained = true
+        })
+        const [finishRemoval, finishClose] = await Promise.all([
+            beforeResponse(removal, sending, 'remote cleanup'),
+            beforeResponse(downloadClose, receiving, 'local close'),
+        ])
+        t.after(() => {
+            if (!drained) {
+                finishRemoval()
+                finishClose()
+            }
+        })
+        assert.equal(drained, false)
+        assert.equal(uploadCloseCount, 0)
+        assert.equal(fs.existsSync(uploadTemp), true)
+        finishVerification()
+        finishRemoval()
+        assert.equal(content(await sending).targetReplaced, false)
+        assert.equal(drained, false)
+        finishClose()
+        await shutdown
+        assert.equal(content(await receiving).targetReplaced, false)
+        assert.equal(uploadCloseCount, 1)
+        assert.deepEqual(fs.readdirSync(root).sort(), ['download', 'source'])
+        assert.equal(fs.readFileSync(download, 'utf8'), 'keep download')
+    }
+)
+
+test('R-09 Windows private file ACL stays on the creation generation', async (t) => {
+    let acquisitions = 0
+    patch(t, sessionManager, 'getSftp', async () => {
+        ++acquisitions
+        return {
+            createWriteStream() {
+                const stream = new Writable({
+                    write(_chunk, _encoding, done) {
+                        done()
+                    },
+                })
+                stream.once('close', () => clearRsyncCache('private-file'))
+                return stream
+            },
+            end() {},
+            unlink() {
+                assert.fail('replacement generation must not clean the file')
+            },
+        }
+    })
+    patch(t, sessionManager, 'exec', () => assert.fail('replacement generation must not set the ACL'))
+    await assert.rejects(prepareWindowsRemotePrivateFile('private-file', '/owned'), /session changed/)
+    assert.equal(acquisitions, 1)
+})
+
+test('incremental SSH-04: script cleanup remains bound to the originating session', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const sftp = sftpFixture()
+    let removed = 0
+    sftp.unlink = () => {
+        ++removed
+    }
+    sftpSession(t, sftp)
+    patch(t, sessionManager, 'listSessionDetails', () => [])
+    let scriptPath
+    let fails = false
+    let rebindAtCreation = false
+    patch(t, sessionManager, 'exec', async (alias, command) => {
+        if (command.startsWith('mktemp ')) {
+            fs.writeFileSync(scriptPath, '')
+            if (rebindAtCreation) {
+                clearRsyncCache(alias)
+            }
+            return { success: true, stdout: `${scriptPath}\n`, stderr: '', exitCode: 0 }
+        }
+        if (command.startsWith('chmod ')) {
+            return { success: true, stdout: '', stderr: '', exitCode: 0 }
+        }
+        clearRsyncCache(alias)
+        if (fails) {
+            throw new Error('synthetic execution failure')
+        }
+        return { success: true, stdout: '', stderr: '', exitCode: 0 }
+    })
+    const execute = handlers(registerExecTools).get('ssh_exec_script')
+    for (const shouldFail of [false, true]) {
+        fails = shouldFail
+        scriptPath = path.join(root, `script-${shouldFail}`)
+        const result = content(await execute({ alias: 'script-synthetic', script: 'printf safe' }))
+        assert.equal(result.success, !shouldFail)
+        assert.match(result.cleanupWarning, /SSH session changed/)
+        assert.equal(removed, 0)
+        assert.equal(fs.existsSync(scriptPath), true)
+    }
+    rebindAtCreation = true
+    scriptPath = path.join(root, 'rebound-before-upload')
+    const rebound = content(await execute({ alias: 'script-synthetic', script: 'printf safe' }))
+    assert.equal(rebound.success, false)
+    assert.match(rebound.error, /SSH session changed/)
+    assert.match(rebound.cleanupWarning, /SSH session changed/)
+    assert.equal(fs.readFileSync(scriptPath, 'utf8'), '')
+    assert.equal(removed, 0)
+})
+
+test(
+    'incremental SSH-05: download ACL respects the remaining deadline and cancellation',
+    { timeout: 5000 },
+    async (t) => {
+        const root = temporary(t)
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+        Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' })
+        t.after(() => Object.defineProperty(process, 'platform', originalPlatform))
+        const now = Date.now
+        let elapsed = 0
+        let elapsedAfterOpen = 80
+        t.mock.method(Date, 'now', () => now() + elapsed)
+        const open = filePromises.open
+        patch(t, filePromises, 'open', async (...args) => {
+            const handle = await open(...args)
+            elapsed = elapsedAfterOpen
+            return handle
+        })
+        const controller = new AbortController()
+        let start
+        const started = new Promise((resolve) => {
+            start = resolve
+        })
+        let child
+        let launches = 0
+        let terminations = 0
+        let aclTimeout
+        const originalTimeout = globalThis.setTimeout
+        patch(t, globalThis, 'setTimeout', (callback, timeout, ...args) => {
+            if (child && aclTimeout === undefined) {
+                aclTimeout = timeout
+            }
+            return originalTimeout(callback, timeout, ...args)
+        })
+        patch(t, childProcess, 'spawn', (command, args) => {
+            ++launches
+            assert.equal(command, 'powershell.exe')
+            assert.ok(args.includes('-EncodedCommand'))
+            child = new EventEmitter()
+            child.stdout = new PassThrough()
+            child.stderr = new PassThrough()
+            child.pid = 424242
+            child.exitCode = null
+            child.kill = () => assert.fail('taskkill must stop the owned process tree')
+            start()
+            return child
+        })
+        patch(t, childProcess, 'spawnSync', (command, args) => {
+            ++terminations
+            assert.equal(command, 'taskkill.exe')
+            assert.deepEqual(args, ['/PID', '424242', '/T', '/F'])
+            setImmediate(() => child.emit('close', null))
+            return { status: 0 }
+        })
+        syncBuiltinESMExports()
+        t.after(() => syncBuiltinESMExports())
+        const sftp = {
+            stat(_name, callback) {
+                callback(null, { size: 4 })
+            },
+            createReadStream() {
+                assert.fail('cancelled ACL must not start download')
+            },
+            end() {},
+        }
+        sftpSession(t, sftp)
+        const target = path.join(root, 'download')
+        const pending = downloadFile(
+            'acl-synthetic',
+            '/synthetic',
+            target,
+            undefined,
+            undefined,
+            controller.signal,
+            300
+        )
+        const rejected = assert.rejects(pending, /ACL cancelled/)
+        await started
+        assert.ok(aclTimeout > 0 && aclTimeout <= 220, `unexpected ACL timeout ${aclTimeout}`)
+        controller.abort(new Error('ACL cancelled'))
+        await rejected
+        assert.equal(terminations, 1)
+        assert.equal(fs.existsSync(target), false)
+        assert.deepEqual(fs.readdirSync(root), [])
+
+        elapsed = 0
+        elapsedAfterOpen = 350
+        await assert.rejects(
+            downloadFile('acl-synthetic', '/synthetic', target, undefined, undefined, undefined, 300),
+            /timed out/
+        )
+        assert.equal(launches, 1)
+        assert.deepEqual(fs.readdirSync(root), [])
+    }
+)
+
+test(
+    'B-08 Windows rsync key ACL is conditional, asynchronous and bounded by the sync deadline',
+    { timeout: 5000 },
+    async (t) => {
+        const root = temporary(t)
+        const source = path.join(root, 'local')
+        const key = path.join(root, 'key')
+        fs.writeFileSync(source, 'payload')
+        fs.writeFileSync(key, 'synthetic key path')
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+        Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' })
+        t.after(() => Object.defineProperty(process, 'platform', platform))
+        const alias = 'windows-key-eligibility'
+        const config = { host: 'example.invalid', username: 'fixture', privateKeyPath: key, agent: 'none' }
+        const session = {
+            client: { end() {} },
+            connected: true,
+            config,
+            rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+        }
+        sessionManager.sessions.set(alias, session)
+        t.after(() => sessionManager.sessions.delete(alias))
+        patch(t, sessionManager, 'getSftp', async () => sftpFixture())
+        patch(t, sessionManager, 'exec', () => assert.fail('rsync probe must not run without completed key preflight'))
+        let launches = 0
+        let stopped = 0
+        let onStart
+        patch(t, childProcess, 'spawnSync', () => assert.fail('rsync eligibility must not block the event loop'))
+        patch(t, childProcess, 'spawn', (command, args, options) => {
+            ++launches
+            assert.equal(command, 'powershell.exe')
+            assert.ok(args.includes('-NoProfile'))
+            assert.ok(!Object.keys(options.env).some((name) => name.toLowerCase() === 'psmodulepath'))
+            const script = Buffer.from(args.at(-1), 'base64').toString('utf16le')
+            assert.ok(script.includes(key))
+            assert.ok(!script.includes('Set-Acl'))
+            const child = new EventEmitter()
+            child.stdout = new PassThrough()
+            child.stderr = new PassThrough()
+            child.pid = 424242
+            child.exitCode = null
+            child.kill = () => {
+                ++stopped
+                setImmediate(() => child.emit('close', null))
+                return true
+            }
+            onStart(child)
+            return child
+        })
+        syncBuiltinESMExports()
+        t.after(() => syncBuiltinESMExports())
+        const sync = handlers(registerFileTools).get('ssh_sync')
+        const args = {
+            alias,
+            direction: 'upload',
+            localPath: source,
+            remotePath: path.join(root, 'remote'),
+            dryRun: true,
+        }
+        const unavailable = content(await sync({ ...args }))
+        assert.equal(unavailable.success, true, JSON.stringify(unavailable))
+        assert.equal(unavailable.decisionReason, 'rsync_profile_required_for_windows')
+        config.rsyncProfile = 'native-win32'
+        config.jumpHost = { host: 'jump.example.invalid', username: 'fixture' }
+        assert.equal(
+            (await sessionManager.getExternalTransferCapability(alias)).decisionReason,
+            'jump_host_route_requires_live_ssh_session'
+        )
+        assert.equal(launches, 0)
+        delete config.jumpHost
+
+        onStart = (child) =>
+            setImmediate(() => {
+                child.stdout.write('usable\n')
+                child.emit('close', 0)
+            })
+        const eligible = await sessionManager.getExternalTransferCapability(alias)
+        assert.equal(eligible.rsyncEligible, true)
+        assert.equal(eligible.keyPath, key)
+        assert.equal(eligible.agent, 'none')
+        const endpoint = session.rsyncTarget
+        delete session.rsyncTarget
+        const sameSession = content(await sync({ ...args }))
+        assert.equal(sameSession.success, true)
+        assert.equal(sameSession.transport, 'sftp')
+        assert.equal(sameSession.decisionReason, 'rsync_session_identity_unavailable')
+        session.rsyncTarget = endpoint
+
+        const controller = new AbortController()
+        onStart = () => setImmediate(() => controller.abort(new Error('fixture cancellation')))
+        const cancelled = content(await sync({ ...args }, { signal: controller.signal }))
+        assert.equal(cancelled.cancelled, true)
+        assert.equal(cancelled.timedOut, undefined)
+        assert.equal(stopped, 1)
+
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+        onStart = () => setImmediate(() => t.mock.timers.tick(51))
+        const timeout = content(await sync({ ...args, operationTimeout: 50, preflightTimeout: 5000 }))
+        assert.equal(timeout.timedOut, true)
+        assert.equal(timeout.cancelled, undefined)
+        assert.equal(stopped, 2)
+        assert.equal(launches, 4)
+
+        const preflight = content(await sync({ ...args, operationTimeout: 5000, preflightTimeout: 50 }))
+        assert.equal(preflight.success, true)
+        assert.equal(preflight.transport, 'sftp')
+        assert.equal(preflight.decisionReason, 'rsync_preflight_timeout')
+        assert.equal(preflight.rsyncProbe.status, 'timeout')
+        assert.equal(preflight.phaseStatus.capabilityPreflight, 'failed')
+        assert.equal(stopped, 3)
+    }
+)
+
+test('A-03 OpenSSH rsync preflight distinguishes timeout, missing rsync and cancellation', async (t) => {
+    for (const scenario of [
+        'preflight deadline',
+        'operation deadline',
+        'utility deadline',
+        'utility result after deadline',
+        'local preflight deadline',
+        'local operation deadline',
+        'missing rsync',
+        'cancelled',
+    ]) {
+        await t.test(scenario, { timeout: 5000 }, async (t) => {
+            const overall = scenario.endsWith('operation deadline')
+            const utilities = scenario.startsWith('utility ')
+            const lateUtility = scenario === 'utility result after deadline'
+            const localProbe = scenario.startsWith('local ')
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            fs.writeFileSync(source, 'fixture')
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            const probeStarted = deferred()
+            let queries = 0
+            const transport = {
+                assertCurrent() {},
+                isAlive: () => true,
+                stat: async () => {
+                    t.mock.timers.tick(7)
+                    return fs.statSync(root)
+                },
+                capture: OpenSshConnection.prototype.capture,
+                consume: OpenSshConnection.prototype.consume,
+                open(command) {
+                    ++queries
+                    const stream = new PassThrough()
+                    stream.stderr = new PassThrough()
+                    stream.close = () => stream.destroy()
+                    if (command.startsWith('command -v find stat head realpath') && !utilities) {
+                        setImmediate(() => {
+                            t.mock.timers.tick(11)
+                            stream.emit('close', 0)
+                        })
+                    } else {
+                        assert.match(command, utilities ? /^command -v find stat head realpath/ : /command -v rsync$/)
+                        probeStarted.resolve(stream)
+                    }
+                    return stream
+                },
+                close: () => assert.fail('preflight must preserve the OpenSSH master'),
+            }
+            const alias = `openssh-rsync-${scenario.replaceAll(' ', '-')}`
+            sessionManager.sessions.set(alias, {
+                backend: 'openssh',
+                connected: true,
+                config: { host: 'example.invalid', username: 'fixture' },
+                transport,
+            })
+            t.after(() => {
+                sessionManager.sessions.delete(alias)
+                clearRsyncCache(alias)
+            })
+            patch(t, sessionManager, 'getSftp', () => assert.fail('OpenSSH preflight must not fall back to SFTP'))
+            const localStarted = deferred()
+            let localStops = 0
+            patch(t, childProcess, 'spawn', (command, args) => {
+                assert.ok(localProbe, 'no local program or transfer should start')
+                assert.ok(command === 'which' || command === 'where')
+                assert.deepEqual(args, ['rsync'])
+                const child = new EventEmitter()
+                child.stdout = new PassThrough()
+                child.stderr = new PassThrough()
+                child.kill = () => {
+                    ++localStops
+                    setImmediate(() => child.emit('close', null))
+                }
+                localStarted.resolve(true)
+                return child
+            })
+            syncBuiltinESMExports()
+            t.after(() => syncBuiltinESMExports())
+
+            const controller = new AbortController()
+            const args = {
+                alias,
+                direction: 'upload',
+                localPath: source,
+                remotePath: '/fixture/target',
+                preflightTimeout: 50,
+                operationTimeout: overall ? 50 : 5000,
+            }
+            const pending = overall
+                ? (async () => {
+                      const call = await connectTools(t, registerFileTools, registerOperationTools)
+                      const { operationId } = await call('ssh_sync', { ...args, background: true })
+                      assert.equal((await call('ssh_operation_status', { operationId, waitMs: 2000 })).status, 'failed')
+                      return JSON.parse((await call('ssh_operation_read', { operationId })).stdout)
+                  })()
+                : handlers(registerFileTools)
+                      .get('ssh_sync')(args, { signal: controller.signal })
+                      .then((response) => {
+                          assert.equal(response.isError, true, JSON.stringify(content(response)))
+                          return content(response)
+                      })
+            const probe = await Promise.race([probeStarted.promise, pending.then(() => null)])
+            assert.ok(probe, 'the capability check must start before the fixture completes it or advances time')
+            const budget = utilities ? 50 : overall ? 32 : 39
+            if (scenario === 'missing rsync') {
+                probe.emit('close', 1)
+            } else if (scenario === 'cancelled') {
+                controller.abort(new Error('fixture cancellation'))
+            } else if (lateUtility) {
+                t.mock.timers.setTime(Date.now() + budget + 1)
+                assert.equal(probe.destroyed, false)
+                probe.emit('close', 0)
+            } else {
+                if (localProbe) {
+                    probe.write('/fixture/rsync')
+                    probe.emit('close', 0)
+                    assert.equal(await Promise.race([localStarted.promise, pending.then(() => false)]), true)
+                }
+                t.mock.timers.tick(budget - 1)
+                if (localProbe) {
+                    assert.equal(localStops, 0)
+                } else {
+                    assert.equal(probe.destroyed, false)
+                }
+                t.mock.timers.tick(1)
+            }
+            const result = await pending
+            assert.equal(result.success, false)
+            assert.equal(result.transferSuccess, false)
+            assert.equal(result.failureStage, 'preflight')
+            assert.equal(result.operationStatus, 'failed')
+            assert.equal(queries, utilities ? 1 : 2)
+            assert.equal(sessionManager.getOpenSshConnection(alias), transport)
+            if (scenario === 'missing rsync') {
+                assert.equal(result.timedOut, undefined)
+                assert.deepEqual(result.details, {
+                    code: 'unsupported_backend',
+                    backend: 'openssh',
+                    capability: 'rsync',
+                    retryable: false,
+                })
+            } else if (scenario === 'cancelled') {
+                assert.equal(result.cancelled, true)
+                assert.equal(result.timedOut, undefined)
+                assert.equal(probe.destroyed, true)
+            } else {
+                assert.equal(result.details?.code, 'openssh_timeout', JSON.stringify(result))
+                assert.equal(result.details.backend, 'openssh')
+                assert.equal(result.details.operationStatus, 'failed')
+                assert.equal(result.timedOut, true)
+                assert.equal(result.timeout, budget)
+                assert.equal(result.cancelled, undefined)
+                if (localProbe) {
+                    assert.equal(localStops, 1)
+                } else if (!lateUtility) {
+                    assert.equal(probe.destroyed, true)
+                }
+                assert.deepEqual(result.phaseStatus, {
+                    capabilityPreflight: 'failed',
+                    connect: 'not_applicable',
+                    operation: 'failed',
+                })
+                const elapsed = (overall ? 43 : 50) + (lateUtility ? 1 : 0)
+                assert.deepEqual(result.phaseDurations, {
+                    capabilityPreflight: elapsed,
+                    operation: 0,
+                    total: elapsed + 7,
+                })
+            }
+        })
+    }
+})
+
+test('R-10 remote and local rsync probes share the remaining preflight budget', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    fs.writeFileSync(source, 'synthetic')
+    sftpSession(t, () => sftpFixture(), process.platform === 'win32' ? 'win32' : 'posix')
+    patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+        host: 'example.invalid',
+        username: 'fixture',
+        port: 22,
+        rsyncEligible: true,
+        decisionReason: 'fixture',
+    }))
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+    patch(t, sessionManager, 'exec', async (_alias, _command, options) => {
+        assert.equal(options.timeout, 100)
+        t.mock.timers.tick(75)
+        return { success: true, exitCode: 0, stdout: 'rsync', stderr: '' }
+    })
+    const started = deferred()
+    let stops = 0
+    patch(t, childProcess, 'spawn', (command) => {
+        assert.ok(command === 'which' || command === 'where')
+        const child = new EventEmitter()
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        child.kill = () => {
+            ++stops
+            setImmediate(() => child.emit('close', null))
+        }
+        started.resolve()
+        return child
+    })
+    syncBuiltinESMExports()
+    t.after(() => syncBuiltinESMExports())
+    const pending = syncFiles('shared-preflight', source, path.join(root, 'target'), 'upload', {
+        dryRun: true,
+        preflightTimeout: 100,
+        operationTimeout: 5000,
+    })
+    await started.promise
+    t.mock.timers.tick(24)
+    assert.equal(stops, 0)
+    t.mock.timers.tick(2)
+    const result = await pending
+    assert.equal(stops, 1)
+    assert.equal(result.success, true)
+    assert.equal(result.transport, 'sftp')
+    assert.equal(result.fallbackReason, 'local_rsync_preflight_timeout')
+    assert.equal(result.phaseStatus.capabilityPreflight, 'failed')
+    assert.equal(fs.existsSync(path.join(root, 'target')), false)
+})
+
+test('R-10 Windows SSH and its rsync command share the original preflight deadline', async (t) => {
+    for (const scenario of ['expires-during-probe', 'expires-during-connect', 'identity-mismatch', 'within-budget']) {
+        await t.test(scenario, { timeout: 5000 }, async (t) => {
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            const target = path.join(root, 'target')
+            fs.writeFileSync(source, 'fixture data')
+            const style = process.platform === 'win32' ? 'win32' : 'posix'
+            sftpSession(t, () => sftpFixture(), style)
+            const alias = `rsync-probe-${scenario}`
+            const sftpStarted = deferred()
+            const sftpReady = deferred()
+            patch(t, sessionManager, 'getSftp', async (actualAlias) => {
+                assert.equal(actualAlias, alias)
+                sftpStarted.resolve()
+                await sftpReady.promise
+                return sftpFixture()
+            })
+            t.after(() => clearRsyncCache(alias))
+            patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+                host: 'example.invalid',
+                username: 'fixture',
+                port: 22,
+                rsyncEligible: true,
+                rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+                commandShell: 'powershell',
+                remotePathStyle: style,
+                decisionReason: 'fixture',
+            }))
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            patch(t, sessionManager, 'exec', async (_alias, _command, options) => {
+                assert.equal(options.timeout, 100)
+                t.mock.timers.tick(55)
+                return { success: true, exitCode: 0, stdout: 'rsync', stderr: '' }
+            })
+            const connect = deferred()
+            const version = deferred()
+            let versionProbes = 0
+            let payloads = 0
+            let stops = 0
+            const controller = new AbortController()
+            t.after(() => controller.abort(new Error('fixture finished')))
+            patch(t, childProcess, 'spawn', (command, args) => {
+                const child = new EventEmitter()
+                child.stdout = new PassThrough()
+                child.stderr = new PassThrough()
+                child.kill = () => {
+                    ++stops
+                    setImmediate(() => child.emit('close', null))
+                    return true
+                }
+                setImmediate(() => {
+                    child.emit('spawn')
+                    if (command === 'ssh') {
+                        assert.equal(args[0], '-F')
+                        assert.equal(args.at(-2), 'fixture@mcp-ssh-rsync')
+                        const config = fs.readFileSync(args[1], 'utf8')
+                        assert.match(config, /^HostName 127\.0\.0\.1$/m)
+                        assert.match(config, /^StrictHostKeyChecking yes$/m)
+                        if (args.at(-1).endsWith(' --version')) {
+                            ++versionProbes
+                            version.resolve(child)
+                            return
+                        }
+                        connect.resolve(child)
+                        return
+                    } else if (command === 'rsync') {
+                        assert.ok(args.includes('--dry-run'))
+                        ++payloads
+                        t.mock.timers.tick(7)
+                    } else if (command === 'powershell.exe') {
+                        child.stdout.write('verified\n')
+                    } else {
+                        assert.ok(['which', 'where'].includes(command))
+                    }
+                    child.emit('close', 0)
+                })
+                return child
+            })
+            syncBuiltinESMExports()
+            t.after(() => syncBuiltinESMExports())
+            const pending = syncFiles(alias, source, target, 'upload', {
+                dryRun: true,
+                preflightTimeout: 100,
+                connectTimeout: 500,
+                operationTimeout: 5000,
+                signal: controller.signal,
+            })
+            const attempt = await Promise.race([connect.promise, pending.then(() => null)])
+            assert.ok(attempt)
+            const connectTimeout = scenario === 'expires-during-connect'
+            const identityMismatch = scenario === 'identity-mismatch'
+            const rsync = scenario === 'within-budget'
+            if (connectTimeout) {
+                t.mock.timers.tick(44)
+                assert.equal(stops, 0)
+                t.mock.timers.tick(1)
+                assert.equal(stops, 1)
+            } else {
+                t.mock.timers.tick(20)
+                if (identityMismatch) {
+                    attempt.stderr.write('Host key verification failed\n')
+                }
+                attempt.emit('close', identityMismatch ? 255 : 0)
+            }
+            if (!connectTimeout && !identityMismatch) {
+                const probe = await Promise.race([version.promise, pending.then(() => null)])
+                assert.ok(probe)
+                t.mock.timers.tick(24)
+                assert.equal(stops, 0)
+                if (rsync) {
+                    probe.emit('close', 0)
+                } else {
+                    t.mock.timers.tick(1)
+                    assert.equal(stops, 1)
+                }
+            }
+            if (!rsync) {
+                assert.equal(
+                    await Promise.race([sftpStarted.promise.then(() => true), pending.then(() => false)]),
+                    true
+                )
+                t.mock.timers.tick(60)
+                sftpReady.resolve()
+            }
+            const result = await pending
+            assert.equal(result.success, true, JSON.stringify(result))
+            assert.equal(result.selectedTransport, 'rsync')
+            assert.equal(result.transport, rsync ? 'rsync' : 'sftp')
+            assert.equal(result.phaseStatus.capabilityPreflight, rsync || identityMismatch ? 'completed' : 'failed')
+            assert.equal(result.phaseStatus.connect, connectTimeout || identityMismatch ? 'failed' : 'completed')
+            assert.equal(result.phaseStatus.operation, 'completed')
+            const connectDuration = connectTimeout ? 45 : 20
+            const preflightDuration = 55 + connectDuration + (connectTimeout || identityMismatch ? 0 : rsync ? 24 : 25)
+            const operationDuration = rsync ? 7 : 60
+            assert.deepEqual(result.phaseDurations, {
+                capabilityPreflight: preflightDuration,
+                connect: connectDuration,
+                operation: operationDuration,
+                total: preflightDuration + operationDuration,
+            })
+            assert.equal(
+                result.fallbackReason,
+                rsync
+                    ? undefined
+                    : connectTimeout
+                      ? 'rsync_connect_timeout'
+                      : identityMismatch
+                        ? 'rsync_session_identity_unavailable'
+                        : 'remote_rsync_command_timeout'
+            )
+            assert.equal(versionProbes, Number(!connectTimeout && !identityMismatch))
+            assert.equal(payloads, Number(rsync))
+            assert.equal(fs.existsSync(target), false)
+        })
+    }
+})
+
+test('Windows upload name timeouts retain the preflight stage before any transfer', async (t) => {
+    for (const scenario of ['command timeout', 'command deadline', 'scan deadline']) {
+        await t.test(scenario, { timeout: 5000 }, async (t) => {
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            const target = path.join(root, 'destination')
+            const scan = scenario === 'scan deadline'
+            fs.mkdirSync(source)
+            if (!scan) {
+                fs.writeFileSync(path.join(source, 'α.txt'), 'one')
+            }
+            const scanEntry = path.join(source, 'other.txt')
+            fs.writeFileSync(scanEntry, 'two')
+            const sftp = sftpFixture()
+            sftp.mkdir = () => assert.fail('MKDIR before a confirmed name check')
+            sftp.createWriteStream = () => assert.fail('upload before a confirmed name check')
+            sftpSession(t, sftp, process.platform === 'win32' ? 'win32' : 'posix')
+            patch(t, sessionManager, 'getRemotePlatform', () => 'windows')
+            patch(t, sessionManager, 'getExternalTransferCapability', () => assert.fail('name check must finish first'))
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            const elapsed = scenario === 'command timeout' ? 40 : 50
+            if (scan) {
+                const lstat = fs.lstatSync
+                patch(t, fs, 'lstatSync', (name, ...args) => {
+                    const info = lstat(name, ...args)
+                    if (name === scanEntry) {
+                        t.mock.timers.tick(elapsed)
+                    }
+                    return info
+                })
+                t.after(() => syncBuiltinESMExports())
+                syncBuiltinESMExports()
+            }
+            const queryStarted = deferred()
+            const reply = deferred()
+            patch(t, sessionManager, 'exec', (_alias, _command, options) => {
+                assert.equal(scan, false)
+                assert.equal(options.timeout, 50)
+                queryStarted.resolve()
+                return reply.promise
+            })
+            const sync = handlers(registerFileTools).get('ssh_sync')
+            const pending = sync({
+                alias: 'fixture',
+                direction: 'upload',
+                localPath: source,
+                remotePath: target,
+                preflightTimeout: 50,
+                operationTimeout: 5000,
+            })
+            if (!scan) {
+                assert.equal(
+                    await Promise.race([queryStarted.promise.then(() => true), pending.then(() => false)]),
+                    true
+                )
+                t.mock.timers.tick(elapsed)
+                const expiresAtDeadline = scenario === 'command deadline'
+                reply.resolve({
+                    success: expiresAtDeadline,
+                    exitCode: expiresAtDeadline ? 0 : null,
+                    timedOut: !expiresAtDeadline,
+                    stdout: '{"caseSensitive":false,"collision":null}',
+                    stderr: '',
+                })
+            }
+            const response = await pending
+            const result = content(response)
+            assert.equal(response.isError, true)
+            assert.equal(result.transferSuccess, false)
+            assert.equal(result.operationStatus, 'failed')
+            assert.equal(result.failureStage, 'preflight')
+            assert.equal(result.timedOut, true)
+            assert.equal(result.timeout, scan ? 0 : 50)
+            assert.equal(result.cancelled, undefined)
+            assert.match(result.error, scan ? /SFTP operation timed out/ : /case_semantics_unverified/)
+            assert.deepEqual(result.phaseStatus, {
+                capabilityPreflight: 'failed',
+                connect: 'not_applicable',
+                operation: 'failed',
+            })
+            assert.deepEqual(result.phaseDurations, { capabilityPreflight: elapsed, operation: 0, total: elapsed })
+            assert.equal(fs.existsSync(target), false)
+        })
+    }
+})
+
+test('R-10 and F-06 Windows download read timeouts remain preflight failures', async (t) => {
+    for (const [stage, sourceRead] of [
+        ['tool-source', 1],
+        ['transport-source', 2],
+        ['sftp-source', 3],
+        ['root-channel', undefined],
+    ]) {
+        await t.test(stage, { timeout: 5000 }, async (t) => {
+            const root = temporary(t)
+            const remote = path.join(root, 'remote')
+            const local = path.join(root, 'local')
+            fs.mkdirSync(remote)
+            const stats = fs.statSync(remote)
+            const style = process.platform === 'win32' ? 'win32' : 'posix'
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+            Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' })
+            t.after(() => Object.defineProperty(process, 'platform', platform))
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            const blocked = deferred()
+            let reads = 0
+            let lateChannelCloses = 0
+            sftpSession(
+                t,
+                () => {
+                    const sftp = {
+                        ...sftpFixture(),
+                        stat(name, done) {
+                            if (name === remote && ++reads === sourceRead) {
+                                blocked.resolve(() => done(null, stats))
+                            } else {
+                                assert.ok(name === remote || name === root)
+                                done(null, name === remote ? stats : fs.statSync(root))
+                            }
+                        },
+                        readdir() {
+                            assert.fail('the root listing must not start after a read timeout')
+                        },
+                    }
+                    if (stage === 'root-channel' && reads === 3) {
+                        return new Promise((resolve) => {
+                            blocked.resolve(() => resolve({ ...sftp, end: () => ++lateChannelCloses }))
+                        })
+                    }
+                    return sftp
+                },
+                style
+            )
+            const sync = handlers(registerFileTools).get('ssh_sync')
+            const pending = sync({
+                alias: 'windows-read-timeout',
+                direction: 'download',
+                localPath: local,
+                remotePath: remote,
+                operationTimeout: 100,
+            }).then(content)
+            const release = await Promise.race([blocked.promise, pending.then(() => null)])
+            assert.ok(release)
+            t.mock.timers.tick(100)
+            const result = await pending
+            release()
+            await new Promise((resolve) => setImmediate(resolve))
+            assert.equal(result.success, false, JSON.stringify(result))
+            assert.equal(result.transferSuccess, false)
+            assert.equal(result.operationStatus, 'failed')
+            assert.equal(result.failureStage, 'preflight')
+            assert.equal(result.timedOut, true)
+            assert.equal(result.cancelled, undefined)
+            if (sourceRead === 1 || sourceRead === 2) {
+                assert.equal(result.details.operationStatus, result.operationStatus)
+            } else {
+                assert.equal(result.phaseStatus.operation, 'failed')
+                assert.equal(result.filesTransferred, 0)
+            }
+            assert.equal(reads, sourceRead ?? 3)
+            assert.equal(lateChannelCloses, Number(stage === 'root-channel'))
+            assert.equal(fs.existsSync(local), false)
+        })
+    }
+})
+
+test('R-10 Windows download name checking is asynchronous and cancellable', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const remote = path.join(root, 'remote')
+    const local = path.join(root, 'local')
+    fs.mkdirSync(remote)
+    fs.writeFileSync(path.join(remote, 'first.txt'), 'one')
+    fs.writeFileSync(path.join(remote, 'second.txt'), 'two')
+    sftpSession(t, () => sftpFixture(), process.platform === 'win32' ? 'win32' : 'posix')
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' })
+    t.after(() => Object.defineProperty(process, 'platform', platform))
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+    let started = deferred()
+    let holdLocalRead = false
+    const readdir = filePromises.readdir
+    patch(t, filePromises, 'readdir', (directory, ...args) => {
+        if (directory === local) {
+            if (holdLocalRead) {
+                return new Promise((resolve) => started.resolve(resolve))
+            }
+            t.mock.timers.tick(75)
+        }
+        return readdir(directory, ...args)
+    })
+    let launches = 0
+    let stops = 0
+    patch(t, childProcess, 'spawnSync', () => assert.fail('name checking must not block the event loop'))
+    patch(t, childProcess, 'spawn', (command, args, options) => {
+        ++launches
+        assert.equal(command, 'powershell.exe')
+        assert.ok(args.includes('-EncodedCommand'))
+        assert.ok(!Object.keys(options.env).some((key) => key.toLowerCase() === 'psmodulepath'))
+        const child = new EventEmitter()
+        child.stdin = new PassThrough()
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        let input = ''
+        child.stdin.on('data', (chunk) => (input += chunk))
+        child.stdin.on('end', () => {
+            assert.deepEqual(JSON.parse(Buffer.from(input, 'base64').toString()).sort(), ['first.txt', 'second.txt'])
+            setImmediate(started.resolve)
+        })
+        child.kill = () => {
+            ++stops
+            setImmediate(() => child.emit('close', null))
+        }
+        return child
+    })
+    syncBuiltinESMExports()
+    t.after(() => syncBuiltinESMExports())
+    const sync = handlers(registerFileTools).get('ssh_sync')
+    const run = async (signal) =>
+        content(
+            await sync(
+                {
+                    alias: 'window-names',
+                    localPath: local,
+                    remotePath: remote,
+                    direction: 'download',
+                    operationTimeout: 100,
+                },
+                { signal }
+            )
+        )
+    for (const stage of ['cancelled', 'case-timeout', 'readdir-timeout']) {
+        started = deferred()
+        holdLocalRead = stage === 'readdir-timeout'
+        const controller = new AbortController()
+        const pending = run(controller.signal)
+        const release = await started.promise
+        if (stage === 'cancelled') {
+            controller.abort(new Error('fixture name check cancelled'))
+        } else {
+            t.mock.timers.tick(holdLocalRead ? 100 : 25)
+        }
+        const result = await pending
+        release?.([])
+        assert.equal(result.success, false, JSON.stringify(result))
+        assert.equal(result.transferSuccess, false)
+        assert.equal(result.cancelled, stage === 'cancelled' ? true : undefined)
+        assert.equal(result.timedOut, stage === 'cancelled' ? undefined : true)
+        assert.equal(result.operationStatus, 'failed')
+        assert.equal(result.phaseStatus.operation, 'failed')
+        assert.equal(result.failureStage, 'preflight')
+        assert.equal(result.filesTransferred, 0)
+        assert.equal(fs.existsSync(local), false)
+    }
+    holdLocalRead = false
+    const missingAncestors = new Set()
+    const driveRoot = path.parse(local).root
+    for (let candidate = local; candidate !== driveRoot; candidate = path.dirname(candidate)) {
+        missingAncestors.add(candidate)
+    }
+    const existsSync = fs.existsSync
+    let previousProbe
+    patch(t, fs, 'existsSync', (candidate) => {
+        const repeatedRoot = candidate === driveRoot && previousProbe === driveRoot
+        previousProbe = candidate
+        assert.equal(repeatedRoot, false, 'the missing drive root must not be checked twice in a row')
+        return candidate !== driveRoot && !missingAncestors.has(candidate) && existsSync(candidate)
+    })
+    syncBuiltinESMExports()
+    const missingDrive = await run(new AbortController().signal)
+    assert.equal(missingDrive.operationStatus, 'failed')
+    assert.equal(missingDrive.failureStage, 'preflight')
+    assert.match(missingDrive.output, /No existing local ancestor/)
+    assert.equal(missingDrive.timedOut, undefined)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(launches, 2)
+    assert.equal(stops, 2)
+    assert.equal(existsSync(local), false)
+})
+
+test('F-06 rsync exposes the same settled background status in stdout and status', async (t) => {
+    for (const [scenario, status, transferStatus] of [
+        ['launch-failed', 'failed', 'failed'],
+        ['cancelled', 'unknown', 'unknown'],
+        ['disconnected', 'unknown', 'unknown'],
+        ['timed-out', 'unknown', 'unknown'],
+        ['completed', 'completed', 'completed'],
+        ['cancelled-after-exit', 'completed', 'completed'],
+        ['timed-out-after-exit', 'completed', 'completed'],
+    ]) {
+        await t.test(scenario, { timeout: 5000 }, async (t) => {
+            const timedOut = scenario.startsWith('timed-out')
+            const cancelled = scenario.startsWith('cancelled')
+            const interruptedAfterExit = scenario.endsWith('after-exit')
+            if (timedOut) {
+                t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            }
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            const target = path.join(root, 'target')
+            fs.writeFileSync(source, 'fixture data')
+            const style = process.platform === 'win32' ? 'win32' : 'posix'
+            const sftp = sftpFixture()
+            sftp.createWriteStream = () => assert.fail('rsync must not replay the payload via SFTP')
+            sftpSession(t, sftp, style)
+            const alias = `sync-settlement-${scenario}`
+            patch(t, sessionManager, 'persistSessions', () => {})
+            sessionManager.sessions.set(alias, { config: {}, connected: true, client: { end() {} } })
+            t.after(async () => {
+                sessionManager.operationManager.markAliasDisconnected(alias)
+                sessionManager.sessions.delete(alias)
+                await sessionManager.operationManager.waitForSyncs()
+                clearRsyncCache(alias)
+            })
+            patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+                host: 'example.invalid',
+                username: 'fixture',
+                port: 22,
+                rsyncEligible: true,
+                rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+                commandShell: 'posix',
+                remotePathStyle: style,
+                decisionReason: 'fixture',
+            }))
+            patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: 'rsync', stderr: '' }))
+            const started = deferred()
+            let payloads = 0
+            let stops = 0
+            patch(t, childProcess, 'spawn', (command) => {
+                const child = new EventEmitter()
+                child.stdout = new PassThrough()
+                child.stderr = new PassThrough()
+                child.exitCode = null
+                child.kill = () => {
+                    ++stops
+                    if (child.exitCode === 0) {
+                        return false
+                    }
+                    setImmediate(() => child.emit('close', null))
+                    return true
+                }
+                setImmediate(() => {
+                    if (command === 'rsync') {
+                        ++payloads
+                        if (scenario === 'launch-failed') {
+                            child.emit('error', Object.assign(new Error('fixture rsync not found'), { code: 'ENOENT' }))
+                            child.emit('close', -2)
+                            return
+                        }
+                        child.emit('spawn')
+                        if (interruptedAfterExit) {
+                            let closed = 0
+                            for (const stream of [child.stdout, child.stderr]) {
+                                stream.once('close', () => {
+                                    if (++closed === 2) {
+                                        child.emit('close', child.exitCode)
+                                    }
+                                })
+                            }
+                            child.stdout.write('*deleting stale.txt\n>f+++++++++ fixture.txt')
+                            child.exitCode = 0
+                            child.emit('exit', 0, null)
+                        } else if (scenario === 'completed') {
+                            child.stdout.write('>f+++++++++ fixture.txt\n')
+                            child.emit('close', 0)
+                        }
+                        started.resolve(child)
+                        return
+                    }
+                    assert.ok(['where', 'which', 'ssh', 'powershell.exe'].includes(command))
+                    child.emit('spawn')
+                    if (command === 'powershell.exe') {
+                        child.stdout.write('verified\n')
+                    }
+                    child.emit('close', 0)
+                })
+                return child
+            })
+            syncBuiltinESMExports()
+            t.after(() => syncBuiltinESMExports())
+            const call = await connectTools(t, registerFileTools, registerOperationTools)
+            const sync = {
+                alias,
+                direction: 'upload',
+                localPath: source,
+                remotePath: target,
+                operationTimeout: timedOut ? 100 : undefined,
+            }
+            const { operationId } = await call('ssh_sync', { ...sync, background: true })
+            const finalResponse = call('ssh_operation_status', { operationId, waitMs: 2000 })
+            if (cancelled || timedOut || scenario === 'disconnected') {
+                const child = await Promise.race([started.promise, finalResponse.then(() => null)])
+                assert.ok(child)
+                try {
+                    if (cancelled) {
+                        const cancel = await call('ssh_operation_cancel', { operationId })
+                        assert.equal(cancel.cancellationStatus, 'requested')
+                    } else if (timedOut) {
+                        t.mock.timers.tick(100)
+                    } else {
+                        assert.equal(sessionManager.disconnect(alias), true)
+                    }
+                    if (interruptedAfterExit) {
+                        assert.equal(child.stdout.destroyed, true)
+                        assert.equal(child.stderr.destroyed, true)
+                    }
+                } finally {
+                    if (interruptedAfterExit) {
+                        child.stdout.destroy()
+                        child.stderr.destroy()
+                    }
+                }
+            }
+            const final = await finalResponse
+            const output = await call('ssh_operation_read', { operationId })
+            assert.equal(final.status, status, output.stdout)
+            assert.equal(output.status, final.status)
+            const result = JSON.parse(output.stdout)
+            assert.equal(result.status, final.status)
+            assert.equal(result.operationStatus, transferStatus)
+            assert.equal(result.phaseStatus.operation, transferStatus)
+            assert.equal(result.transferSuccess, transferStatus === 'completed')
+            assert.equal(result.cancelled, scenario === 'cancelled' ? true : undefined)
+            assert.equal(result.timedOut, scenario === 'timed-out' ? true : undefined)
+            assert.equal(payloads, 1)
+            assert.equal(stops, Number(transferStatus === 'unknown' || interruptedAfterExit))
+            if (scenario === 'launch-failed') {
+                assert.equal(result.failureStage, 'rsync_spawn')
+                assert.match(result.output, /no transfer was dispatched/)
+                assert.doesNotMatch(result.output, /state is unknown/)
+                const foreground = await call('ssh_sync', sync)
+                assert.equal(foreground.operationStatus, transferStatus)
+                assert.equal(foreground.failureStage, result.failureStage)
+            }
+            if (transferStatus === 'completed') {
+                assert.equal(result.filesTransferred, 1)
+                assert.equal(result.stats.added, 1)
+            }
+            if (interruptedAfterExit) {
+                assert.equal(result.stats.deleted, 1)
+                assert.equal(result.outputTruncated, true)
+            }
+            assert.equal(fs.existsSync(target), false)
+        })
+    }
+})
+
+test('R-12 alias disconnect during deletion baseline cancels before transfer', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const local = path.join(root, 'source')
+    const remote = path.join(root, 'target')
+    fs.mkdirSync(local)
+    fs.mkdirSync(remote)
+    const baseline = deferred()
+    sftpSession(
+        t,
+        {
+            ...sftpFixture(),
+            stat(name, done) {
+                if (name === remote) {
+                    baseline.resolve(() => fs.stat(remote, done))
+                } else {
+                    fs.stat(name, done)
+                }
+            },
+            createWriteStream() {
+                assert.fail('a transfer was dispatched after the baseline was cancelled')
+            },
+        },
+        process.platform === 'win32' ? 'win32' : 'posix'
+    )
+    const alias = 'baseline-cancelled'
+    patch(t, sessionManager, 'persistSessions', () => {})
+    sessionManager.sessions.set(alias, { config: {}, connected: true, client: { end() {} } })
+    t.after(() => sessionManager.sessions.delete(alias))
+    const call = await connectTools(t, registerFileTools, registerOperationTools)
+    const { operationId } = await call('ssh_sync', {
+        alias,
+        localPath: local,
+        remotePath: remote,
+        direction: 'upload',
+        background: true,
+        delete: true,
+        verify: { deletions: true },
+    })
+    const finish = await baseline.promise
+    assert.equal(sessionManager.disconnect(alias), true)
+    const final = await call('ssh_operation_status', { operationId, waitMs: 2000 })
+    finish()
+    assert.equal(final.status, 'cancelled')
+    assert.deepEqual(fs.readdirSync(remote), [])
+})
+
+test('incremental SSH-06: directory previews reject existing file targets', { timeout: 5000 }, async (t) => {
+    const root = temporary(t)
+    const source = path.join(root, 'source')
+    const target = path.join(root, 'target')
+    fs.mkdirSync(source)
+    fs.writeFileSync(path.join(source, 'item'), 'content')
+    fs.writeFileSync(target, 'keep')
+    const sftp = sftpFixture()
+    sftp.mkdir = () => assert.fail('preview must not create directories')
+    sftp.createWriteStream = () => assert.fail('preview must not write')
+    sftpSession(t, sftp)
+    for (const direction of ['upload', 'download']) {
+        const result = await syncFiles(
+            'preview-synthetic',
+            direction === 'upload' ? source : target,
+            direction === 'upload' ? target : source,
+            direction,
+            { dryRun: true }
+        )
+        assert.equal(result.success, false)
+        assert.match(result.output, /not a directory/)
+        assert.equal(fs.readFileSync(target, 'utf8'), 'keep')
+    }
+    const nestedTarget = path.join(root, 'nested-target')
+    fs.mkdirSync(nestedTarget)
+    fs.mkdirSync(path.join(source, 'nested'))
+    fs.writeFileSync(path.join(nestedTarget, 'nested'), 'do not replace')
+    const conflicting = await syncFiles('preview-synthetic', source, nestedTarget, 'upload', { dryRun: true })
+    assert.equal(conflicting.success, false)
+    assert.match(conflicting.output, /not a directory: .*nested/)
+    assert.equal(fs.readFileSync(path.join(nestedTarget, 'nested'), 'utf8'), 'do not replace')
+    const excluded = await syncFiles('preview-synthetic', source, nestedTarget, 'upload', {
+        dryRun: true,
+        exclude: ['nested/'],
+    })
+    assert.equal(excluded.success, true, JSON.stringify(excluded))
+    assert.equal(excluded.preview.fileCount, 1)
+    const downloadTarget = path.join(root, 'download-target')
+    const occupied = path.join(downloadTarget, 'item')
+    fs.mkdirSync(occupied, { recursive: true })
+    fs.writeFileSync(path.join(occupied, 'keep'), 'original')
+    const call = await connectTools(t, registerFileTools)
+    const args = { alias: 'preview-synthetic', localPath: downloadTarget, remotePath: source, direction: 'download' }
+    for (const dryRun of [true, false]) {
+        const result = await call('ssh_sync', { ...args, dryRun })
+        assert.equal(result.success, false)
+        assert.match(result.output, /non-regular local target/)
+        assert.equal(fs.readFileSync(path.join(occupied, 'keep'), 'utf8'), 'original')
+    }
+    const available = await call('ssh_sync', { ...args, dryRun: true, exclude: ['item'] })
+    assert.equal(available.success, true)
+    assert.deepEqual(
+        available.preview.files.map(({ path: name }) => name),
+        []
+    )
+})
+
+test(
+    'incremental SSH-09: rsync and SFTP previews follow links only on upload',
+    { timeout: 5000, skip: process.platform === 'win32' },
+    async (t) => {
+        const root = temporary(t)
+        const source = path.join(root, 'source')
+        fs.mkdirSync(source)
+        fs.writeFileSync(path.join(source, 'item'), 'content')
+        fs.symlinkSync('item', path.join(source, 'link'))
+        sftpSession(t, () => {
+            const sftp = sftpFixture()
+            sftp.readdir = (directory, callback) =>
+                callback(
+                    null,
+                    fs.readdirSync(directory).map((filename) => ({
+                        filename,
+                        attrs: fs.lstatSync(path.join(directory, filename)),
+                    }))
+                )
+            return sftp
+        })
+        const capability = {
+            host: 'synthetic',
+            username: 'fixture',
+            port: 22,
+            rsyncEligible: true,
+            rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+            decisionReason: 'fixture',
+            commandShell: 'posix',
+        }
+        patch(t, sessionManager, 'getExternalTransferCapability', () => capability)
+        patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: 'rsync', stderr: '' }))
+        const calls = []
+        patch(t, childProcess, 'spawn', (command, args) => {
+            if (command === 'rsync') {
+                calls.push(args)
+            }
+            const child = new EventEmitter()
+            child.stdout = new PassThrough()
+            child.stderr = new PassThrough()
+            child.kill = () => true
+            setImmediate(() => {
+                child.emit('spawn')
+                child.emit('close', 0)
+            })
+            return child
+        })
+        syncBuiltinESMExports()
+        t.after(() => syncBuiltinESMExports())
+        for (const direction of ['upload', 'download']) {
+            const result = await syncFiles(`links-${direction}`, source, source, direction, {
+                dryRun: true,
+                followSymlinks: true,
+            })
+            assert.equal(result.success, true, JSON.stringify(result))
+            assert.equal(result.commandSummary.followSymlinks, direction === 'upload')
+            assert.equal(calls.at(-1).includes('-L'), direction === 'upload')
+            assert.equal(calls.at(-1).includes('--no-links'), direction === 'download')
+        }
+        const linkedFile = path.join(root, 'file-source')
+        const linkedDirectory = path.join(root, 'directory-source')
+        fs.symlinkSync(path.join(source, 'item'), linkedFile)
+        fs.symlinkSync(source, linkedDirectory)
+        const rsyncDownload = await syncFiles('links-file', path.join(root, 'rsync-target'), linkedFile, 'download', {
+            dryRun: true,
+            delete: true,
+        })
+        assert.equal(rsyncDownload.success, true, JSON.stringify(rsyncDownload))
+        assert.ok(calls.at(-1).includes('--copy-links'))
+        assert.ok(calls.at(-1).includes('--no-recursive'))
+        assert.ok(calls.at(-1).includes('--no-dirs'))
+        assert.ok(!calls.at(-1).includes('--delete'))
+
+        capability.rsyncEligible = false
+        const fileTarget = path.join(root, 'file-target')
+        const file = await syncFiles('sftp-file-link', fileTarget, linkedFile, 'download')
+        assert.equal(file.success, true, JSON.stringify(file))
+        assert.equal(fs.readFileSync(fileTarget, 'utf8'), 'content')
+        const directoryTarget = path.join(root, 'directory-target')
+        const directory = await syncFiles('sftp-directory-link', directoryTarget, linkedDirectory, 'download')
+        assert.equal(directory.success, true, JSON.stringify(directory))
+        assert.deepEqual(fs.readdirSync(directoryTarget), ['item'])
+        for (const direction of ['upload', 'download']) {
+            const destination = path.join(root, `target-${direction}`)
+            const result = await syncFiles(
+                `sftp-links-${direction}`,
+                direction === 'upload' ? source : destination,
+                direction === 'upload' ? destination : source,
+                direction,
+                { dryRun: true, followSymlinks: true }
+            )
+            assert.equal(result.success, true, JSON.stringify(result))
+            assert.equal(result.commandSummary.followSymlinks, direction === 'upload')
+            assert.equal(result.preview.skippedSymlinks, direction === 'download' ? 1 : 0)
+        }
+    }
+)

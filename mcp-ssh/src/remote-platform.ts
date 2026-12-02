@@ -65,7 +65,7 @@ export function encodedPowershell(script: string): string {
     )
 }
 
-export function windowsCaseSemanticsScript(parent: string, names?: string[]): string {
+export function windowsCaseSemanticsScript(parent: string): string {
     return (
         "$ErrorActionPreference = 'Stop'\n" +
         "Add-Type -TypeDefinition @'\n" +
@@ -128,15 +128,9 @@ export function windowsCaseSemanticsScript(parent: string, names?: string[]): st
         "parent directory does not exist' }\n" +
         '$caseSensitive = ([McpCaseSemantics]::DirectoryFlags($parent) -band 1) ' +
         '-ne 0\n' +
-        '$names = ' +
-        `${
-            names === undefined
-                ? '[string[]](ConvertFrom-Json ' +
-                  '([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(' +
-                  '[Console]::In.ReadToEnd()))))'
-                : `[string[]]@(${names.map(quotePowershell).join(', ')})`
-        }` +
-        '\n' +
+        '$names = [string[]](ConvertFrom-Json ' +
+        '([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(' +
+        '[Console]::In.ReadLine()))))\n' +
         '$collision = $null\n' +
         'if (-not $caseSensitive) { $collision = ' +
         '[McpCaseSemantics]::Collision($names) }\n' +

@@ -2885,6 +2885,7 @@ test('rsync directory sync uses source contents and skips links and special entr
         hasJumpHost: false,
         routeSafeForOpenSsh: true,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'direct_ssh_agent_socket',
     })
     sessionManager.exec = async () => ({
@@ -3009,6 +3010,7 @@ test('rsync probe and transport reject results from an invalidated SSH session g
         hasJumpHost: false,
         routeSafeForOpenSsh: true,
         rsyncEligible: true,
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         decisionReason: 'direct_ssh_agent_socket',
     })
     sessionManager.exec = async () => {
@@ -3207,7 +3209,7 @@ test(
     }
 )
 
-test('session summaries stay brief while internal transfer capability retains route decisions', (t) => {
+test('session summaries stay brief while internal transfer capability retains route decisions', async (t) => {
     const directory = makeTempDir(t)
     const manager = new SessionManager(path.join(directory, 'sessions.json'))
     manager.persistSessions = () => {}
@@ -3238,7 +3240,7 @@ test('session summaries stay brief while internal transfer capability retains ro
     assert.equal(detail.authMethod, 'password')
     assert.equal('keyPath' in detail, false)
 
-    const capability = manager.getExternalTransferCapability('password-session')
+    const capability = await manager.getExternalTransferCapability('password-session')
     assert.equal(capability.rsyncEligible, false)
     assert.equal(capability.decisionReason, 'password_not_forwarded_to_openssh')
     assert.equal(capability.keyPath, undefined)
@@ -3247,6 +3249,7 @@ test('session summaries stay brief while internal transfer capability retains ro
     fs.writeFileSync(keyPath, 'not-read-by-capability-check')
     fs.chmodSync(keyPath, 0o644)
     manager.sessions.set('key-session', {
+        rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
         client: { end() {} },
         config: {
             host: '192.0.2.11',
@@ -3260,22 +3263,25 @@ test('session summaries stay brief while internal transfer capability retains ro
         reconnectAttempts: 0,
         manualClose: false,
     })
-    const unsafeKey = manager.getExternalTransferCapability('key-session')
+    const unsafeKey = await manager.getExternalTransferCapability('key-session')
     assert.equal(unsafeKey.rsyncEligible, false)
-    assert.equal(unsafeKey.decisionReason, 'key_path_not_openssh_compatible')
+    assert.equal(
+        unsafeKey.decisionReason,
+        process.platform === 'win32' ? 'rsync_profile_required_for_windows' : 'key_path_not_openssh_compatible'
+    )
     assert.equal(unsafeKey.keyPath, undefined)
 
     if (process.platform === 'win32') {
         assert.equal(checkWindowsAcl(keyPath, true), 'key_path_usable')
-        const withoutProfile = manager.getExternalTransferCapability('key-session')
+        const withoutProfile = await manager.getExternalTransferCapability('key-session')
         assert.equal(withoutProfile.rsyncEligible, false)
         assert.equal(withoutProfile.decisionReason, 'rsync_profile_required_for_windows')
-        assert.equal(withoutProfile.keyPath, keyPath)
+        assert.equal(withoutProfile.keyPath, undefined)
         manager.sessions.get('key-session').config.rsyncProfile = 'native-win32'
     } else {
         fs.chmodSync(keyPath, 0o600)
     }
-    const safeKey = manager.getExternalTransferCapability('key-session')
+    const safeKey = await manager.getExternalTransferCapability('key-session')
     assert.equal(safeKey.rsyncEligible, true)
     assert.equal(safeKey.decisionReason, 'direct_openssh_compatible_key_path')
     assert.equal(safeKey.keyPath, keyPath)
@@ -3295,6 +3301,7 @@ test('session summaries stay brief while internal transfer capability retains ro
             host: '192.0.2.12',
             port: 22,
             username: 'tester',
+            ...(process.platform === 'win32' ? { rsyncProfile: 'native-win32' } : {}),
         },
         connected: true,
         connectedAt: 100,
@@ -3302,7 +3309,7 @@ test('session summaries stay brief while internal transfer capability retains ro
         reconnectAttempts: 0,
         manualClose: false,
     })
-    const unavailableAgent = manager.getExternalTransferCapability('agent-session')
+    const unavailableAgent = await manager.getExternalTransferCapability('agent-session')
     assert.equal(unavailableAgent.rsyncEligible, false)
     assert.equal(unavailableAgent.decisionReason, 'ssh_agent_socket_unavailable')
 })

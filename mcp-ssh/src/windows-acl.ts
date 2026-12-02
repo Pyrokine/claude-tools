@@ -132,15 +132,8 @@ export function windowsTemporaryPathScript(name: string): string {
     )
 }
 
-export function checkWindowsKnownHostsIntegrity(filePath: string, deadline?: number): void {
-    if (process.platform !== 'win32') {
-        throw new Error('Windows ACL verification requires a native Windows process')
-    }
-    const timeout = deadline === undefined ? 10_000 : Math.min(10_000, deadline - Date.now())
-    if (timeout <= 0) {
-        throw new Error('known_hosts verification deadline exhausted')
-    }
-    const script =
+export function windowsKnownHostsIntegrityScript(filePath: string): string {
+    return (
         "$ErrorActionPreference = 'Stop'\n" +
         '$identity = [Security.Principal.WindowsIdentity]::GetCurrent().User.Valu' +
         'e\n' +
@@ -183,7 +176,18 @@ export function checkWindowsKnownHostsIntegrity(filePath: string, deadline?: num
         'else { $current.Directory }\n' +
         '}\n' +
         "[Console]::Write('verified')"
-    const encoded = encodedPowershell(script).split(' ').at(-1)!
+    )
+}
+
+export function checkWindowsKnownHostsIntegrity(filePath: string, deadline?: number): void {
+    if (process.platform !== 'win32') {
+        throw new Error('Windows ACL verification requires a native Windows process')
+    }
+    const timeout = deadline === undefined ? 10_000 : Math.min(10_000, deadline - Date.now())
+    if (timeout <= 0) {
+        throw new Error('known_hosts verification deadline exhausted')
+    }
+    const encoded = encodedPowershell(windowsKnownHostsIntegrityScript(filePath)).split(' ').at(-1)!
     const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
         timeout,
         env: getWindowsPowerShellEnv(),

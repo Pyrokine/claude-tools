@@ -38,19 +38,38 @@ registerOperationTools(server)
 registerPtyTools(server)
 registerForwardTools(server)
 
-async function cleanup(): Promise<void> {
-    try {
-        await sessionManager.disconnectAll()
-    } catch {
-        /* 忽略清理错误 */
+let shuttingDown = false
+
+async function shutdown(): Promise<void> {
+    if (shuttingDown) {
+        return
     }
+    shuttingDown = true
+    let exitCode = 0
+    try {
+        await sessionManager.shutdown()
+    } catch (error) {
+        exitCode = 1
+        try {
+            console.error('[MCP] Cleanup failed:', error)
+        } catch {
+            /* stderr may already be closed */
+        }
+    }
+    try {
+        await server.close()
+    } catch {
+        exitCode = 1
+    }
+    process.exit(exitCode)
 }
 
 async function main() {
     // 防止父进程退出后成为孤儿进程持续占用 CPU
     process.on('uncaughtException', (error: NodeJS.ErrnoException) => {
         if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') {
-            process.exit(0)
+            void shutdown()
+            return
         }
         try {
             console.error('[MCP] Uncaught exception:', error)
@@ -58,24 +77,13 @@ async function main() {
             process.exit(1)
         }
     })
-    process.stdin.on('end', async () => {
-        await cleanup()
-        process.exit(0)
-    })
-    process.stdout.on('error', () => process.exit(0))
-    process.stderr.on('error', () => process.exit(0))
+    process.stdin.on('end', () => void shutdown())
+    process.stdout.on('error', () => void shutdown())
+    process.stderr.on('error', () => void shutdown())
 
     // 优雅退出：SIGINT/SIGTERM 时关闭所有 SSH 会话
     for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-        process.on(sig, async () => {
-            await cleanup()
-            try {
-                await server.close()
-            } catch {
-                /* ignore */
-            }
-            process.exit(0)
-        })
+        process.on(sig, () => void shutdown())
     }
 
     const transport = new StdioServerTransport()

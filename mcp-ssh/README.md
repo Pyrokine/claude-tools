@@ -131,8 +131,10 @@ return `unsupported_backend`.
 
 Each command uses an independent shell. `runAs`, `cwd`, and `env` remain explicit; a terminal's `su` or exported
 variables do not carry over. Canceling an operation only targets its verified process. Disconnecting an alias closes
-that alias's own channels; MCP shutdown closes its own channels and subprocesses. The user's master and terminal
-connections remain open. Interrupted operations retain `unknown` when their remote exit cannot be verified.
+its own channels. MCP shutdown cancels pending connection setup and stops accepting transfers. It waits for accepted uploads,
+downloads, and syncs to finish publication or clean up temporary files before closing their connections. The user's
+master and terminal connections remain open. Interrupted
+operations retain `unknown` when their remote exit cannot be verified.
 `ssh_reconnect` binds the alias to the existing configured master again and never creates a replacement master.
 
 ## Features
@@ -262,31 +264,43 @@ pending, a channel returned by the delayed callback is destroyed before the conn
 | `ssh_quick_exec`    | One-shot: connect, execute, disconnect        |
 | `ssh_exec_script`   | Upload and run a temporary remote script      |
 
+After `ssh_exec` times out, the remote state of the original command is unknown (`details.remoteProcessKnown=false`).
+Check that state before deciding whether to run the command again. Start a new long-running command that needs
+neither a PTY nor stdin with [`ssh_operation_start`](#tracked-operations) to get an `operationId` from the outset.
+
 `ssh_exec_script.interpreter` is an executable name or path. Pass flags separately as `interpreterArgs`, such as
 `interpreter="python3", interpreterArgs=["-I"]`. Each array entry is one escaped argument; omitting the array
 preserves the default empty argument list. POSIX defaults to bash; Windows defaults to the connection shell and
-retains its cmd or PowerShell script invocation.
+retains its cmd or PowerShell script invocation. Pass `stdin` for input the script reads from standard input. The
+execution channel sends it as UTF-8 followed by EOF, separately from the uploaded script, interpreter arguments, and
+command text. The script controls whether its output includes that input.
 
 For a Windows remote, `ssh_exec_script` saves PowerShell scripts as UTF-8 with BOM so Windows PowerShell reads Unicode
 correctly. CMD scripts switch to code page 65001 before running UTF-8 commands; an unavailable code page stops
-execution. POSIX scripts retain their original content.
+execution. Both Windows connection shells support script paths with spaces and return the selected interpreter's
+exit code. POSIX scripts retain their original content.
 
 Host cancellation stops subsequent batch commands and queued parallel work, including batches with `stopOnError=false`.
 It also stops later script upload, permission preparation, interpreter dispatch, and password input to a late sudo
 channel.
-Script cleanup uses a separate timeout of at most 30000 ms and removes only this request's temporary file.
-`keepScript=true` retains a script once execution has started; an upload or preparation failure still cleans it up.
+The script stays on the connection selected at the start of the request. If the alias is rebound, later stages stop and
+cleanup reports that the original temporary file could not be removed. Cleanup uses a separate timeout of at most
+30000 ms for opening SFTP and waiting for the deletion reply; a reply timeout leaves the deletion result unknown.
+`keepScript=true` retains a script once execution has started; an upload or preparation failure still attempts cleanup.
+If SFTP upload fails, the script is not executed. The error reports `failureStage`, `acknowledgedBytes`, and the
+numeric `sftpStatusCode` when the server supplies it. A generic `Failure` reply (`sftpStatusCode=4`) leaves the
+specific cause unknown.
 Canceling a request closes its own channels and leaves other requests and any reused OpenSSH master available.
 
 ### Tracked operations
 
-| Tool                   | Description                                      |
-| ---------------------- | ------------------------------------------------ |
-| `ssh_operation_start`  | Start a tracked long-running remote command      |
-| `ssh_operation_status` | Read status, PID, exit code, and output counters |
-| `ssh_operation_read`   | Read bounded stdout and stderr by byte offset    |
-| `ssh_operation_cancel` | Verify process identity before cancellation      |
-| `ssh_operation_list`   | List unexpired operations, optionally by alias   |
+| Tool                   | Description                                          |
+| ---------------------- | ---------------------------------------------------- |
+| `ssh_operation_start`  | Start a tracked long-running remote command          |
+| `ssh_operation_status` | Read status immediately or wait for a terminal state |
+| `ssh_operation_read`   | Read bounded output by byte offset                   |
+| `ssh_operation_cancel` | Request cancellation                                 |
+| `ssh_operation_list`   | List unexpired operations, optionally by alias       |
 
 ### File Operations
 
@@ -302,7 +316,9 @@ Canceling a request closes its own channels and leaves other requests and any re
 | `ssh_sync`       | Smart sync with rsync (fallback to SFTP) |
 
 `ssh_read_file` accepts regular files, including empty files. A directory is rejected before opening a read stream
-with guidance to use `ssh_list_dir`; other non-regular targets return a type error.
+with guidance to use `ssh_list_dir`; other non-regular targets return a type error. The `timeout` applies to each
+SFTP operation. A timeout reports `failureStage`: `sftp_acquisition` while opening a channel, `stat` while reading
+file metadata, or `read` while reading file data (including the encoding probe and `lineRange`).
 
 ### PTY Sessions (Persistent Interactive Terminal)
 
@@ -366,8 +382,11 @@ environment agent when `none` is selected. The connection result reports `remote
 `key_acl_insecure` and `key_acl_unverified` reject authentication. Windows session files and temporary downloads
 receive
 and verify private DACLs before they contain data. Windows scripts and atomic uploads create an empty temporary file
-through SFTP, verify its DACL, then write content; cleanup uses SFTP. Windows tracked operations report the PID and
-creation time. Cancellation checks the process command line for its random marker and creation time before
+through SFTP, verify its DACL, then write content; cleanup uses SFTP. Script preparation, ACL checks, and directory
+name checks work with the default Windows OpenSSH `cmd` shell. The checks require PowerShell on the remote host and
+send large name lists separately from the command line. If Windows PowerShell cannot compile the filename checker in
+its temporary directory, the name check fails before transfer. Windows tracked operations report the PID and creation time.
+Cancellation checks the process command line for its random marker and creation time before
 `taskkill /T /F`; `cancellationStatus` reports `requested`, `unknown`, or `unsupported` without treating a closed SSH
 channel as proof of cancellation. Windows ACL and process behavior need a native Windows or Windows SSH host for
 end-to-end verification.
@@ -400,7 +419,9 @@ unavailable shell, timeout, or incomplete query returns `case_semantics_unverifi
 creation, including in dry-run mode. Already-existing case-sensitive directories can keep case-distinct names. The
 check
 does not infer rules for new directories from their ancestors. No candidate means no additional PowerShell or exec
-requirement, so SFTP-only uploads remain supported; POSIX uploads retain their name semantics.
+requirement, so SFTP-only uploads remain supported; POSIX uploads retain their name semantics. Local Windows
+SFTP download name checks stop on cancellation before writing into the directory being checked. Directory previews
+reject a non-regular target for a regular file, just as downloads do.
 
 ## Usage Examples
 
@@ -580,7 +601,7 @@ Use tracked operations when a command must continue beyond one synchronous tool 
 
 ```
 ssh_operation_start(alias="server", command="long-running-job", maxOutputBytes=1048576, startTimeoutMs=30000)
-ssh_operation_status(operationId="op_xxx")
+ssh_operation_status(operationId="op_xxx", waitMs=5000)
 ssh_operation_read(operationId="op_xxx", stdoutOffset=0, stderrOffset=0, maxBytes=65536)
 ssh_operation_cancel(operationId="op_xxx")
 ```
@@ -593,7 +614,9 @@ terminal records after `retentionMs`. `startTimeoutMs` bounds channel setup, def
 another
 pending start on that alias until the original channel request settles or the alias is disconnected. `maxOutputBytes`
 defaults to 1 MiB and accepts up to 8 MiB. `retentionMs` defaults to 1 hour and accepts up to 24 hours.
-`ssh_operation_read.maxBytes` defaults to 64 KiB and accepts up to 1 MiB. Cancellation is refused until the marker and
+`ssh_operation_status` returns immediately unless `waitMs` is set (1 to 30,000 ms). If the wait expires,
+`waitTimedOut=true` accompanies the current status. Canceling the status request leaves the operation running.
+`ssh_operation_read.maxBytes` defaults to 64 KiB and accepts up to 1 MiB. Command cancellation is refused until the marker and
 PID are verified. Stderr written by a shell profile before the marker is retained as operation output, including an
 unterminated preamble immediately followed by the marker. A line that uses the operation marker prefix with the wrong
 token or invalid process metadata ends the record as `failed`, closes its channel, and starts the configured retention
@@ -649,8 +672,10 @@ Log querying uses the general command and file tools. `ssh_exec_script.timeout` 
 upload, permission preparation, and execution. Explicit values use positive integer milliseconds, up to 3600000. Cleanup
 has its own timeout: the smaller of the requested value and 30000 ms, or 30000 ms when omitted. Without an explicit
 timeout, commands retain their 30000 ms default and SFTP retains 600000 ms. Host request deadlines apply separately.
-Use `ssh_operation_start/status/read/cancel` for long observations: a host abort of synchronous exec leaves the remote
-process's stop state unknown.
+A synchronous script timeout or loss of the execution channel can leave `operationStatus="unknown"` and
+`remoteProcessKnown=false`. Inspect the existing run before repeating it. To track a future long script run, stage
+an input-independent script at an authorized remote path, then use `ssh_operation_start` to invoke it with its
+interpreter. Read its output and terminal status with `ssh_operation_read` and `ssh_operation_status`.
 
 ### With Environment Variables
 
@@ -704,25 +729,22 @@ ssh_read_file(alias="server", remotePath="/var/log/app.log", lineRange="120-180"
 ```
 
 `ssh_upload` returns local path policy diagnostics, remote parent probing, remote target metadata, and optional
-verification checks. Default uploads omit `verification`; requesting a check, such as `verifySize=true`, adds it.
-`atomic=true` writes an unpredictable same-directory temporary path with exclusive SFTP creation,
-returns `diagnostics.tempRemotePath`, verifies the temporary file, and renames it only after every requested check
-passes. Responses distinguish `finalRemotePath` from the actual verification target: `verifiedRemotePath` identifies
-the
-path that was probed, and atomic verification also returns `verifiedTempRemotePath`. `verification.actual.remotePath`
-continues to describe the file that was actually verified, even after that temporary path has been renamed. Interpret
-the final state with `targetReplaced` and `targetReplacementStatus`. An existing target is replaced with the OpenSSH
-`posix-rename@openssh.com` extension; a new target uses standard SFTP rename. If the client cannot send the rename
-request or the server explicitly rejects it, the response reports `operationStatus="failed"` , `targetReplaced=false`
-, and
-`targetReplacementStatus="not_replaced"` . A lost completion reply after dispatch leaves the replacement unconfirmed;
-the response reports `operationStatus="unknown"` , `targetReplaced=null` , and
-`targetReplacementStatus="unknown"`; inspect the target before retrying. Temporary-file cleanup is attempted in both
-cases. `verifySize`, `verifyMd5`, `verifyMode`, `verifyOwner`, and `verifyMtime` add explicit transfer checks. Parent
-and target probes, recursive directory creation, file hashing, rename, and temporary-file cleanup use SFTP. The
-standard
-upload path works on SFTP-only servers and does not require GNU `stat`, `md5sum`, `sha256sum`, `mkdir`, `mv`, or `rm`
-commands. Directory manifest verification also reads the remote tree through SFTP.
+verification. Use `verifySize`, `verifyMd5`, `verifyMode`, `verifyOwner`, or `verifyMtime` to request checks. With
+`atomic=true`, the tool exclusively creates a randomly named temporary file in the destination directory, reports its
+path in `diagnostics.tempRemotePath`, and renames it after all requested checks pass. `finalRemotePath` names the
+destination. `verifiedRemotePath`, `verifiedTempRemotePath` (atomic only), and `verification.actual.remotePath` still
+identify the path that was checked, even after the rename.
+
+The tool replaces an existing target using `posix-rename@openssh.com` and uses standard SFTP rename for a new target.
+If rename never starts or the server refuses it, the tool attempts to remove the temporary file and reports
+`operationStatus="failed"`, `targetReplaced=false`, and `targetReplacementStatus="not_replaced"`. If a sent rename has
+no confirmed reply, it reports `operationStatus="unknown"`, `targetReplaced=null`, and
+`targetReplacementStatus="unknown"`. Cleanup skips this temporary path while the rename outcome is unknown. Inspect the
+destination and temporary path before retrying.
+
+Parent and target probes, recursive directory creation, file hashing, rename, and temporary file cleanup use SFTP. The
+standard upload path works on SFTP-only servers without GNU `stat`, `md5sum`, `sha256sum`, `mkdir`, `mv`, or `rm`.
+Directory manifest verification also reads the remote tree through SFTP.
 
 `ssh_download` writes to a same-directory temporary file with mode `0600` , then renames it over the requested local
 path
@@ -741,20 +763,21 @@ callers can distinguish a full read, head, tail, byte-range, or line-range sampl
 character. Use `next_offset` for the next range request. `lineRange` scans via SFTP without running remote shell
 tools.
 
-`ssh_upload` , `ssh_download` , `ssh_read_file` , `ssh_write_file` , `ssh_list_dir` , `ssh_file_info` , and
-`ssh_mkdir` accept
-`timeout` for one SFTP operation. Downloads use one total deadline for transfer and failure diagnostics;
-when time expires or the host cancels, remote probing stops and local diagnostics remain available. It defaults to
-10 minutes and accepts up to one hour. Timeouts retain local and
-remote probe diagnostics. Uploads and writes report `operationStatus="unknown"` when an
-OPEN, WRITE, or CLOSE request was dispatched without a completion reply. Explicit server refusal returns `failed` .
-Read-only upload preflight failures also return `failed` ,
-with `failureStage="preflight"` and zero acknowledged bytes.
-`failureStage`, the affected path, and `acknowledgedBytes` preserve the confirmed progress; `retryable=false` prevents
-automatic replay of writes. Inspect that path before another write. Atomic upload errors identify the temporary path
-separately from `finalRemotePath`; a failed temporary upload leaves the final target unchanged.
-Download errors report `failed` and distinguish temporary transfer from `local_rename` ; an existing target remains
-intact.
+`ssh_upload`, `ssh_download`, `ssh_read_file`, `ssh_write_file`, `ssh_list_dir`, `ssh_file_info`, and `ssh_mkdir`
+accept `timeout`, which defaults to 10 minutes and accepts up to one hour. Downloads use one total deadline for
+transfer and failure diagnostics. When time expires or the host cancels a download, remote probing stops and local
+diagnostics remain available. Download errors report `failed` and distinguish temporary transfer from `local_rename`;
+an existing target remains intact.
+
+Host cancellation stops new probes, transfer requests, verification, and rename for `ssh_upload`. An acknowledged
+upload still reports `transferSuccess=true` if cancellation interrupts verification. A read-only upload preflight
+failure reports `operationStatus="failed"`, `failureStage="preflight"`, and zero acknowledged bytes. Uploads and writes
+report `operationStatus="unknown"` when an OPEN, WRITE, or CLOSE request has no confirmed reply and `failed` if the
+server explicitly refuses it. `failureStage`, the affected path, and `acknowledgedBytes` identify the confirmed
+progress. `retryable=false` tells the caller to inspect the target before retrying. Atomic upload errors identify the
+temporary path separately from `finalRemotePath`; a failed temporary upload leaves the destination unchanged. When the
+MCP client reports cancellation without an `ssh_upload` or `ssh_mkdir` result, use `ssh_file_info` to check the affected
+path before retrying.
 
 `ssh_list_dir` and `ssh_file_info` return `mode` as the numeric `07777` permission mask and `permissions` as display
 text. The text uses `s`/`S` for setuid and setgid and `t`/`T` for sticky. `verifyMode` accepts four-digit octal values
@@ -867,6 +890,23 @@ mode. Directory sources reject `recursive=false`. Relative exclude patterns are 
 source root; patterns without `/` match each basename. A trailing `/` restricts a pattern to directories:
 `provider/` skips directories with that basename and their contents while retaining regular files named `provider`.
 
+`dryRun=true` performs no transfer or deletion. In SFTP mode, `preview` reports the number of matching regular
+files, their estimated payload bytes, up to 100 relative file paths and sizes within a 16 KiB entry budget, and counts
+of skipped symlinks and unsupported entries. `preview.truncated` refers to the displayed file list. A single-file
+preview resolves the same destination as a transfer, so `wouldOverwrite` refers to the file even when the requested
+destination is a directory. An upload preview also checks existing destination directories: a file at a path where
+SFTP would need a directory causes the preview to fail.
+
+Recursive SFTP sync and its preview use the same service limits: `SSH_MCP_SFTP_MAX_FILES` (default 10,000) and
+`SSH_MCP_SFTP_MAX_BYTES` (default 10 GiB) for matching files. A successful preview reports the estimated bytes and
+`preview.maxFiles` and `preview.maxBytes`. During upload or download, concurrent files and subdirectories share the
+byte budget, and SFTP stops any chunk that would put the destination streams over the limit. The result reports
+`SFTP_SYNC_FILE_LIMIT` with `maxFiles` or `SFTP_SYNC_BYTE_LIMIT` with `maxBytes` when a limit is exceeded.
+`filesTransferred` and `bytesTransferred` count completed files and their measured sizes, even if the sync stops
+partway through. A failed upload can leave an incomplete file; a failed download keeps any previous local file.
+`verify.maxEntries`, `verify.maxFileBytes`, and `verify.maxTotalBytes` apply to verification separately. Use `dryRun`
+to plan smaller batches.
+
 A single-file upload requires an existing remote parent directory. A known missing parent or a parent that is a
 file fails before upload with `failureStage="remote_prepare"` and `REMOTE_PARENT_NOT_FOUND` or
 `REMOTE_PARENT_NOT_DIRECTORY`; use `ssh_mkdir` for a missing parent. Directory sync retains its recursive creation
@@ -878,7 +918,23 @@ recursive sync, at most once per second while transfer bytes advance. `progress`
 sequence; `message` reports the current file's bytes and percentage, with its total when known. Calls without a
 token keep the same transfer result. Cancellation stops later notifications. Notification errors produce a warning,
 with `progressWarning` when available, while the transfer retains its own outcome. The operation deadline and the
-client's absolute request deadline remain separate from progress-driven idle-timeout resets.
+client's absolute request deadline remain separate from progress-driven idle-timeout resets. Rsync progress lines
+are omitted from the final `output`, which retains itemization and statistics within its output budget. The latest
+parsed update is available as `lastProgress`.
+
+For long transfers, set `ssh_sync(..., background=true)` to receive an `operationId` before the transfer. Use
+`ssh_operation_status` for the current state and `lastProgress`, then read the sync result as JSON in `stdout`
+through `ssh_operation_read`. If the sync stopped before it started, check the status for `error`. The result has a
+1 MiB storage limit; check `stdoutTruncated` before parsing. Finished
+records expire after one hour. Use `ssh_operation_cancel` to request a stop, then check the final status. Cancellation
+or alias disconnection before dispatch, including while queued or reading the deletion baseline, ends the task as
+`cancelled`. A baseline timeout ends it as
+`failed` with `timedOut=true`; other baseline errors report `failed` with the cause. If a requested check is
+cancelled after transfer, the task ends as `cancelled` and the result keeps `transferSuccess=true` and the
+completed file and byte counts. Sync uses the same
+connection for transfer and verification. If the alias is rebound, an unfinished check reports the connection change
+and keeps any confirmed transfer result. If the transfer result is `unknown`, check for writes, directory creation,
+or deletions already sent. Only one background sync can be active on an alias at a time.
 
 For a regular file, `verify.sha256`, `verify.owner`, `verify.mode`, and Windows `verify.aclSddl` apply to the actual
 transferred file in either direction. The result uses `kind="single_file"` and includes the file digest, not a
@@ -913,15 +969,34 @@ single-file sync; directory, download, or dry-run requests using these scalar fi
 Use `verify.owner` and `verify.mode` for files and directory manifests. Verification does not run
 `chown` or `chmod`. New SFTP directories use destination-side default permissions, and new SFTP downloads use `0600`;
 replacing an existing local regular file preserves its `rwx` bits. These permissions can differ from the source even
-when content and owner match, so a requested mode check can fail after a completed transfer.
+when content and owner match, so a requested mode check can fail after a completed transfer. Rsync preserves
+source owner and group by default where the receiving account has permission. Set `preserveOwnerGroup=false` to
+use destination-side ownership rules; this does not assign an owner or change how `verify.owner` compares metadata.
 
-For ssh2 sessions, rsync is selected for a direct connection with a validated key path or usable SSH agent. Password,
-inline-key, and jump-host sessions use SFTP because their route or credentials cannot be passed safely to a separate
-OpenSSH process. OpenSSH master sessions bypass this credential selection and do not fall back to SFTP.
-`preflightTimeout`, `connectTimeout`, and `operationTimeout` independently bound capability probing, rsync SSH setup,
-and the overall transfer; their defaults are 10 seconds, 30 seconds, and 10 minutes. When the session is not eligible
-for rsync, the response returns `rsyncProbe.status="skipped"` with the route decision reason instead of omitting the
-probe. The sync deadline also covers parent metadata probes, SFTP acquisition, per-file transfer, and verification;
+For direct ssh2 sessions with a validated key path or usable SSH agent, rsync uses the live connection’s peer address
+and verified host key. OpenSSH uses a private configuration for that identity and skips the local SSH configuration.
+If the tool cannot establish the same endpoint, it uses SFTP on the current session and reports
+`rsync_session_identity_unavailable`. Password, inline-key, and jump-host sessions use SFTP. OpenSSH master sessions
+reuse their existing connection without SFTP fallback. On a Windows client, the key path ACL check runs only when
+the route and `rsyncProfile` permit rsync.
+
+`preflightTimeout` gives the local and remote capability checks one 10-second budget by default. This includes the
+connection needed for a second Windows rsync probe. An exhausted budget reports `phaseStatus.capabilityPreflight="failed"`;
+an ineligible session reports `rsyncProbe.status="skipped"`. If that connection times out, `fallbackReason` is
+`rsync_connect_timeout`, and any SFTP fallback uses the original session and remaining operation time. If the
+filename check for a Windows directory upload times out, sync stops before any transfer and reports
+`failureStage="preflight"`, `timedOut=true`, `timeout`, and the elapsed `phaseDurations.capabilityPreflight`.
+If a local or remote rsync capability check times out on an OpenSSH master session, sync stops before any transfer and
+reports `failureStage="preflight"`, `timedOut=true`, `timeout`, and `phaseDurations.capabilityPreflight`.
+A Windows SFTP directory download that times out reading source metadata, opening the root channel, or checking
+filenames before dispatch reports `operationStatus="failed"` and `failureStage="preflight"`.
+
+`phaseDurations` reports each measured stage in milliseconds. `capabilityPreflight` includes the local and remote
+checks. The Windows path includes both the connection check and the second rsync probe in that duration; `connect`
+also reports the connection check on its own.
+`operation` measures the selected transfer or preview. `postTransferMetadata` measures the size, permissions, and
+other metadata reads after a single-file SFTP transfer. `verification` measures the checks requested by the caller.
+`connectTimeout` and `operationTimeout` default to 30 seconds and 10 minutes, respectively. The sync deadline also covers parent metadata probes, SFTP acquisition, per-file transfer, and verification;
 parent probes outside sync retain their 10-second default. Canceling or exhausting the deadline blocks subsequent
 OPEN,
 MKDIR, and rename requests. Requests already sent can remain `unknown`. Local and remote directory traversal, content
@@ -929,7 +1004,9 @@ hashing, deletion baselines and post-transfer ACL checks share that absolute dea
 owned
 hash streams and stops later checks, while preserving completed file and byte counters and `transferSuccess` ; the
 result
-has `success=false` and a timed-out verification outcome.
+has `success=false` and a timed-out verification outcome. Use `phaseStatus.operation` to check transfer completion,
+`phaseStatus.verification` and `phaseDurations.verification` for the requested checks, and `verification.failureStage`
+to distinguish a timeout from cancellation. The verification phase uses the remaining `operationTimeout`.
 
 `bandwidthLimitKiBps` optionally limits aggregate transfer payload to KiB/s (1 KiB = 1024 bytes), for rsync and
 SFTP, in either direction. Omit it for the existing unrestricted speed. Concurrent and recursive SFTP file
@@ -937,36 +1014,48 @@ transfers share one limit; metadata and explicitly requested verification reads 
 `ssh_sync(..., bandwidthLimitKiBps=1024)` requests 1 MiB/s.
 
 Canceling a running rsync request terminates and waits for its own local process group, retaining reported
-itemization/deletion counts and `lastProgress`. The result is `cancelled=true`, `operationStatus="unknown"`: remote
-writes or deletions already dispatched require inspection. The alias, other requests, and the reused OpenSSH master
-remain available.
+itemization/deletion counts and `lastProgress`. If no exit result is confirmed, the response reports `cancelled=true`
+and `operationStatus="unknown"`; check any remote writes or deletions already dispatched. If rsync already exited
+with code 0, the transfer stays `completed` even if cancellation stops collection of the remaining output and sets
+`outputTruncated=true`. The alias, other requests, and the reused OpenSSH master remain available. A process that never started reports
+`operationStatus="failed"` before transfer dispatch.
+For background sync, the stored JSON body's `status` matches the status query. `operationStatus` separately describes
+whether the transfer itself completed, so a later verification failure can preserve a completed transfer.
 
 Directory `checks` uses `null` for unrequested checks, `true` for an executed match, and `false` for a mismatch.
 Top-level `verificationStatus` distinguishes unrequested, skipped, matched, mismatched, and error outcomes.
 Explicit single-file SHA-256 verification reads each endpoint once and shares its digest with
 `transportVerification`; byte limits and metadata stability checks still apply.
 
+Use `ssh_write_file(..., mode="0600")` to create a new regular file with explicit POSIX permissions. Accepted values
+are octal strings from `0000` through `0777` (a leading zero is optional). The tool rejects existing targets and
+`append=true` when `mode` is set. It checks the mode on the opened file before sending content. If the server applies
+a different mode or permissions cannot be read, the response reports failure and an acknowledged empty file may
+remain. On success, the response includes the verified `mode` and `permissions`. Omit `mode` to keep the existing
+write and append behavior. Windows uses its own ACLs and rejects this option.
+
 `ssh_mkdir` uses the SFTP login identity, independently of command `runAs`. Its response includes `loginUser`,
 `runAs`, `creationIdentity="sftp_login"`, and actual numeric `owner`, `group`, `mode`, and `permissions`. Directory
-access follows those returned permissions; the tool preserves ownership and permission policy. Once creation is
-acknowledged, a later metadata read failure returns `success=true`, `operationStatus="completed"`, `retryable=false`,
-and `metadataStatus="unavailable"`. `metadataError` contains the metadata failure in the existing error format,
-including any timeout details; unavailable `owner`, `group`, `mode`, and `permissions` are omitted. Use `ssh_file_info`
-to read metadata again. Directory creation failures retain their original error response.
+access follows those returned permissions. Host cancellation stops further directory creation and metadata requests;
+directories already created remain. Once creation is acknowledged, cancellation or a failed metadata read returns
+`success=true`, `operationStatus="completed"`, `retryable=false`, and `metadataStatus="unavailable"` when metadata
+is missing. `metadataError` contains the cause, including any timeout details. Use `ssh_file_info` to read the
+omitted `owner`, `group`, `mode`, and `permissions`. If an MKDIR request is sent without a confirmed outcome, the response reports
+`operationStatus="unknown"`, `failureStage="mkdir"`, and the affected `mkdirPath`. Check that path before repeating
+creation. A directory sync in this state still reports files and bytes already transferred.
 
 Directory root digests sort paths by their UTF-8 bytes, independent of enumeration order or locale. Case-distinct and
 Unicode NFC/NFD-distinct names remain separate entries; file names are not normalized.
 
-Rsync mode sets `StrictHostKeyChecking=accept-new` ; SFTP uses the established ssh2 connection's known_hosts policy.
-For
-the full OpenSSH host-certificate and configuration policy, reuse an existing OpenSSH master. SFTP does not support
+For the full OpenSSH host-certificate and configuration policy, reuse an existing OpenSSH master. SFTP does not support
 `delete=true`; such a request fails explicitly instead of claiming deletion. Rsync statistics count complete itemized
 lines from the entire stdout stream in both directions, independently of the bounded output preview; `outputTruncated`
 indicates an omitted preview suffix.
 
-When symlinks are skipped, verification describes the incomplete tree. For downloads, exclude those links and repeat
-the
-sync and verification; `followSymlinks` only controls uploads. Directory transfer failures retain known successful
+Downloads of an explicitly named symbolic link use its file or directory target. A directory download skips links
+inside the directory, even when the source directory is itself a link. If those entries make verification incomplete,
+exclude them and repeat the sync and verification. `followSymlinks` controls uploads only.
+Directory transfer failures retain known successful
 file/byte counts and failure counters. Single-file transfers register their file and byte counts as soon as upload
 finishes or an atomic download is published, before hash verification. A verification timeout retains those counts and
 reports verification as `unknown`; completed bytes do not establish a hash match. A timeout can leave remote state
@@ -984,9 +1073,10 @@ check uses the target directory's native case flag and ordinal comparison, prese
 an
 error when native name semantics cannot be queried.
 
-`ssh_upload(timeout=...)` applies that timeout to each metadata, digest, transfer, verification, rename, and cleanup
-operation. A cleanup failure is reported separately. Tracked output ending with an incomplete UTF-8 character returns
-an
+`ssh_upload(timeout=...)` applies that timeout to each metadata, digest, transfer, verification, and rename operation.
+Temporary file cleanup uses a separate deadline and runs only for a confirmed temporary file on the same session.
+Cleanup started after cancellation has at most 30 seconds. An unconfirmed OPEN or rename is left for inspection;
+cleanup failures are reported separately. Tracked output ending with an incomplete UTF-8 character returns an
 explicit encoding error once the operation is terminal; pending partial characters can still complete while running.
 
 ### Persistent PTY Sessions (top, tmux, etc.)

@@ -10,6 +10,8 @@ import type { CommandChannel, OpenSshMasterInfo, SSHConnectionConfig } from './t
 const CONFIG_OUTPUT_LIMIT = 512 * 1024
 const CONTROL_OUTPUT_LIMIT = 16 * 1024
 
+type RegisterProcess = (child: ChildProcess, stop: () => void) => void
+
 export class OpenSshError extends Error {
     constructor(
         message: string,
@@ -29,7 +31,7 @@ async function captureSsh(
     timeout: number,
     maxBytes: number,
     signal?: AbortSignal,
-    track?: (child: ChildProcess, processGroup: boolean) => void
+    registerProcess?: RegisterProcess
 ): Promise<{ stdout: string; stderr: string; status: number | null }> {
     signal?.throwIfAborted()
     return new Promise((resolve, reject) => {
@@ -38,7 +40,6 @@ async function captureSsh(
             windowsHide: true,
             detached: true,
         })
-        track?.(child, true)
         const stdout: Buffer[] = []
         const stderr: Buffer[] = []
         let bytes = 0
@@ -124,6 +125,7 @@ async function captureSsh(
         child.stderr.on('data', collect(stderr))
         child.once('error', (error) => stop(error))
         child.once('close', (status) => finish(failure, status))
+        registerProcess?.(child, () => stop(new Error('SSH server is shutting down')))
     })
 }
 
@@ -137,7 +139,8 @@ export async function resolveOpenSshConfig(
         controlPath?: string
         readyTimeout?: number
     },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    registerProcess?: RegisterProcess
 ): Promise<{ host: string; username: string; port: number; controlPath: string }> {
     if (process.platform === 'win32') {
         throw new OpenSshError('The OpenSSH master backend requires a local POSIX platform', {
@@ -170,7 +173,7 @@ export async function resolveOpenSshConfig(
         args.push('-S', path.resolve(expandTilde(input.controlPath)))
     }
     args.push('--', destination)
-    const result = await captureSsh(args, input.readyTimeout ?? 30_000, CONFIG_OUTPUT_LIMIT, signal)
+    const result = await captureSsh(args, input.readyTimeout ?? 30_000, CONFIG_OUTPUT_LIMIT, signal, registerProcess)
     if (result.status !== 0) {
         invalidConfig(`OpenSSH configuration could not be resolved: ${result.stderr.trim()}`)
     }
@@ -331,13 +334,18 @@ export class OpenSshConnection {
     private constructor(
         readonly config: SSHConnectionConfig,
         socket: fs.Stats,
-        pid: number
+        pid: number,
+        private readonly registerProcess?: RegisterProcess
     ) {
         this.socketIdentity = `${socket.dev}:${socket.ino}`
         this.info = { backend: 'openssh', masterReused: true, identityStatus: 'master_trusted', masterPid: pid }
     }
 
-    static async connect(config: SSHConnectionConfig, signal?: AbortSignal): Promise<OpenSshConnection> {
+    static async connect(
+        config: SSHConnectionConfig,
+        signal?: AbortSignal,
+        registerProcess?: RegisterProcess
+    ): Promise<OpenSshConnection> {
         if (
             process.platform === 'win32' ||
             config.remotePlatform === 'windows' ||
@@ -361,7 +369,8 @@ export class OpenSshConnection {
             [...args.slice(0, -1), '-O', 'check', config.host],
             timeout,
             CONTROL_OUTPUT_LIMIT,
-            signal
+            signal,
+            registerProcess
         )
         const pid = Number(/Master running \(pid=(?<pid>\d+)\)/.exec(checked.stderr)?.groups?.pid)
         if (checked.status !== 0 || !Number.isSafeInteger(pid) || pid <= 0) {
@@ -371,7 +380,7 @@ export class OpenSshConnection {
                 retryable: false,
             })
         }
-        const connection = new OpenSshConnection(config, socket, pid)
+        const connection = new OpenSshConnection(config, socket, pid, registerProcess)
         const abort = () => connection.close()
         signal?.addEventListener('abort', abort, { once: true })
         try {
@@ -386,7 +395,7 @@ export class OpenSshConnection {
                 timeout,
                 CONTROL_OUTPUT_LIMIT,
                 signal,
-                connection.trackProcess
+                registerProcess
             )
             const start = observed.stdout.lastIndexOf(`${marker}\n`)
             const lines = observed.stdout.slice(start + marker.length + 1).split('\n')
@@ -506,7 +515,15 @@ export class OpenSshConnection {
     }
 
     open(command: string, withInput: boolean = false): CommandChannel & { ready: Promise<void> } {
-        return new OpenSshChannel(this.arguments(), command, this.trackProcess, withInput)
+        return new OpenSshChannel(
+            this.arguments(),
+            command,
+            (child) => {
+                this.trackProcess(child)
+                this.registerProcess?.(child, () => child.kill('SIGKILL'))
+            },
+            withInput
+        )
     }
 
     consume(command: string, consume: (chunk: Buffer) => void, timeout: number, signal?: AbortSignal): Promise<void> {
@@ -637,10 +654,12 @@ export class OpenSshConnection {
         algorithm: 'md5' | 'sha256',
         timeout: number,
         maxBytes?: number,
-        expectedSize?: number
+        expectedSize?: number,
+        signal?: AbortSignal
     ): Promise<string> {
         const deadline = Date.now() + timeout
         const remaining = (): number => {
+            signal?.throwIfAborted()
             const value = deadline - Date.now()
             if (value <= 0) {
                 throw new OpenSshError('OpenSSH file verification exhausted its timeout', {
@@ -652,7 +671,7 @@ export class OpenSshConnection {
             }
             return value
         }
-        const before = await this.stat(remotePath, remaining())
+        const before = await this.stat(remotePath, remaining(), true, signal)
         if ((before.mode & 0o170000) !== 0o100000) {
             throw new Error('File hashing requires a regular remote file')
         }
@@ -673,9 +692,10 @@ export class OpenSshConnection {
                 }
                 hash.update(chunk)
             },
-            remaining()
+            remaining(),
+            signal
         )
-        const after = await this.stat(remotePath, remaining())
+        const after = await this.stat(remotePath, remaining(), true, signal)
         if (size !== before.size || before.stamp !== after.stamp) {
             throw new Error('Remote file changed during verification')
         }

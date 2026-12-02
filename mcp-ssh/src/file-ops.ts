@@ -14,6 +14,7 @@ import { SFTPWrapper, Stats } from 'ssh2'
 import { Transform } from 'stream'
 import { matchesDirectoryExclude } from './directory-verification.js'
 import { extractFileMode, FILE_CREATE_MODE_MASK, formatFileMode, formatFilePermissions } from './file-mode.js'
+import { assertPosixKnownHostsIntegrity } from './known-hosts.js'
 import type { OpenSshConnection } from './openssh.js'
 import { OpenSshError } from './openssh.js'
 import {
@@ -25,8 +26,10 @@ import {
     remoteShellPath,
     windowsCaseSemanticsScript,
 } from './remote-platform.js'
-import { sessionManager } from './session-manager.js'
+import { SessionChangedError, sessionManager } from './session-manager.js'
 import {
+    DEFAULT_SFTP_OPERATION_TIMEOUT_MS,
+    isConfirmedSftpStatusError,
     sftpOperationOutcome,
     SftpOperationTimeoutError,
     SftpWriteState,
@@ -35,7 +38,7 @@ import {
 import { escapeShellArg, expandTilde } from './tools/utils.js'
 import { ExternalTransferCapability, FileInfo, TransferProgress } from './types.js'
 import { ensureUtf8Boundary, isUtf8ContinuationByte } from './utf8.js'
-import { checkWindowsAcl, getWindowsPowerShellEnv, windowsAclScript } from './windows-acl.js'
+import { getWindowsPowerShellEnv, windowsAclScript, windowsKnownHostsIntegrityScript } from './windows-acl.js'
 
 // 文件类型 mode 常量
 const S_IFMT = 0o170000 // 文件类型位掩码
@@ -69,12 +72,15 @@ type RsyncGeneration = {
 
 type LocalProcessResult = {
     status: number | null
+    spawned: boolean
     stdout: string
     stderr: string
     error?: Error
     timedOut?: boolean
     cancelled?: boolean
+    sessionChanged?: boolean
     stdoutTruncated?: boolean
+    completedBeforeStop?: boolean
 }
 
 function appendLimitedOutput(current: string, chunk: string): string {
@@ -91,7 +97,8 @@ function runLocalProcess(
     env?: NodeJS.ProcessEnv,
     connection?: OpenSshConnection,
     onStdout?: (chunk: string, final?: boolean) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    { killTree = true, input, onSpawn }: { killTree?: boolean; input?: string; onSpawn?: () => void } = {}
 ): Promise<LocalProcessResult> {
     return new Promise((resolve) => {
         let stdout = ''
@@ -101,11 +108,15 @@ function runLocalProcess(
         let settled = false
         let timedOut = false
         let cancelled = false
+        let sessionChanged = false
+        let spawned = false
+        let completedBeforeStop = false
+        let processError: Error | undefined
         throwIfAborted(signal)
         let killTimer: NodeJS.Timeout | undefined
         connection?.assertCurrent()
         const child = spawn(command, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
             env: env ?? process.env,
             windowsHide: true,
             detached: process.platform !== 'win32',
@@ -120,6 +131,16 @@ function runLocalProcess(
                         console.error('Local process cleanup failed:', error)
                     }
                 }
+            } else if (killTree && process.platform === 'win32' && child.pid && child.exitCode === null) {
+                const result = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+                    timeout: 1000,
+                    windowsHide: true,
+                    stdio: 'ignore',
+                })
+                if (result.error || result.status !== 0) {
+                    console.error('Local process tree cleanup failed:', result.error ?? result.status)
+                    child.kill('SIGKILL')
+                }
             } else {
                 child.kill(signal)
             }
@@ -128,44 +149,71 @@ function runLocalProcess(
             if (settled || killTimer) {
                 return
             }
+            completedBeforeStop = child.exitCode === 0
             kill('SIGTERM')
-            killTimer = setTimeout(() => kill('SIGKILL'), 5000)
+            if (!settled) {
+                if (completedBeforeStop) {
+                    // A successful exit can precede the closure of inherited output pipes.
+                    stdoutTruncated ||= !child.stdout!.readableEnded
+                    child.stdout!.destroy()
+                    child.stderr!.destroy()
+                }
+                killTimer = setTimeout(() => kill('SIGKILL'), 5000)
+            }
         }
         const onAbort = (): void => {
-            cancelled = true
-            timedOut ||= signal?.reason instanceof SftpOperationTimeoutError
+            if (settled || killTimer) {
+                return
+            }
+            if (signal?.reason instanceof SessionChangedError) {
+                sessionChanged = child.exitCode !== 0
+            } else {
+                timedOut ||= signal?.reason instanceof SftpOperationTimeoutError
+                cancelled ||= !timedOut
+            }
             stop()
         }
         const timer = setTimeout(() => {
-            timedOut = true
-            stop()
+            if (!settled && !killTimer) {
+                timedOut = true
+                stop()
+            }
         }, timeout)
+        sessionManager.trackLocalResource(child, () => {
+            if (!settled && !killTimer) {
+                cancelled = true
+                stop()
+            }
+        })
         signal?.addEventListener('abort', onAbort, { once: true })
         if (signal?.aborted) {
             onAbort()
         }
-        child.stdout.on('data', (chunk: Buffer) => {
-            const text = stdoutDecoder.write(chunk)
-            onStdout?.(text)
-            stdoutTruncated ||= stdout.length + text.length > LOCAL_PROCESS_OUTPUT_LIMIT
-            stdout = appendLimitedOutput(stdout, text)
-        })
-        child.stderr.on('data', (chunk: Buffer) => {
+        const consumeStdout = (text: string, final = false): void => {
+            if (onStdout) {
+                onStdout(text, final)
+            } else {
+                stdoutTruncated ||= stdout.length + text.length > LOCAL_PROCESS_OUTPUT_LIMIT
+                stdout = appendLimitedOutput(stdout, text)
+            }
+        }
+        child.stdout!.on('data', (chunk: Buffer) => consumeStdout(stdoutDecoder.write(chunk)))
+        child.stderr!.on('data', (chunk: Buffer) => {
             stderr = appendLimitedOutput(stderr, chunk.toString('utf-8'))
         })
         child.on('error', (error) => {
-            if (settled) {
-                return
-            }
-            settled = true
-            clearTimeout(timer)
-            signal?.removeEventListener('abort', onAbort)
-            if (killTimer) {
-                clearTimeout(killTimer)
-            }
-            onStdout?.(stdoutDecoder.end(), true)
-            resolve({ status: null, stdout, stderr, error, timedOut, cancelled, stdoutTruncated })
+            processError ??= error
         })
+        child.once('spawn', () => {
+            spawned = true
+            onSpawn?.()
+        })
+        if (input !== undefined) {
+            child.stdin!.on('error', (error) => {
+                processError ??= error
+            })
+            child.stdin!.end(input)
+        }
         child.on('close', (status) => {
             if (settled) {
                 return
@@ -176,13 +224,56 @@ function runLocalProcess(
             if (killTimer) {
                 clearTimeout(killTimer)
             }
-            const tail = stdoutDecoder.end()
-            onStdout?.(tail, true)
-            stdoutTruncated ||= stdout.length + tail.length > LOCAL_PROCESS_OUTPUT_LIMIT
-            stdout = appendLimitedOutput(stdout, tail)
-            resolve({ status, stdout, stderr, timedOut, cancelled, stdoutTruncated })
+            consumeStdout(stdoutDecoder.end(), true)
+            resolve({
+                status,
+                spawned,
+                stdout,
+                stderr,
+                error: processError,
+                timedOut,
+                cancelled,
+                sessionChanged,
+                stdoutTruncated,
+                completedBeforeStop,
+            })
         })
     })
+}
+
+export async function checkRsyncWindowsKeyAcl(
+    keyPath: string,
+    deadline?: number,
+    signal?: AbortSignal
+): Promise<boolean | 'timeout'> {
+    throwIfAborted(signal)
+    const timeout = Math.min(10_000, deadline === undefined ? Infinity : deadline - Date.now())
+    if (timeout <= 0) {
+        return 'timeout'
+    }
+    const encoded = encodedPowershell(windowsAclScript(keyPath, false)).split(' ').at(-1)!
+    const result = await runLocalProcess(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        timeout,
+        getWindowsPowerShellEnv(),
+        undefined,
+        undefined,
+        signal,
+        { killTree: false }
+    )
+    throwIfAborted(signal)
+    if (result.timedOut || (deadline !== undefined && Date.now() >= deadline)) {
+        return 'timeout'
+    }
+    return (
+        !result.error &&
+        !result.cancelled &&
+        result.status === 0 &&
+        Buffer.byteLength(result.stdout) <= 16_384 &&
+        Buffer.byteLength(result.stderr) <= 16_384 &&
+        result.stdout.trim() === 'usable'
+    )
 }
 
 function getRsyncGeneration(alias: string): RsyncGeneration {
@@ -232,10 +323,33 @@ const SFTP_SYNC_MAX_DIRECTORIES = positiveIntegerEnv('SSH_MCP_SFTP_MAX_DIRECTORI
 const SFTP_SYNC_MAX_DEPTH = positiveIntegerEnv('SSH_MCP_SFTP_MAX_DEPTH', 64)
 const SFTP_SYNC_MAX_BYTES = positiveIntegerEnv('SSH_MCP_SFTP_MAX_BYTES', 10 * 1024 * 1024 * 1024)
 
+class SftpTraversalLimitError extends Error {
+    readonly details: Record<string, unknown>
+
+    constructor(currentPath: string, kind: 'files' | 'bytes') {
+        super(
+            kind === 'files'
+                ? `SFTP sync file count exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_FILES}); ` +
+                      'use dryRun to preview a smaller batch or ask the service administrator about SSH_MCP_SFTP_MAX_FILES'
+                : `SFTP sync byte budget exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_BYTES})`
+        )
+        this.details = {
+            ...(kind === 'files'
+                ? { code: 'SFTP_SYNC_FILE_LIMIT', maxFiles: SFTP_SYNC_MAX_FILES }
+                : { code: 'SFTP_SYNC_BYTE_LIMIT', maxBytes: SFTP_SYNC_MAX_BYTES }),
+            failureStage: 'sftp_traversal',
+            operationStatus: 'failed',
+            retryable: false,
+        }
+    }
+}
+
 type SftpTraversalState = {
+    preview?: { files: { path: string; size: number }[]; pathBytes: number; remoteTargetExists?: boolean }
     files: number
     directories: number
     bytes: number
+    payloadBytes?: number
     activeDirectories?: Set<string>
 }
 
@@ -254,13 +368,13 @@ function assertSftpTraversalBudget(state: SftpTraversalState, depth: number, cur
         throw new Error(`SFTP sync traversal depth exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_DEPTH})`)
     }
     if (state.files > SFTP_SYNC_MAX_FILES) {
-        throw new Error(`SFTP sync file count exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_FILES})`)
+        throw new SftpTraversalLimitError(currentPath, 'files')
     }
     if (state.directories > SFTP_SYNC_MAX_DIRECTORIES) {
         throw new Error(`SFTP sync directory count exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_DIRECTORIES})`)
     }
     if (state.bytes > SFTP_SYNC_MAX_BYTES) {
-        throw new Error(`SFTP sync byte budget exceeded at ${currentPath} (max ${SFTP_SYNC_MAX_BYTES})`)
+        throw new SftpTraversalLimitError(currentPath, 'bytes')
     }
 }
 
@@ -269,10 +383,48 @@ function recordSftpDirectory(state: SftpTraversalState, depth: number, currentPa
     assertSftpTraversalBudget(state, depth, currentPath)
 }
 
-function recordSftpFile(state: SftpTraversalState, size: number, depth: number, currentPath: string): void {
+function recordSftpFile(
+    state: SftpTraversalState,
+    size: number,
+    depth: number,
+    currentPath: string,
+    relativePath: string
+): void {
     state.files++
     state.bytes += size
     assertSftpTraversalBudget(state, depth, currentPath)
+    if (state.preview) {
+        addSftpPreviewFile(state.preview, { path: relativePath, size })
+    }
+}
+
+function limitSftpPayload(
+    state: SftpTraversalState,
+    currentPath: string,
+    throttle?: (bytes: number) => Promise<void>
+): (bytes: number) => Promise<void> {
+    return async (bytes) => {
+        const used = state.payloadBytes ?? 0
+        if (bytes > SFTP_SYNC_MAX_BYTES - used) {
+            throw new SftpTraversalLimitError(currentPath, 'bytes')
+        }
+        // Reserve the chunk before any concurrent stream can read the remaining budget.
+        state.payloadBytes = used + bytes
+        await throttle?.(bytes)
+    }
+}
+
+function addSftpPreviewFile(
+    preview: NonNullable<SftpTraversalState['preview']>,
+    entry: { path: string; size: number }
+): void {
+    if (preview.files.length < 100) {
+        const bytes = Buffer.byteLength(JSON.stringify(entry))
+        if (preview.pathBytes + bytes <= 16_384) {
+            preview.files.push(entry)
+            preview.pathBytes += bytes
+        }
+    }
 }
 
 /**
@@ -304,9 +456,18 @@ async function runWithConcurrency<T>(items: T[], limit: number, worker: (item: T
         )
     }
     const settled = await Promise.allSettled(runners)
-    const failure = settled.find((result) => result.status === 'rejected')
-    if (failure?.status === 'rejected') {
-        throw failure.reason
+    const failures = settled.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    const uncertain = failures
+        .map(({ reason }) => ({ reason, outcome: sftpOperationOutcome(reason) }))
+        .filter(({ outcome }) => outcome.operationStatus === 'unknown' && typeof outcome.remotePath === 'string')
+    if (uncertain.length > 0) {
+        const { reason, outcome } = uncertain[0]
+        throw Object.assign(new Error(reason instanceof Error ? reason.message : String(reason), { cause: reason }), {
+            details: { ...outcome, uncertainWrites: uncertain.map((item) => item.outcome) },
+        })
+    }
+    if (failures.length > 0) {
+        throw failures[0].reason
     }
 }
 
@@ -342,7 +503,7 @@ export function quoteRsyncSshArg(
     if (/[\r\n\0]/.test(text)) {
         throw new Error('rsync SSH argument contains a newline or NUL')
     }
-    return profile === 'posix' ? escapeShellArg(text) : `"${text.replace(/(?<character>[\\"])/g, '\\$1')}"`
+    return profile === 'posix' ? `'${text.replaceAll("'", "''")}'` : `"${text.replace(/(?<character>[\\"])/g, '\\$1')}"`
 }
 
 function configuredAllowDirectories(): { configured: boolean; directories: string[] } {
@@ -507,12 +668,17 @@ function remainingSftpTimeout(deadline?: number, signal?: AbortSignal): number |
     return remaining
 }
 
-async function getSftpWithinDeadline(alias: string, timeout?: number, signal?: AbortSignal): Promise<SFTPWrapper> {
+async function getSftpWithinDeadline(
+    alias: string,
+    timeout?: number,
+    signal?: AbortSignal,
+    forCleanup: boolean = false
+): Promise<SFTPWrapper> {
     throwIfAborted(signal)
     if (timeout !== undefined && timeout <= 0) {
         throw new SftpOperationTimeoutError(timeout)
     }
-    const request = sessionManager.getSftp(alias)
+    const request = sessionManager.getSftp(alias, forCleanup)
     return withSftpOperationTimeout(
         request,
         timeout,
@@ -612,7 +778,14 @@ export async function hashRemoteFileDigest(
     throwIfAborted(signal)
     const connection = sessionManager.getOpenSshConnection(alias)
     if (connection) {
-        return connection.hashFile(remotePath, algorithm, timeout ?? 600_000, limits?.maxBytes, limits?.expectedSize)
+        return connection.hashFile(
+            remotePath,
+            algorithm,
+            timeout ?? 600_000,
+            limits?.maxBytes,
+            limits?.expectedSize,
+            signal
+        )
     }
     const sftp = await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline, signal), signal)
     let transferTimeout: number | undefined
@@ -622,61 +795,64 @@ export async function hashRemoteFileDigest(
         sftp.end()
         throw error
     }
-    return withSftpDeadline<string>(
-        sftp,
-        new Promise((resolve, reject) => {
-            const hash = createHash(algorithm)
-            throwIfAborted(signal)
-            const stream = sftp.createReadStream(remotePath)
-            let settled = false
-            let bytes = 0
-            const finish = (error?: Error): void => {
-                if (settled) {
-                    return
+    let stream: ReturnType<SFTPWrapper['createReadStream']> | undefined
+    try {
+        return await withSftpOperationTimeout<string>(
+            new Promise((resolve, reject) => {
+                const hash = createHash(algorithm)
+                throwIfAborted(signal)
+                const readStream = (stream = sftp.createReadStream(remotePath))
+                let settled = false
+                let bytes = 0
+                const finish = (error?: Error): void => {
+                    if (settled) {
+                        return
+                    }
+                    settled = true
+                    if (error) {
+                        reject(error)
+                    } else {
+                        resolve(hash.digest('hex'))
+                    }
                 }
-                settled = true
-                sftp.end()
-                if (error) {
-                    reject(error)
-                } else {
-                    resolve(hash.digest('hex'))
-                }
-            }
-            stream.on('data', (chunk: Buffer) => {
-                if (settled) {
-                    return
-                }
-                bytes += chunk.length
-                if (limits && (bytes > limits.maxBytes || bytes > limits.expectedSize)) {
-                    stream.destroy()
-                    finish(new Error('Remote file grew or exceeded the verification byte budget'))
-                } else {
-                    hash.update(chunk)
-                }
-            })
-            stream.once('error', finish)
-            stream.once('end', () =>
-                finish(
-                    limits && bytes !== limits.expectedSize
-                        ? new Error('Remote file changed during verification')
-                        : undefined
+                readStream.on('data', (chunk: Buffer) => {
+                    if (settled) {
+                        return
+                    }
+                    bytes += chunk.length
+                    if (limits && (bytes > limits.maxBytes || bytes > limits.expectedSize)) {
+                        readStream.destroy()
+                        finish(new Error('Remote file grew or exceeded the verification byte budget'))
+                    } else {
+                        hash.update(chunk)
+                    }
+                })
+                readStream.once('error', finish)
+                readStream.once('end', () =>
+                    finish(
+                        limits && bytes !== limits.expectedSize
+                            ? new Error('Remote file changed during verification')
+                            : undefined
+                    )
                 )
-            )
-        }),
-        transferTimeout,
-        signal
-    ).catch((error: unknown) => {
+            }),
+            transferTimeout,
+            () => stream?.destroy(),
+            signal
+        )
+    } finally {
         sftp.end()
-        throw error
-    })
+    }
 }
 
 export async function atomicReplaceCapability(
     alias: string,
-    timeout?: number
+    timeout?: number,
+    signal?: AbortSignal
 ): Promise<{ atomicReplaceSupported: boolean; reason?: string }> {
-    const sftp = await getSftpWithinDeadline(alias, timeout)
+    const sftp = await getSftpWithinDeadline(alias, timeout, signal)
     try {
+        throwIfAborted(signal)
         // ssh2 checks this negotiated extension before sending ext_openssh_rename.
         const extensions = (sftp as SFTPWrapper & { _extensions?: Record<string, string> })._extensions
         return extensions?.['posix-rename@openssh.com'] === '1'
@@ -687,80 +863,95 @@ export async function atomicReplaceCapability(
     }
 }
 
-export class RemoteRenameNotStartedError extends Error {
-    constructor(message: string) {
-        super(message)
-        this.name = 'RemoteRenameNotStartedError'
-    }
-}
-
 export async function renameRemoteFile(
     alias: string,
     sourcePath: string,
     targetPath: string,
     replaceExisting: boolean = false,
-    timeout?: number
+    timeout?: number,
+    signal?: AbortSignal
 ): Promise<void> {
     const state = new SftpWriteState(sourcePath)
-    const sftp = await getSftpWithinDeadline(alias, timeout).catch((error: unknown) => {
-        throw new UploadFileError(error instanceof Error ? error.message : String(error), false, {
-            cause: error,
-            details: state.outcome(error),
-        })
-    })
-    const tracked = state.track(sftp)
-    return withSftpDeadline(
-        sftp,
-        new Promise<void>((resolve, reject) => {
+    let sftp: SFTPWrapper | undefined
+    let reply: { error?: Error | null } | undefined
+    try {
+        sftp = await getSftpWithinDeadline(alias, timeout, signal)
+        throwIfAborted(signal)
+        const tracked = state.track(sftp, signal)
+        const request = new Promise<void>((resolve, reject) => {
             const callback = (error?: Error | null): void => {
-                sftp.end()
+                if (!error || isConfirmedSftpStatusError(error)) {
+                    reply = { error }
+                }
                 if (error) {
                     reject(error)
                 } else {
                     resolve()
                 }
             }
-            try {
-                if (replaceExisting) {
-                    tracked.ext_openssh_rename(sourcePath, targetPath, callback)
-                } else {
-                    tracked.rename(sourcePath, targetPath, callback)
-                }
-            } catch (error) {
-                sftp.end()
-                reject(
-                    new RemoteRenameNotStartedError(
-                        'SFTP rename request was not sent: ' +
-                            `${error instanceof Error ? error.message : String(error)}`
-                    )
-                )
+            if (replaceExisting) {
+                tracked.ext_openssh_rename(sourcePath, targetPath, callback)
+            } else {
+                tracked.rename(sourcePath, targetPath, callback)
             }
-        }),
-        timeout
-    ).catch((error: unknown) => {
-        throw new UploadFileError(error instanceof Error ? error.message : String(error), false, {
-            cause: error,
-            details: { ...state.outcome(error), targetPath },
         })
-    })
+        await withSftpDeadline(sftp, request, timeout, signal)
+    } catch (error) {
+        if (reply && !reply.error) {
+            return
+        }
+        const failure = reply?.error ?? error
+        throw new UploadFileError(failure instanceof Error ? failure.message : String(failure), false, {
+            cause: failure,
+            details: { ...state.outcome(failure), failureStage: 'rename', targetPath },
+        })
+    } finally {
+        sftp?.end()
+    }
 }
 
-export async function removeRemoteFile(alias: string, remotePath: string, timeout?: number): Promise<void> {
-    const sftp = await getSftpWithinDeadline(alias, timeout)
-    return withSftpDeadline(
-        sftp,
-        new Promise((resolve, reject) => {
-            sftp.unlink(remotePath, (error) => {
-                sftp.end()
-                if (error && !isSftpMissingError(error)) {
-                    reject(error)
-                } else {
-                    resolve()
-                }
-            })
-        }),
-        timeout
-    )
+export async function removeRemoteFile(
+    alias: string,
+    remotePath: string,
+    timeout?: number,
+    assertCurrent?: () => void
+): Promise<void> {
+    const deadline = Date.now() + (timeout ?? DEFAULT_SFTP_OPERATION_TIMEOUT_MS)
+    assertCurrent?.()
+    const sftp = await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline), undefined, Boolean(assertCurrent))
+    try {
+        assertCurrent?.()
+        const remaining = remainingSftpTimeout(deadline)
+        await withSftpOperationTimeout(
+            new Promise<void>((resolve, reject) => {
+                sftp.unlink(remotePath, (error) => {
+                    if (error && !isSftpMissingError(error)) {
+                        reject(error)
+                    } else {
+                        resolve()
+                    }
+                })
+            }),
+            remaining
+        )
+    } finally {
+        sftp.end()
+    }
+}
+
+export function bindRemoteSession(alias: string): () => void {
+    const generation = getRsyncGeneration(alias)
+    return () => {
+        if (!isCurrentRsyncGeneration(alias, generation)) {
+            throw new Error('SSH session changed before temporary file operation')
+        }
+    }
+}
+
+export function bindRemoteFileCleanup(alias: string, remotePath: string | (() => string)) {
+    const assertCurrent = bindRemoteSession(alias)
+    return (timeout?: number): Promise<void> =>
+        removeRemoteFile(alias, typeof remotePath === 'string' ? remotePath : remotePath(), timeout, assertCurrent)
 }
 
 /**
@@ -864,7 +1055,7 @@ function pipeWithProgress(
             if (closeSftp) {
                 sftp.end()
             }
-            resolve({ success: true, size: totalSize })
+            resolve({ success: true, size: transferred })
         })
 
         if (signal?.aborted) {
@@ -909,7 +1100,8 @@ export async function uploadFile(
     followSymlinks: boolean = false,
     exclusive: boolean = false,
     timeout?: number,
-    throttle?: (bytes: number) => Promise<void>
+    throttle?: (bytes: number) => Promise<void>,
+    onDispatch?: () => void
 ): Promise<{ success: boolean; size: number; createMode: string }> {
     const deadline = timeout === undefined ? undefined : Date.now() + timeout
     throwIfAborted(signal)
@@ -929,7 +1121,7 @@ export async function uploadFile(
         throw new Error('UPLOAD_PATH_IS_NOT_FILE: localPath is not a regular file')
     }
 
-    const state = new SftpWriteState(remotePath)
+    const state = new SftpWriteState(remotePath, onDispatch)
     const sftp =
         sharedSftp ??
         (await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline, signal), signal).catch((error: unknown) => {
@@ -953,8 +1145,8 @@ export async function uploadFile(
 
     const safeCreateMode = (createMode ?? stats.mode) & FILE_CREATE_MODE_MASK
     try {
-        remainingSftpTimeout(deadline, signal)
-        const writeStream = state.track(sftp).createWriteStream(remotePath, {
+        const transferTimeout = remainingSftpTimeout(deadline, signal)
+        const writeStream = state.track(sftp, signal).createWriteStream(remotePath, {
             mode: safeCreateMode,
             flags: exclusive ? 'wx' : 'w',
         })
@@ -973,8 +1165,9 @@ export async function uploadFile(
                 signal,
                 throttle
             ),
-            remainingSftpTimeout(deadline, signal),
-            signal
+            transferTimeout,
+            // 独立通道由流处理取消，保留已经确认的 CLOSE 结果
+            sharedSftp ? signal : undefined
         )
         return { ...result, createMode: formatFileMode(safeCreateMode) }
     } catch (error) {
@@ -1011,7 +1204,8 @@ async function prepareDownloadTransfer(
     temporaryPath: string,
     closeSftpOnFailure: boolean,
     deadline?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDispatch?: () => void
 ): Promise<{
     totalSize: number
     readStream: NodeJS.ReadableStream
@@ -1024,11 +1218,24 @@ async function prepareDownloadTransfer(
         validateLocalPathAgainstAllowList(localDir)
         if (!fs.existsSync(localDir)) {
             fs.mkdirSync(localDir, { recursive: true })
+            onDispatch?.()
         }
         if (process.platform === 'win32') {
             const handle = await fs.promises.open(temporaryPath, 'wx', 0o600)
             await handle.close()
-            if (checkWindowsAcl(temporaryPath, true) !== 'key_path_usable') {
+            const timeout = Math.min(10_000, remainingSftpTimeout(deadline, signal) ?? 10_000)
+            const encoded = encodedPowershell(windowsAclScript(temporaryPath, true)).split(' ').at(-1)!
+            const acl = await runLocalProcess(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                timeout,
+                getWindowsPowerShellEnv(),
+                undefined,
+                undefined,
+                signal
+            )
+            remainingSftpTimeout(deadline, signal)
+            if (acl.error || acl.status !== 0 || acl.stdout.trim() !== 'usable') {
                 // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
                 throw new Error(
                     'privacy_not_enforced_on_windows: temporary download file ACL could not ' + 'be verified'
@@ -1037,6 +1244,7 @@ async function prepareDownloadTransfer(
         }
         remainingSftpTimeout(deadline, signal)
         readStream = sftp.createReadStream(remotePath)
+        onDispatch?.()
         return {
             totalSize,
             readStream,
@@ -1069,7 +1277,8 @@ export async function downloadFile(
     sharedSftp?: SFTPWrapper,
     signal?: AbortSignal,
     timeout?: number,
-    throttle?: (bytes: number) => Promise<void>
+    throttle?: (bytes: number) => Promise<void>,
+    onDispatch?: () => void
 ): Promise<{ success: boolean; size: number; atomic: true }> {
     const deadline = timeout === undefined ? undefined : Date.now() + timeout
     throwIfAborted(signal)
@@ -1092,7 +1301,8 @@ export async function downloadFile(
             temporaryPath,
             !sharedSftp,
             deadline,
-            signal
+            signal,
+            onDispatch
         )
         // noinspection JSUnusedAssignment -- read by the failure cleanup path
         localWriteStream = writeStream
@@ -1485,6 +1695,15 @@ async function readLineRange(
     }
 }
 
+function reportReadTimeout(failureStage: 'sftp_acquisition' | 'stat' | 'read') {
+    return (error: unknown): never => {
+        if (error instanceof SftpOperationTimeoutError) {
+            error.details.failureStage = failureStage
+        }
+        throw error
+    }
+}
+
 /**
  * 读取远程文件内容
  */
@@ -1496,10 +1715,10 @@ export async function readFile(
     const readOptions = normalizeReadFileOptions(options)
     validateReadFileOptions(readOptions)
 
-    const sftp = await getSftpWithinDeadline(alias, readOptions.timeout)
+    const sftp = await getSftpWithinDeadline(alias, readOptions.timeout).catch(reportReadTimeout('sftp_acquisition'))
     let stats: Stats
     try {
-        stats = await sftpStat(sftp, remotePath, readOptions.timeout)
+        stats = await sftpStat(sftp, remotePath, readOptions.timeout).catch(reportReadTimeout('stat'))
     } catch (error) {
         sftp.end()
         throw error
@@ -1524,7 +1743,7 @@ export async function readFile(
             readOptions.encoding ?? 'auto',
             readOptions.binary === true,
             readOptions.timeout
-        )
+        ).catch(reportReadTimeout('read'))
     }
 
     if (actualSize === 0) {
@@ -1567,7 +1786,7 @@ export async function readFile(
                     stream.once('end', () => resolve(Buffer.concat(chunks)))
                 }),
                 readOptions.timeout
-            )
+            ).catch(reportReadTimeout('read'))
             encoding = detectReadEncoding(first, 'auto')
         } catch (error) {
             sftp.end()
@@ -1576,7 +1795,7 @@ export async function readFile(
     }
     return withSftpDeadline(
         sftp,
-        new Promise((resolve, reject) => {
+        new Promise<ReadFileResult>((resolve, reject) => {
             const chunks: Buffer[] = []
             let settled = false
             const finish = (error?: Error): void => {
@@ -1675,7 +1894,7 @@ export async function readFile(
             readStream.once('error', (error: Error) => finish(error))
         }),
         readOptions.timeout
-    )
+    ).catch(reportReadTimeout('read'))
 }
 
 export async function createEmptyRemoteFile(
@@ -1718,17 +1937,20 @@ export async function prepareWindowsRemotePrivateFile(
     signal?: AbortSignal
 ): Promise<void> {
     const deadline = timeout === undefined ? undefined : Date.now() + timeout
+    const assertCurrent = bindRemoteSession(alias)
+    const cleanup = bindRemoteFileCleanup(alias, remotePath)
     let created = false
     try {
         await createEmptyRemoteFile(alias, remotePath, remainingSftpTimeout(deadline, signal), signal)
         created = true
-        throwIfAborted(signal)
-        const acl = await sessionManager.exec(alias, encodedPowershell(windowsAclScript(shellPath, true)), {
+        assertCurrent()
+        const acl = await sessionManager.execWindowsControl(alias, windowsAclScript(shellPath, true), {
             timeout: remainingSftpTimeout(deadline, signal),
             signal,
-            useLoginUser: true,
             maxOutputSize: 4096,
         })
+        throwIfAborted(signal)
+        assertCurrent()
         if (!acl.success || acl.stdout.trim() !== 'usable') {
             // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
             throw new Error('privacy_not_enforced_on_windows: remote temporary file ACL was not verified')
@@ -1738,12 +1960,16 @@ export async function prepareWindowsRemotePrivateFile(
             throw error
         }
         try {
-            await removeRemoteFile(alias, remotePath, Math.min(timeout ?? 30_000, 30_000))
+            await cleanup(Math.min(timeout ?? 30_000, 30_000))
         } catch (cleanupError) {
-            throw new AggregateError(
-                [error, cleanupError],
-                'privacy_not_enforced_on_windows: remote ACL check and cleanup failed',
-                { cause: cleanupError }
+            throw Object.assign(
+                new AggregateError(
+                    [error, cleanupError],
+                    'privacy_not_enforced_on_windows: temporary file preparation failed and cleanup failed: ' +
+                        `${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+                    { cause: cleanupError }
+                ),
+                { details: { operationStatus: 'failed', retryable: false, ...sftpOperationOutcome(error) } }
             )
         }
         throw error
@@ -1759,9 +1985,20 @@ export async function writeFile(
     content: string,
     append: boolean = false,
     timeout?: number,
-    signal?: AbortSignal
-): Promise<{ success: boolean; size: number }> {
+    signal?: AbortSignal,
+    mode?: number
+): Promise<{ success: boolean; size: number; mode?: number; permissions?: string }> {
+    if (mode !== undefined) {
+        if (!Number.isInteger(mode) || mode < 0 || mode > FILE_CREATE_MODE_MASK || append) {
+            throw new Error('mode must be between 0000 and 0777 and requires a new file (append=false)')
+        }
+        if (sessionManager.getRemotePlatform(alias) === 'windows') {
+            throw new Error('mode requires a POSIX remote platform')
+        }
+    }
     const state = new SftpWriteState(remotePath)
+    const deadline = mode === undefined || timeout === undefined ? undefined : Date.now() + timeout
+    const remaining = (): number | undefined => remainingSftpTimeout(deadline, signal) ?? timeout
     const sftp = await getSftpWithinDeadline(alias, timeout, signal).catch((error: unknown) => {
         throw new UploadFileError(error instanceof Error ? error.message : String(error), false, {
             cause: error,
@@ -1770,10 +2007,40 @@ export async function writeFile(
     })
     const contentBuffer = Buffer.from(content, 'utf-8')
     let writeStream: ReturnType<SFTPWrapper['createWriteStream']> | undefined
+    let actualMode: number | undefined
+    let permissions: string | undefined
     try {
-        throwIfAborted(signal)
-        writeStream = state.track(sftp, signal).createWriteStream(remotePath, { flags: append ? 'a' : 'w' })
-        return await withSftpDeadline(
+        const tracked = state.track(sftp, signal)
+        let handle: Buffer | undefined
+        if (mode !== undefined) {
+            const openTimeout = remaining()
+            handle = await withSftpDeadline(
+                sftp,
+                new Promise<Buffer>((resolve, reject) => {
+                    tracked.open(remotePath, 'wx', mode, (error, handle) => (error ? reject(error) : resolve(handle)))
+                }),
+                openTimeout,
+                signal
+            )
+            const statTimeout = remaining()
+            const stats = await withSftpDeadline(
+                sftp,
+                new Promise<Stats>((resolve, reject) => {
+                    sftp.fstat(handle!, (error, stats) => (error ? reject(error) : resolve(stats)))
+                }),
+                statTimeout,
+                signal
+            )
+            actualMode = extractFileMode(stats.mode)
+            permissions = formatFilePermissions(stats.mode)
+            if ((stats.mode & S_IFMT) !== S_IFREG || actualMode !== mode) {
+                throw new Error('New file mode does not match the request; no content was sent')
+            }
+        }
+        const writeTimeout = remaining()
+        // Reuse the verified handle so ssh2 does not reopen the path or apply a path-based chmod.
+        writeStream = tracked.createWriteStream(remotePath, handle ? { handle } : { flags: append ? 'a' : 'w' })
+        const result = await withSftpDeadline(
             sftp,
             pipeWithProgress(
                 Readable.from([contentBuffer]),
@@ -1784,16 +2051,23 @@ export async function writeFile(
                 true,
                 signal
             ),
-            timeout,
+            writeTimeout,
             signal
         )
+        return mode === undefined ? result : { ...result, mode: actualMode, permissions }
     } catch (error) {
         if (!writeStream) {
             sftp.end()
         }
+        const modeVerificationFailed = mode !== undefined && state.remoteCreated && !writeStream
         throw new UploadFileError(error instanceof Error ? error.message : String(error), state.remoteCreated, {
             cause: error,
-            details: state.outcome(error),
+            details: {
+                ...state.outcome(error),
+                ...(modeVerificationFailed
+                    ? { failureStage: 'mode_verification', remoteCreated: true, expectedMode: mode, mode: actualMode }
+                    : {}),
+            },
         })
     }
 }
@@ -1926,22 +2200,73 @@ export async function getFileInfo(
     }
 }
 
-function sftpMkdir(sftp: SFTPWrapper, remotePath: string, timeout?: number, signal?: AbortSignal): Promise<void> {
+async function sftpMkdir(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    timeout?: number,
+    signal?: AbortSignal,
+    onDispatch?: () => void
+): Promise<void> {
     throwIfAborted(signal)
-    return withSftpDeadline(
-        sftp,
-        new Promise((resolve, reject) => {
-            sftp.mkdir(remotePath, (error) => {
-                if (error) {
-                    reject(error)
-                } else {
-                    resolve()
-                }
-            })
-        }),
-        timeout,
-        signal
-    )
+    let dispatched = false
+    let reply: { error?: Error | null } | undefined
+    const request = new Promise<void>((resolve, reject) => {
+        sftp.mkdir(remotePath, (error) => {
+            if (!error || isConfirmedSftpStatusError(error)) {
+                reply = { error }
+            }
+            if (error) {
+                reject(error)
+            } else {
+                resolve()
+            }
+        })
+        dispatched = true
+        onDispatch?.()
+    })
+    try {
+        await withSftpDeadline(sftp, request, timeout, signal)
+    } catch (error) {
+        if (reply) {
+            if (reply.error) {
+                throw reply.error
+            }
+            return
+        }
+        if (!dispatched) {
+            throw error
+        }
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error), { cause: error }), {
+            details: {
+                retryable: false,
+                ...sftpOperationOutcome(error),
+                operationStatus: 'unknown',
+                failureStage: 'mkdir',
+                mkdirPath: remotePath,
+            },
+        })
+    }
+}
+
+async function sftpDirectoryExists(
+    sftp: SFTPWrapper,
+    remotePath: string,
+    deadline?: number,
+    signal?: AbortSignal
+): Promise<boolean> {
+    let mode: number
+    try {
+        mode = (await sftpStat(sftp, remotePath, remainingSftpTimeout(deadline, signal), signal)).mode
+    } catch (error) {
+        if (isSftpMissingError(error)) {
+            return false
+        }
+        throw error
+    }
+    if ((mode & S_IFMT) !== S_IFDIR) {
+        throw new Error(`Remote path exists and is not a directory: ${remotePath}`)
+    }
+    return true
 }
 
 async function ensureSftpDirectory(
@@ -1949,25 +2274,15 @@ async function ensureSftpDirectory(
     remotePath: string,
     deadline?: number,
     style: 'posix' | 'win32' | 'sftp-posix' = 'posix',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDispatch?: () => void
 ): Promise<void> {
     remainingSftpTimeout(deadline, signal)
     const normalizedPath = remoteNormalize(style, remotePath)
     if (normalizedPath === '/' || normalizedPath === '.') {
         return
     }
-    let existingMode: number | undefined
-    try {
-        existingMode = (await sftpStat(sftp, normalizedPath, remainingSftpTimeout(deadline, signal), signal)).mode
-    } catch (error) {
-        if (!isSftpMissingError(error)) {
-            throw error
-        }
-    }
-    if (existingMode !== undefined) {
-        if ((existingMode & S_IFMT) !== S_IFDIR) {
-            throw new Error(`Remote path exists and is not a directory: ${normalizedPath}`)
-        }
+    if (await sftpDirectoryExists(sftp, normalizedPath, deadline, signal)) {
         return
     }
 
@@ -1976,11 +2291,14 @@ async function ensureSftpDirectory(
         throw new Error('SFTP UNC share root does not exist; refusing to create a network host path')
     }
     if (parent !== normalizedPath) {
-        await ensureSftpDirectory(sftp, parent, deadline, style, signal)
+        await ensureSftpDirectory(sftp, parent, deadline, style, signal, onDispatch)
     }
     try {
-        await sftpMkdir(sftp, normalizedPath, remainingSftpTimeout(deadline, signal), signal)
+        await sftpMkdir(sftp, normalizedPath, remainingSftpTimeout(deadline, signal), signal, onDispatch)
     } catch (error) {
+        if (sftpOperationOutcome(error).operationStatus === 'unknown') {
+            throw error
+        }
         try {
             const stats = await sftpStat(sftp, normalizedPath, remainingSftpTimeout(deadline, signal), signal)
             if ((stats.mode & S_IFMT) === S_IFDIR) {
@@ -2003,29 +2321,24 @@ export async function mkdir(
     sharedSftp?: SFTPWrapper,
     timeout?: number,
     style: 'posix' | 'win32' | 'sftp-posix' = 'posix',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onDispatch?: () => void
 ): Promise<boolean> {
     const deadline = timeout === undefined ? undefined : Date.now() + timeout
     const sftp = sharedSftp ?? (await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline, signal), signal))
-    return withSftpDeadline(
-        sftp,
-        (async () => {
-            try {
-                if (recursive) {
-                    await ensureSftpDirectory(sftp, remotePath, deadline, style, signal)
-                } else {
-                    await sftpMkdir(sftp, remotePath, remainingSftpTimeout(deadline, signal), signal)
-                }
-                return true
-            } finally {
-                if (!sharedSftp) {
-                    sftp.end()
-                }
-            }
-        })(),
-        remainingSftpTimeout(deadline, signal),
-        signal
-    )
+    const mkdirDeadline = deadline ?? Date.now() + DEFAULT_SFTP_OPERATION_TIMEOUT_MS
+    try {
+        if (recursive) {
+            await ensureSftpDirectory(sftp, remotePath, mkdirDeadline, style, signal, onDispatch)
+        } else {
+            await sftpMkdir(sftp, remotePath, remainingSftpTimeout(mkdirDeadline, signal), signal, onDispatch)
+        }
+        return true
+    } finally {
+        if (!sharedSftp) {
+            sftp.end()
+        }
+    }
 }
 
 /**
@@ -2035,8 +2348,10 @@ export async function checkRsync(
     alias: string,
     timeout: number = 10_000,
     executable: string = 'rsync',
-    shell: 'posix' | 'cmd' | 'powershell' = 'posix'
+    shell: 'posix' | 'cmd' | 'powershell' = 'posix',
+    signal?: AbortSignal
 ): Promise<RsyncProbeResult> {
+    throwIfAborted(signal)
     const generation = getRsyncGeneration(alias)
     const cacheKey = `${alias}\0${shell}\0${executable}`
     const cached = rsyncCache.get(cacheKey)
@@ -2060,9 +2375,11 @@ export async function checkRsync(
                   : `where.exe "${executable.replace(/"/g, '""')}"`
         const result = await sessionManager.exec(alias, probeCommand, {
             timeout,
+            signal,
             useLoginUser: true,
             maxOutputSize: 4096,
         })
+        throwIfAborted(signal)
         const duration = Date.now() - startedAt
         if (!isCurrentRsyncGeneration(alias, generation)) {
             return {
@@ -2071,6 +2388,17 @@ export async function checkRsync(
                 duration,
                 retryable: true,
                 error: `SSH session '${alias}' changed during rsync probe`,
+            }
+        }
+        if (result.failureKind === 'timeout' || result.timedOut || duration >= timeout) {
+            return {
+                available: false,
+                status: 'timeout',
+                duration,
+                retryable: true,
+                exitCode: result.exitCode,
+                failureKind: result.failureKind,
+                error: result.stderr.trim() || result.stdout.trim() || `rsync probe timed out after ${timeout}ms`,
             }
         }
         if (result.success && result.exitCode === 0 && result.stdout.trim().length > 0) {
@@ -2083,17 +2411,6 @@ export async function checkRsync(
             }
             rsyncCache.set(cacheKey, { value: probe, expiresAt: Date.now() + RSYNC_CACHE_TTL_MS })
             return probe
-        }
-        if (result.failureKind === 'timeout' || result.timedOut) {
-            return {
-                available: false,
-                status: 'timeout',
-                duration,
-                retryable: true,
-                exitCode: result.exitCode,
-                failureKind: result.failureKind,
-                error: result.stderr.trim() || result.stdout.trim() || `rsync probe timed out after ${timeout}ms`,
-            }
         }
         if (result.failureKind === 'ssh_transport') {
             return {
@@ -2130,10 +2447,13 @@ export async function checkRsync(
                 'rsync probe failed with exit code ' + `${result.exitCode}`,
         }
     } catch (error) {
+        throwIfAborted(signal)
+        const duration = Date.now() - startedAt
+        const details = (error as { details?: { timedOut?: boolean } } | undefined)?.details
         return {
             available: false,
-            status: 'error',
-            duration: Date.now() - startedAt,
+            status: duration >= timeout || details?.timedOut === true ? 'timeout' : 'error',
+            duration,
             retryable: true,
             error: error instanceof Error ? error.message : String(error),
         }
@@ -2143,6 +2463,7 @@ export async function checkRsync(
 type SyncOptions = {
     delete?: boolean
     dryRun?: boolean
+    preserveOwnerGroup?: boolean
     exclude?: string[]
     recursive?: boolean
     followSymlinks?: boolean
@@ -2156,7 +2477,67 @@ type SyncOptions = {
     deadline?: number
     signal?: AbortSignal
     remotePathStyle?: 'posix' | 'win32' | 'sftp-posix'
+    sessionSignal?: AbortSignal
     onProgress?: (progress: TransferProgress) => void
+    onDispatch?: () => void
+}
+
+type SyncTimings = {
+    capabilityPreflight: number
+    operation?: number
+    postTransferMetadata?: number
+}
+
+async function measureSyncPhase<T>(timings: SyncTimings, phase: keyof SyncTimings, work: () => Promise<T>): Promise<T> {
+    const startedAt = Date.now()
+    try {
+        return await work()
+    } finally {
+        timings[phase] = (timings[phase] ?? 0) + (Date.now() - startedAt)
+    }
+}
+
+function syncPreflightError(error: unknown, phaseDurations?: SyncResult['phaseDurations']): Error {
+    return Object.assign(new Error(error instanceof Error ? error.message : String(error), { cause: error }), {
+        details: {
+            failureStage: 'preflight',
+            ...sftpOperationOutcome(error),
+            operationStatus: 'failed',
+            ...(phaseDurations && {
+                phaseDurations,
+                phaseStatus: { capabilityPreflight: 'failed', connect: 'not_applicable', operation: 'failed' },
+            }),
+        },
+    })
+}
+
+function openSshRsyncPreflightTimeout(timeout: number, startedAt: number, capabilityStartedAt: number): Error {
+    const endedAt = Date.now()
+    return syncPreflightError(
+        new OpenSshError(`OpenSSH rsync capability preflight timed out after ${timeout}ms`, {
+            code: 'openssh_timeout',
+            backend: 'openssh',
+            capability: 'rsync',
+            operationStatus: 'failed',
+            timedOut: true,
+            timeout,
+            retryable: true,
+        }),
+        {
+            capabilityPreflight: endedAt - capabilityStartedAt,
+            operation: 0,
+            total: endedAt - startedAt,
+        }
+    )
+}
+
+async function readSyncDownloadSource(alias: string, remotePath: string, options: SyncOptions): Promise<FileInfo> {
+    const { deadline, signal, remotePathStyle } = options
+    try {
+        return await getFileInfo(alias, remotePath, remainingSftpTimeout(deadline, signal), remotePathStyle, signal)
+    } catch (error) {
+        throw error instanceof SftpOperationTimeoutError ? syncPreflightError(error) : error
+    }
 }
 
 function parseWindowsCaseSemantics(output: string, names: string[]): string[] | null {
@@ -2176,36 +2557,69 @@ function parseWindowsCaseSemantics(output: string, names: string[]): string[] | 
     return semantics.collision
 }
 
-function verifyWindowsDownloadNames(localPath: string, remoteNames: string[], timeout?: number): void {
-    const existing = fs.existsSync(localPath) ? fs.readdirSync(localPath) : []
-    const names = [...new Set([...existing, ...remoteNames])]
-    if (names.length < 2) {
-        return
-    }
-    let parent = localPath
-    while (!fs.existsSync(parent)) {
-        parent = path.dirname(parent)
-    }
+async function verifyWindowsDownloadNames(
+    localPath: string,
+    remoteNames: string[],
+    deadline?: number,
+    signal?: AbortSignal
+): Promise<void> {
     try {
+        const nameDeadline = Math.min(deadline ?? Infinity, Date.now() + 10_000)
+        const readTimeout = remainingSftpTimeout(nameDeadline, signal)
+        const existing = await withSftpOperationTimeout(
+            fs.promises.readdir(localPath).catch((error: unknown) => {
+                if (isLocalMissingError(error)) {
+                    return []
+                }
+                throw error
+            }),
+            readTimeout,
+            undefined,
+            signal
+        )
+        remainingSftpTimeout(nameDeadline, signal)
+        const names = [...new Set([...existing, ...remoteNames])]
+        if (names.length < 2) {
+            return
+        }
+        let parent = path.resolve(localPath)
+        while (!fs.existsSync(parent)) {
+            const ancestor = path.dirname(parent)
+            if (ancestor === parent) {
+                throw new Error(`No existing local ancestor for ${localPath}`)
+            }
+            parent = ancestor
+        }
         const script = encodedPowershell(windowsCaseSemanticsScript(parent)).split(' ').at(-1)!
-        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', script], {
-            input: Buffer.from(JSON.stringify(names)).toString('base64'),
-            env: getWindowsPowerShellEnv(),
-            encoding: 'utf8',
-            windowsHide: true,
-            timeout: Math.min(timeout ?? 10_000, 10_000),
-            maxBuffer: 16_384,
-        })
-        if (result.error || result.status !== 0) {
-            // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
+        const timeout = remainingSftpTimeout(nameDeadline, signal)!
+        const result = await runLocalProcess(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-EncodedCommand', script],
+            timeout,
+            getWindowsPowerShellEnv(),
+            undefined,
+            undefined,
+            signal,
+            { killTree: false, input: `${Buffer.from(JSON.stringify(names)).toString('base64')}\n` }
+        )
+        remainingSftpTimeout(nameDeadline, signal)
+        if (result.timedOut) {
+            throw new SftpOperationTimeoutError(timeout)
+        }
+        if (
+            result.error ||
+            result.status !== 0 ||
+            Buffer.byteLength(result.stdout) > 16_384 ||
+            Buffer.byteLength(result.stderr) > 16_384
+        ) {
             throw new Error('Windows directory case query failed')
         }
         const collision = parseWindowsCaseSemantics(result.stdout, names)
         if (collision) {
-            // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
             throw new Error(`Windows local filename collision at ${localPath}: ${collision.join(' / ')}`)
         }
     } catch (error) {
+        throwIfAborted(signal)
         throw new Error(
             `case_semantics_unverified: ${localPath}: ${error instanceof Error ? error.message : String(error)}`,
             { cause: error }
@@ -2217,7 +2631,8 @@ async function verifyWindowsUploadNames(
     alias: string,
     localPath: string,
     remotePath: string,
-    options: SyncOptions
+    options: SyncOptions,
+    deadline: number
 ): Promise<void> {
     const candidates: { parent: string; names: string[] }[] = []
     const style = options.remotePathStyle ?? sessionManager.getRemotePathStyle(alias)
@@ -2243,34 +2658,35 @@ async function verifyWindowsUploadNames(
             if (hasUnicode || new Set(names.map((name) => name.toLowerCase())).size !== names.length) {
                 candidates.push({ parent, names })
             }
-        }
+        },
+        undefined,
+        deadline
     )
-    const deadline = Math.min(Date.now() + (options.preflightTimeout ?? 10_000), options.deadline ?? Infinity)
     for (const { parent, names } of candidates) {
         let collision: string[] | null
         try {
-            const timeout = deadline - Date.now()
-            if (timeout <= 0) {
-                // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
-                throw new Error('name preflight timeout was exhausted')
-            }
-            const result = await sessionManager.exec(
+            const timeout = remainingSftpTimeout(deadline, options.signal)!
+            const result = await sessionManager.execWindowsControl(
                 alias,
-                encodedPowershell(windowsCaseSemanticsScript(remoteShellPath(parent, style), names)),
-                { timeout, maxOutputSize: 65_536, useLoginUser: true, loadProfile: false }
+                windowsCaseSemanticsScript(remoteShellPath(parent, style)),
+                {
+                    timeout,
+                    signal: options.signal,
+                    maxOutputSize: 65_536,
+                    stdin: Buffer.from(JSON.stringify(names)).toString('base64'),
+                }
             )
-            if (
-                !result.success ||
-                result.exitCode !== 0 ||
-                result.timedOut ||
-                result.stdoutTruncated ||
-                result.stderrTruncated
-            ) {
+            throwIfAborted(options.signal)
+            if (result.timedOut || Date.now() >= deadline) {
+                throw new SftpOperationTimeoutError(timeout)
+            }
+            if (!result.success || result.exitCode !== 0 || result.stdoutTruncated || result.stderrTruncated) {
                 // noinspection ExceptionCaughtLocallyJS — 保留传输失败阶段及所属资源清理
                 throw new Error(result.stderr || 'Windows case semantics query failed or returned truncated output')
             }
             collision = parseWindowsCaseSemantics(result.stdout, names)
         } catch (error) {
+            throwIfAborted(options.signal)
             throw new Error(
                 `case_semantics_unverified: ${parent}: ${error instanceof Error ? error.message : String(error)}`,
                 { cause: error }
@@ -2291,12 +2707,27 @@ async function verifyWindowsUploadNames(
  * @param direction 同步方向：'upload' 或 'download'
  * @param options 同步选项
  */
-export async function syncFiles(
+export function syncFiles(
     alias: string,
     localPath: string,
     remotePath: string,
     direction: 'upload' | 'download',
     options: SyncOptions = {}
+): Promise<SyncResult> {
+    const run = (sessionSignal: AbortSignal) =>
+        syncFilesOnSession(alias, localPath, remotePath, direction, {
+            ...options,
+            signal: options.signal ? AbortSignal.any([options.signal, sessionSignal]) : sessionSignal,
+        })
+    return options.sessionSignal ? run(options.sessionSignal) : sessionManager.withFileTransfer(alias, run)
+}
+
+async function syncFilesOnSession(
+    alias: string,
+    localPath: string,
+    remotePath: string,
+    direction: 'upload' | 'download',
+    options: SyncOptions
 ): Promise<SyncResult> {
     const startedAt = Date.now()
     if (
@@ -2305,7 +2736,11 @@ export async function syncFiles(
     ) {
         throw new Error('bandwidthLimitKiBps must be a positive safe integer in KiB/s')
     }
-    options = { ...options, deadline: options.deadline ?? startedAt + (options.operationTimeout ?? 600_000) }
+    options = {
+        ...options,
+        followSymlinks: direction === 'upload' && options.followSymlinks === true,
+        deadline: options.deadline ?? startedAt + (options.operationTimeout ?? 600_000),
+    }
     remainingSftpTimeout(options.deadline, options.signal)
     localPath = expandTilde(localPath)
     validateLocalPathAgainstAllowList(localPath)
@@ -2319,15 +2754,7 @@ export async function syncFiles(
         localPath = source.expandedPath
         sourceIsDirectory = source.stats.isDirectory()
     } else {
-        sourceIsDirectory = (
-            await getFileInfo(
-                alias,
-                remotePath,
-                remainingSftpTimeout(options.deadline, options.signal),
-                options.remotePathStyle,
-                options.signal
-            )
-        ).isDirectory
+        sourceIsDirectory = (await readSyncDownloadSource(alias, remotePath, options)).isDirectory
     }
     if (sourceIsDirectory && options.recursive === false) {
         throw new Error(
@@ -2336,43 +2763,79 @@ export async function syncFiles(
     }
 
     const capabilityStartedAt = Date.now()
+    const preflightDeadline = Math.min(capabilityStartedAt + (options.preflightTimeout ?? 10_000), options.deadline!)
     const rsyncGeneration = getRsyncGeneration(alias)
     if (direction === 'upload' && sourceIsDirectory && sessionManager.getRemotePlatform(alias) === 'windows') {
-        await verifyWindowsUploadNames(alias, localPath, remotePath, options)
+        try {
+            await verifyWindowsUploadNames(alias, localPath, remotePath, options, preflightDeadline)
+            remainingSftpTimeout(preflightDeadline, options.signal)
+            assertCurrentRsyncGeneration(alias, rsyncGeneration)
+        } catch (error) {
+            const endedAt = Date.now()
+            throw syncPreflightError(error, {
+                capabilityPreflight: endedAt - capabilityStartedAt,
+                operation: 0,
+                total: endedAt - startedAt,
+            })
+        }
+    }
+    const capability = await sessionManager.getExternalTransferCapability(alias, preflightDeadline, options.signal)
+    let probeBudget = Math.max(0, preflightDeadline - capabilityStartedAt)
+    let rsyncProbe: RsyncProbeResult
+    try {
+        remainingSftpTimeout(options.deadline, options.signal)
         assertCurrentRsyncGeneration(alias, rsyncGeneration)
+        const connection = sessionManager.getOpenSshConnection(alias)
+        if (connection) {
+            probeBudget = remainingSftpTimeout(preflightDeadline, options.signal)!
+            await connection.capture(
+                'command -v find stat head realpath >/dev/null && find --version ' +
+                    '>/dev/null && stat --version >/dev/null && head --version >/dev/null && ' +
+                    'realpath --version >/dev/null',
+                probeBudget,
+                4096,
+                options.signal
+            )
+        }
+        const remainingProbeBudget = preflightDeadline - Date.now()
+        if (capability.rsyncEligible && remainingProbeBudget > 0) {
+            probeBudget = remainingProbeBudget
+            rsyncProbe = await checkRsync(
+                alias,
+                probeBudget,
+                capability.rsyncExecutable,
+                capability.commandShell,
+                options.signal
+            )
+        } else {
+            const preflightTimedOut =
+                capability.rsyncEligible || capability.decisionReason === 'rsync_preflight_timeout'
+            rsyncProbe = {
+                available: false,
+                status: preflightTimedOut ? 'timeout' : 'skipped',
+                duration: 0,
+                retryable: preflightTimedOut,
+                reason: preflightTimedOut ? 'rsync_preflight_timeout' : capability.decisionReason,
+            }
+        }
+        remainingSftpTimeout(options.deadline, options.signal)
+    } catch (error) {
+        if (capability.backend === 'openssh' && typeof sftpOperationOutcome(error).timeout === 'number') {
+            throw openSshRsyncPreflightTimeout(probeBudget, startedAt, capabilityStartedAt)
+        }
+        throw error
     }
-    const capability = sessionManager.getExternalTransferCapability(alias)
-    const preflightTimeout = Math.min(
-        options.preflightTimeout ?? 10_000,
-        remainingSftpTimeout(options.deadline, options.signal)!
-    )
-    const connection = sessionManager.getOpenSshConnection(alias)
-    if (connection) {
-        await connection.capture(
-            'command -v find stat head realpath >/dev/null && find --version ' +
-                '>/dev/null && stat --version >/dev/null && head --version >/dev/null && ' +
-                'realpath --version >/dev/null',
-            preflightTimeout,
-            4096
-        )
-    }
-    const rsyncProbe: RsyncProbeResult = capability.rsyncEligible
-        ? await checkRsync(alias, preflightTimeout, capability.rsyncExecutable, capability.commandShell)
-        : {
-              available: false,
-              status: 'skipped',
-              duration: 0,
-              retryable: false,
-              reason: capability.decisionReason,
-          }
     assertCurrentRsyncGeneration(alias, rsyncGeneration)
     const resolvedOptions: SyncOptions = {
         ...options,
         sourceIsDirectory,
         remotePathStyle: options.remotePathStyle ?? capability.remotePathStyle ?? 'posix',
     }
-    const capabilityDuration = Date.now() - capabilityStartedAt
+    const timings: SyncTimings = { capabilityPreflight: Date.now() - capabilityStartedAt }
     if (capability.backend === 'openssh' && !rsyncProbe.available) {
+        if (rsyncProbe.status === 'timeout') {
+            throw openSshRsyncPreflightTimeout(probeBudget, startedAt, capabilityStartedAt)
+        }
         throw new OpenSshError('The OpenSSH master backend requires remote rsync; no SFTP fallback is available', {
             code: 'unsupported_backend',
             backend: 'openssh',
@@ -2391,31 +2854,48 @@ export async function syncFiles(
             : rsyncProbe?.status === 'timeout'
               ? 'remote_rsync_probe_timeout'
               : 'remote_rsync_probe_failed'
-    const operationStartedAt = Date.now()
     const result =
         selectedTransport === 'rsync'
-            ? await syncWithRsync(alias, localPath, remotePath, direction, resolvedOptions, capability, rsyncGeneration)
-            : await syncWithSftpWithTimeout(alias, localPath, remotePath, direction, resolvedOptions)
-    const operationDuration = Date.now() - operationStartedAt
-    const operationStatus = result.operationStatus ?? (result.success ? 'completed' : 'failed')
+            ? await syncWithRsync(
+                  alias,
+                  localPath,
+                  remotePath,
+                  direction,
+                  resolvedOptions,
+                  capability,
+                  rsyncGeneration,
+                  { deadline: preflightDeadline, probeBudget, startedAt, capabilityStartedAt },
+                  timings
+              )
+            : await syncWithSftpWithTimeout(alias, localPath, remotePath, direction, resolvedOptions, timings)
+    const operationStatus = result.success ? 'completed' : (result.operationStatus ?? 'failed')
     const connectStatus = result.connectStatus ?? (selectedTransport === 'rsync' ? 'completed' : 'not_applicable')
 
     return {
         ...result,
+        operationStatus,
         transport: result.method,
         selectedTransport,
         decisionReason,
         rsyncProbe,
         fallbackReason: result.fallbackReason,
         phaseDurations: {
-            capabilityPreflight: capabilityDuration,
+            ...timings,
             connect: result.connectDuration,
-            operation: operationDuration,
+            operation: timings.operation ?? 0,
             total: Date.now() - startedAt,
         },
         phaseStatus: {
             capabilityPreflight:
-                rsyncProbe?.status === 'timeout' || rsyncProbe?.status === 'error' ? 'failed' : 'completed',
+                rsyncProbe.status === 'timeout' ||
+                rsyncProbe.status === 'error' ||
+                result.fallbackReason === 'local_rsync_preflight_timeout' ||
+                result.fallbackReason === 'rsync_identity_preflight_timeout' ||
+                result.fallbackReason === 'remote_rsync_command_timeout' ||
+                (result.fallbackReason === 'rsync_connect_timeout' &&
+                    (capability.commandShell === 'cmd' || capability.commandShell === 'powershell'))
+                    ? 'failed'
+                    : 'completed',
             connect: connectStatus,
             operation: operationStatus,
         },
@@ -2436,8 +2916,11 @@ async function syncWithRsync(
     direction: 'upload' | 'download',
     options: SyncOptions,
     capability: ExternalTransferCapability,
-    generation: RsyncGeneration
+    generation: RsyncGeneration,
+    preflight: { deadline: number; probeBudget: number; startedAt: number; capabilityStartedAt: number },
+    timings: SyncTimings
 ): Promise<SyncResult> {
+    const preflightDeadline = preflight.deadline
     assertCurrentRsyncGeneration(alias, generation)
     const connection = sessionManager.getOpenSshConnection(alias)
     const fallbackToSftp = (reason: string): Promise<SyncResult> => {
@@ -2449,28 +2932,180 @@ async function syncWithRsync(
                 retryable: false,
             })
         }
-        return syncWithSftpWithTimeout(alias, localPath, remotePath, direction, options)
+        return syncWithSftpWithTimeout(alias, localPath, remotePath, direction, options, timings)
     }
-    const checkCommand = os.platform() === 'win32' ? 'where' : 'which'
-    const checkResult = await runLocalProcess(
-        checkCommand,
-        ['rsync'],
-        Math.min(options.preflightTimeout ?? 10_000, remainingSftpTimeout(options.deadline, options.signal)!)
-    )
-    assertCurrentRsyncGeneration(alias, generation)
-    if (checkResult.status !== 0) {
-        const fallback = await fallbackToSftp(
-            checkResult.timedOut ? 'local_rsync_preflight_timeout' : 'local_rsync_unavailable'
+    const localBudget = preflightDeadline - Date.now()
+    const localTimeout = () =>
+        openSshRsyncPreflightTimeout(
+            localBudget > 0 ? localBudget : preflight.probeBudget,
+            preflight.startedAt,
+            preflight.capabilityStartedAt
         )
-        return {
-            ...fallback,
-            connectStatus: 'not_applicable',
-            fallbackReason: checkResult.timedOut ? 'local_rsync_preflight_timeout' : 'local_rsync_unavailable',
+    let checkResult: LocalProcessResult | undefined
+    try {
+        if (localBudget > 0) {
+            checkResult = await measureSyncPhase(timings, 'capabilityPreflight', () =>
+                runLocalProcess(
+                    os.platform() === 'win32' ? 'where' : 'which',
+                    ['rsync'],
+                    localBudget,
+                    undefined,
+                    undefined,
+                    undefined,
+                    options.signal
+                )
+            )
         }
+        remainingSftpTimeout(options.deadline, options.signal)
+    } catch (error) {
+        if (connection && typeof sftpOperationOutcome(error).timeout === 'number') {
+            throw localTimeout()
+        }
+        throw error
+    }
+    assertCurrentRsyncGeneration(alias, generation)
+    const localTimedOut = !checkResult || checkResult.timedOut || Date.now() >= preflightDeadline
+    if (connection && localTimedOut) {
+        throw localTimeout()
+    }
+    if (localTimedOut || checkResult?.error || checkResult?.status !== 0) {
+        const reason = localTimedOut ? 'local_rsync_preflight_timeout' : 'local_rsync_unavailable'
+        return { ...(await fallbackToSftp(reason)), connectStatus: 'not_applicable', fallbackReason: reason }
     }
 
+    const run = (sshConfig?: string) =>
+        transferWithRsync(alias, localPath, remotePath, direction, options, capability, generation, preflightDeadline, {
+            connection,
+            sshConfig,
+            fallbackToSftp,
+            timings,
+        })
+    if (connection) {
+        return run()
+    }
+    if (!capability.rsyncTarget) {
+        const reason = 'rsync_session_identity_unavailable'
+        return { ...(await fallbackToSftp(reason)), connectStatus: 'not_applicable', fallbackReason: reason }
+    }
+    let directory: string | undefined
+    try {
+        let sshConfig: string
+        const target = capability.rsyncTarget
+        try {
+            sshConfig = await measureSyncPhase(timings, 'capabilityPreflight', async () => {
+                remainingSftpTimeout(preflightDeadline, options.signal)
+                const parent = await fs.promises.realpath(os.tmpdir())
+                if (process.platform === 'win32') {
+                    const encoded = encodedPowershell(windowsKnownHostsIntegrityScript(parent)).split(' ').at(-1)!
+                    const integrity = await runLocalProcess(
+                        'powershell.exe',
+                        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                        remainingSftpTimeout(preflightDeadline, options.signal)!,
+                        getWindowsPowerShellEnv(),
+                        undefined,
+                        undefined,
+                        options.signal,
+                        { killTree: false }
+                    )
+                    if (integrity.timedOut) {
+                        throw new SftpOperationTimeoutError(0)
+                    }
+                    if (integrity.error || integrity.status !== 0 || integrity.stdout.trim() !== 'verified') {
+                        throw new Error('The temporary OpenSSH configuration directory ACL could not be verified')
+                    }
+                } else {
+                    assertPosixKnownHostsIntegrity(parent)
+                }
+                remainingSftpTimeout(preflightDeadline, options.signal)
+                directory = await fs.promises.mkdtemp(path.join(parent, 'mcp-ssh-rsync-'))
+                const config = await writeRsyncHostPin(directory, target)
+                remainingSftpTimeout(preflightDeadline, options.signal)
+                return config
+            })
+        } catch (error) {
+            remainingSftpTimeout(options.deadline, options.signal)
+            assertCurrentRsyncGeneration(alias, generation)
+            const reason =
+                error instanceof SftpOperationTimeoutError || Date.now() >= preflightDeadline
+                    ? 'rsync_identity_preflight_timeout'
+                    : 'rsync_session_identity_unavailable'
+            const fallback = await fallbackToSftp(reason)
+            return {
+                ...fallback,
+                connectStatus: 'not_applicable',
+                fallbackReason: reason,
+                output: `OpenSSH identity preparation failed: ${error instanceof Error ? error.message : String(error)}\n${fallback.output ?? ''}`.trim(),
+            }
+        }
+        return await run(sshConfig)
+    } finally {
+        if (directory) {
+            try {
+                await fs.promises.rm(path.join(directory, 'config'), { force: true })
+                await fs.promises.rm(path.join(directory, 'known_hosts'), { force: true })
+                await fs.promises.rmdir(directory)
+            } catch (error) {
+                console.warn('[ssh_sync] Temporary OpenSSH identity cleanup failed:', error)
+            }
+        }
+    }
+}
+
+async function writeRsyncHostPin(
+    directory: string,
+    target: NonNullable<ExternalTransferCapability['rsyncTarget']>
+): Promise<string> {
+    const pin = path.join(directory, 'known_hosts')
+    const sshPath = process.platform === 'win32' ? pin.replaceAll('\\', '/') : pin
+    if (/["\\\r\n\0]|\$\{/.test(sshPath)) {
+        throw new Error('The temporary OpenSSH configuration path cannot be quoted')
+    }
+    const config = path.join(directory, 'config')
+    const create = { flag: 'wx', mode: 0o600 }
+    await fs.promises.writeFile(pin, `mcp-ssh-rsync ${target.hostPublicKey}\n`, create)
+    await fs.promises.writeFile(
+        config,
+        [
+            `HostName ${target.address.replaceAll('%', '%%')}`,
+            'HostKeyAlias mcp-ssh-rsync',
+            `UserKnownHostsFile "${sshPath.replaceAll('%', '%%')}"`,
+            'GlobalKnownHostsFile none',
+            'StrictHostKeyChecking yes',
+            'UpdateHostKeys no',
+            'CheckHostIP no',
+            '',
+        ].join('\n'),
+        create
+    )
+    return process.platform === 'win32' ? config.replaceAll('\\', '/') : config
+}
+
+async function transferWithRsync(
+    alias: string,
+    localPath: string,
+    remotePath: string,
+    direction: 'upload' | 'download',
+    options: SyncOptions,
+    capability: ExternalTransferCapability,
+    generation: RsyncGeneration,
+    preflightDeadline: number,
+    {
+        connection,
+        sshConfig,
+        fallbackToSftp,
+        timings,
+    }: {
+        connection?: OpenSshConnection
+        sshConfig?: string
+        fallbackToSftp: (reason: string) => Promise<SyncResult>
+        timings: SyncTimings
+    }
+): Promise<SyncResult> {
     // 构建 rsync 参数
     const args: string[] = ['-avz', '--itemize-changes', '--stats']
+    if (options.preserveOwnerGroup === false) {
+        args.push('--no-owner', '--no-group')
+    }
     if (options.onProgress || options.signal) {
         args.push('--progress')
     }
@@ -2478,7 +3113,8 @@ async function syncWithRsync(
     if (options.bandwidthLimitKiBps !== undefined) {
         args.push(`--bwlimit=${options.bandwidthLimitKiBps}K`)
     }
-    if (options.delete) {
+    const singleDownload = direction === 'download' && !options.sourceIsDirectory
+    if (options.delete && !singleDownload) {
         args.push('--delete')
     }
     if (options.dryRun) {
@@ -2489,7 +3125,10 @@ async function syncWithRsync(
             args.push(`--exclude=${pattern}`)
         }
     }
-    if (options.followSymlinks) {
+    if (singleDownload) {
+        // An explicitly selected file may be a link; directories and their members remain excluded here.
+        args.push('--copy-links', '--no-recursive', '--no-dirs')
+    } else if (options.followSymlinks) {
         // -L / --copy-links: 跟随 symlink，上传链接目标内容（与 SFTP 路径 followSymlinks=true 行为一致）
         args.push('-L')
     } else {
@@ -2533,24 +3172,30 @@ async function syncWithRsync(
     const sshOptions = connection
         ? connection.arguments().slice(0, -1)
         : [
+              '-F',
+              sshConfig!,
               '-p',
               String(capability.port),
               '-o',
-              'StrictHostKeyChecking=accept-new',
-              '-o',
               'BatchMode=yes',
+              '-o',
+              'PreferredAuthentications=publickey',
               '-o',
               `ConnectTimeout=${Math.max(1, Math.ceil(connectTimeout / 1000))}`,
               '-o',
               'ProxyCommand=none',
           ]
-    if (capability.agent === 'none') {
-        sshOptions.push('-o', 'IdentityAgent=none')
+    if (!connection) {
+        if (!capability.agent || capability.agent === 'none') {
+            sshOptions.push('-o', 'IdentityAgent=none')
+        }
+        if (capability.keyPath) {
+            sshOptions.push('-o', 'IdentitiesOnly=yes', '-i', capability.keyPath)
+        } else {
+            sshOptions.push('-o', 'IdentityFile=none')
+        }
     }
-    if (capability.keyPath) {
-        sshOptions.push('-i', capability.keyPath)
-    }
-    const destination = `${capability.username}@${capability.host}`
+    const destination = `${capability.username}@${connection ? capability.host : 'mcp-ssh-rsync'}`
     const executable = capability.rsyncExecutable
     if (
         executable &&
@@ -2567,29 +3212,48 @@ async function syncWithRsync(
         : 'rsync'
     assertCurrentRsyncGeneration(alias, generation)
     const connectStartedAt = Date.now()
-    const connectResult = await runLocalProcess(
-        'ssh',
-        [
-            ...sshOptions,
-            destination,
-            capability.commandShell === 'powershell'
-                ? 'powershell.exe -NoProfile -Command exit 0'
-                : capability.commandShell === 'cmd'
-                  ? 'cmd.exe /D /C exit 0'
-                  : 'true',
-        ],
-        Math.min(connectTimeout, remainingSftpTimeout(options.deadline, options.signal)!),
-        childEnv,
-        connection
+    const needsRemoteCommandProbe = capability.commandShell === 'cmd' || capability.commandShell === 'powershell'
+    const connectBudget = Math.min(
+        connectTimeout,
+        remainingSftpTimeout(options.deadline, options.signal)!,
+        needsRemoteCommandProbe ? preflightDeadline - connectStartedAt : Infinity
     )
+    const connectResult =
+        connectBudget > 0
+            ? await runLocalProcess(
+                  'ssh',
+                  [
+                      ...sshOptions,
+                      destination,
+                      capability.commandShell === 'powershell'
+                          ? 'powershell.exe -NoProfile -Command exit 0'
+                          : capability.commandShell === 'cmd'
+                            ? 'cmd.exe /D /C exit 0'
+                            : 'true',
+                  ],
+                  connectBudget,
+                  childEnv,
+                  connection,
+                  undefined,
+                  options.signal
+              )
+            : undefined
+    throwIfAborted(options.signal)
     const connectDuration = Date.now() - connectStartedAt
+    if (needsRemoteCommandProbe) {
+        timings.capabilityPreflight += connectDuration
+    }
     assertCurrentRsyncGeneration(alias, generation)
-    if (connectResult.error || connectResult.status !== 0) {
-        const fallback = await fallbackToSftp(
-            connectResult.stderr.trim() || connectResult.error?.message || 'rsync_connect_failed'
-        )
-        const fallbackReason = connectResult.timedOut ? 'rsync_connect_timeout' : 'rsync_connect_failed'
-        const detail = connectResult.stderr.trim() || connectResult.error?.message
+    const connectTimedOut =
+        !connectResult || connectResult.timedOut || (needsRemoteCommandProbe && Date.now() >= preflightDeadline)
+    if (connectTimedOut || connectResult.error || connectResult.status !== 0) {
+        const detail = connectResult?.stderr.trim() || connectResult?.error?.message
+        const fallbackReason = detail?.includes('Host key verification failed')
+            ? 'rsync_session_identity_unavailable'
+            : connectTimedOut
+              ? 'rsync_connect_timeout'
+              : 'rsync_connect_failed'
+        const fallback = await fallbackToSftp(detail ?? fallbackReason)
         return {
             ...fallback,
             connectDuration,
@@ -2601,28 +3265,37 @@ async function syncWithRsync(
         }
     }
 
-    if (capability.commandShell && capability.commandShell !== 'posix') {
-        const remoteProbe = await runLocalProcess(
-            'ssh',
-            [...sshOptions, destination, `${remoteCommand} --version`],
-            Math.min(connectTimeout, remainingSftpTimeout(options.deadline, options.signal)!),
-            childEnv
-        )
+    if (needsRemoteCommandProbe) {
+        const probeTimeout = Math.min(connectTimeout, preflightDeadline - Date.now())
+        const remoteProbe =
+            probeTimeout > 0
+                ? await measureSyncPhase(timings, 'capabilityPreflight', () =>
+                      runLocalProcess(
+                          'ssh',
+                          [...sshOptions, destination, `${remoteCommand} --version`],
+                          probeTimeout,
+                          childEnv,
+                          undefined,
+                          undefined,
+                          options.signal
+                      )
+                  )
+                : undefined
+        throwIfAborted(options.signal)
         assertCurrentRsyncGeneration(alias, generation)
-        if (remoteProbe.error || remoteProbe.status !== 0) {
-            const fallback = await fallbackToSftp(
-                remoteProbe.stderr.trim() || remoteProbe.error?.message || 'remote_rsync_unavailable'
-            )
-            const reason =
-                remoteProbe.stderr.trim() || remoteProbe.error?.message || 'exit code ' + `${remoteProbe.status}`
+        const probeTimedOut = !remoteProbe || remoteProbe.timedOut || Date.now() >= preflightDeadline
+        if (probeTimedOut || remoteProbe?.error || remoteProbe?.status !== 0) {
+            const fallbackReason = probeTimedOut ? 'remote_rsync_command_timeout' : 'remote_rsync_command_unavailable'
+            const detail = probeTimedOut
+                ? 'capability probe timed out'
+                : remoteProbe.stderr.trim() || remoteProbe.error?.message || `exit code ${remoteProbe.status}`
+            const fallback = await fallbackToSftp(fallbackReason)
             return {
                 ...fallback,
                 connectDuration,
                 connectStatus: 'completed',
-                fallbackReason: remoteProbe.timedOut
-                    ? 'remote_rsync_command_timeout'
-                    : 'remote_rsync_command_unavailable',
-                output: `Remote rsync command preflight failed: ${reason}; ${fallback.output ?? ''}`.trim(),
+                fallbackReason,
+                output: `Remote rsync command preflight failed: ${detail}\n${fallback.output ?? ''}`.trim(),
             }
         }
     }
@@ -2678,21 +3351,30 @@ async function syncWithRsync(
         let partial = ''
         let lastProgress: TransferProgress | undefined
         let discardTail = false
+        let output = ''
+        let outputTruncated = false
+        const finishLine = (terminated: boolean): void => {
+            const progress = /^\s*(?<bytes>[\d,]+)\s+(?<percent>\d+)%\s+[\d.]+[KMGTPE]?B\/s/i.exec(partial)
+            if (progress?.groups) {
+                lastProgress = {
+                    transferred: Number(progress.groups.bytes.replace(/,/g, '')),
+                    total: 0,
+                    percent: Number(progress.groups.percent),
+                }
+                options.onProgress?.(lastProgress)
+            } else if (partial) {
+                parseRsyncStats(partial, stats)
+                const line = terminated ? `${partial}\n` : partial
+                outputTruncated ||= discardTail || output.length + line.length > LOCAL_PROCESS_OUTPUT_LIMIT
+                output = appendLimitedOutput(output, line)
+            }
+            partial = ''
+            discardTail = false
+        }
         const collectStats = (chunk: string, final = false): void => {
             for (const [index, segment] of chunk.split(/[\r\n]/).entries()) {
                 if (index > 0) {
-                    const progress = /^\s*(?<bytes>[\d,]+)\s+(?<percent>\d+)%\s+[\d.]+[KMGTPE]?B\/s/i.exec(partial)
-                    if (progress) {
-                        lastProgress = {
-                            transferred: Number(progress.groups!.bytes.replace(/,/g, '')),
-                            total: 0,
-                            percent: Number(progress.groups!.percent),
-                        }
-                        options.onProgress?.(lastProgress)
-                    }
-                    parseRsyncStats(partial, stats)
-                    partial = ''
-                    discardTail = false
+                    finishLine(true)
                 }
                 if (!discardTail) {
                     // Only the itemization prefix and summaries are needed, never an unbounded filename.
@@ -2701,34 +3383,52 @@ async function syncWithRsync(
                     discardTail = segment.length > available
                 }
             }
-            if (final && partial) {
-                parseRsyncStats(partial, stats)
-                partial = ''
+            if (final) {
+                finishLine(false)
             }
         }
-        const result = await runLocalProcess(
-            'rsync',
-            rsyncArgs,
-            operationTimeout,
-            childEnv,
-            connection,
-            collectStats,
-            options.signal
+        const result = await measureSyncPhase(timings, 'operation', () =>
+            runLocalProcess('rsync', rsyncArgs, operationTimeout, childEnv, connection, collectStats, options.signal, {
+                onSpawn: options.onDispatch,
+            })
         )
-        if (!isCurrentRsyncGeneration(alias, generation)) {
+        if (!result.spawned) {
+            const reason = result.error?.message ?? (result.timedOut ? 'startup timed out' : 'process did not start')
+            return {
+                success: false,
+                method: 'rsync',
+                connectDuration,
+                connectStatus: 'completed',
+                operationStatus: 'failed',
+                failureStage: 'rsync_spawn',
+                cancelled: result.cancelled || undefined,
+                timedOut: result.timedOut || undefined,
+                retryable: !result.cancelled && !result.sessionChanged,
+                fallbackReason: result.sessionChanged ? 'ssh_session_changed' : 'rsync_operation_failed',
+                output: `rsync did not start; no transfer was dispatched: ${reason}`,
+            }
+        }
+        if (result.sessionChanged) {
             return {
                 success: false,
                 method: 'rsync',
                 connectDuration,
                 connectStatus: 'completed',
                 operationStatus: 'unknown',
-                retryable: true,
+                cancelled: result.cancelled || undefined,
+                retryable: false,
                 fallbackReason: 'ssh_session_changed',
-                output: `SSH session '${alias}' changed during rsync; remote transfer state is unknown`,
+                lastProgress,
+                stats,
+                output: `${output}\nSSH session '${alias}' changed during rsync; remote transfer state is unknown`.trim(),
+                outputTruncated: outputTruncated || undefined,
             }
         }
 
-        if (result.cancelled || result.error || result.status !== 0) {
+        if (
+            result.status !== 0 ||
+            (!result.completedBeforeStop && (result.cancelled || result.timedOut || result.error))
+        ) {
             const stderr = result.stderr.trim()
             if (result.cancelled) {
                 return {
@@ -2744,9 +3444,9 @@ async function syncWithRsync(
                     lastProgress,
                     stats,
                     output:
-                        result.stdout +
+                        output +
                         '\nrsync stopped after request cancellation; remote transfer and deletion state is unknown',
-                    outputTruncated: result.stdoutTruncated || undefined,
+                    outputTruncated: outputTruncated || undefined,
                 }
             }
             const reason = result.timedOut
@@ -2785,7 +3485,6 @@ async function syncWithRsync(
             }
         }
 
-        const output = result.stdout
         const filesTransferred = stats.added + stats.updated
 
         return {
@@ -2804,12 +3503,14 @@ async function syncWithRsync(
                 followSymlinks: options.followSymlinks === true,
                 excludeCount: options.exclude?.length ?? 0,
                 usedKeyPath: Boolean(capability.keyPath),
+                preserveOwnerGroup: options.preserveOwnerGroup,
             },
+            lastProgress,
             output,
-            outputTruncated: result.stdoutTruncated || undefined,
+            outputTruncated: outputTruncated || result.stdoutTruncated || undefined,
         }
     } catch (e) {
-        if (!isCurrentRsyncGeneration(alias, generation)) {
+        if (options.signal?.aborted || !isCurrentRsyncGeneration(alias, generation)) {
             throw e
         }
         return {
@@ -2817,13 +3518,12 @@ async function syncWithRsync(
             method: 'rsync',
             connectDuration,
             connectStatus: 'completed',
-            operationStatus: 'unknown',
+            operationStatus: 'failed',
+            failureStage: 'rsync_spawn',
+            timedOut: e instanceof SftpOperationTimeoutError || undefined,
             retryable: true,
             fallbackReason: 'rsync_execution_error',
-            output:
-                'rsync execution failed: ' +
-                `${e instanceof Error ? e.message : String(e)}` +
-                '; remote transfer state is unknown',
+            output: `rsync did not start; no transfer was dispatched: ${e instanceof Error ? e.message : String(e)}`,
         }
     }
 }
@@ -2900,12 +3600,7 @@ type SyncResult = {
     decisionReason?: string
     rsyncProbe?: RsyncProbeResult
     fallbackReason?: string
-    phaseDurations?: {
-        capabilityPreflight: number
-        connect?: number
-        operation: number
-        total: number
-    }
+    phaseDurations?: SyncTimings & { connect?: number; operation: number; total: number }
     phaseStatus?: {
         capabilityPreflight: 'completed' | 'failed'
         connect: 'completed' | 'failed' | 'not_applicable'
@@ -2915,6 +3610,10 @@ type SyncResult = {
     connectStatus?: 'completed' | 'failed' | 'not_applicable'
     operationStatus?: 'completed' | 'failed' | 'unknown'
     failureStage?: string
+    code?: string
+    maxFiles?: number
+    maxBytes?: number
+    preview?: Record<string, unknown>
     cancelled?: boolean
     lastProgress?: TransferProgress
     timedOut?: boolean
@@ -2996,9 +3695,11 @@ export function hashLocalFile(
     filePath: string,
     algorithm: 'md5' | 'sha256' = 'sha256',
     timeout?: number,
-    limits?: { maxBytes: number; expectedSize: number }
+    limits?: { maxBytes: number; expectedSize: number },
+    signal?: AbortSignal
 ): Promise<string> {
     return new Promise((resolve, reject) => {
+        throwIfAborted(signal)
         const before = fs.statSync(filePath)
         if (!before.isFile() || (limits && (before.size > limits.maxBytes || before.size !== limits.expectedSize))) {
             reject(new Error('Local file size changed or exceeds the verification byte budget'))
@@ -3016,6 +3717,7 @@ export function hashLocalFile(
             if (timer) {
                 clearTimeout(timer)
             }
+            signal?.removeEventListener('abort', onAbort)
             if (error) {
                 stream.destroy()
                 reject(error)
@@ -3027,6 +3729,11 @@ export function hashLocalFile(
             timeout === undefined
                 ? undefined
                 : setTimeout(() => finish(new Error(`Local file hashing timed out after ${timeout}ms`)), timeout)
+        const onAbort = (): void => finish(abortError(signal!))
+        signal?.addEventListener('abort', onAbort, { once: true })
+        if (signal?.aborted) {
+            onAbort()
+        }
         stream.on('data', (chunk) => {
             bytes += Buffer.byteLength(chunk)
             if (bytes > before.size || (limits && bytes > limits.maxBytes)) {
@@ -3090,23 +3797,19 @@ async function buildSingleFileVerification(
         const localStats = fs.statSync(localPath)
         const [remoteInfo, localSha256, remoteHash] = await Promise.all([
             getFileInfo(alias, remotePath, remainingSftpTimeout(deadline, signal), 'posix', signal),
-            verifySha256 ? hashLocalFile(localPath, 'sha256', remainingSftpTimeout(deadline, signal)) : undefined,
+            verifySha256
+                ? hashLocalFile(localPath, 'sha256', remainingSftpTimeout(deadline, signal), undefined, signal)
+                : undefined,
             verifySha256
                 ? hashRemoteFile(alias, remotePath, remainingSftpTimeout(deadline, signal), signal)
                 : undefined,
         ])
-        const timedOut =
-            signal?.reason instanceof SftpOperationTimeoutError || (deadline !== undefined && Date.now() >= deadline)
+        remainingSftpTimeout(deadline, signal)
         return {
             kind: 'single_file',
             direction,
-            status: timedOut ? 'unknown' : remoteHash?.status === 'error' ? 'error' : 'completed',
-            timedOut: timedOut || undefined,
-            failureStage: timedOut
-                ? 'verification_timeout'
-                : remoteHash?.status === 'error'
-                  ? 'remote_hash'
-                  : undefined,
+            status: remoteHash?.status === 'error' ? 'error' : 'completed',
+            failureStage: remoteHash?.status === 'error' ? 'remote_hash' : undefined,
             retryable: remoteHash?.retryable ?? false,
             error: remoteHash?.error,
             hashAlgorithm: verifySha256 ? 'sha256' : undefined,
@@ -3127,17 +3830,23 @@ async function buildSingleFileVerification(
             },
         }
     } catch (error) {
+        const sessionChanged = signal?.reason instanceof SessionChangedError
         const timedOut =
-            error instanceof SftpOperationTimeoutError ||
-            signal?.reason instanceof SftpOperationTimeoutError ||
-            (deadline !== undefined && Date.now() >= deadline)
+            !sessionChanged &&
+            (error instanceof SftpOperationTimeoutError ||
+                signal?.reason instanceof SftpOperationTimeoutError ||
+                (!signal?.aborted && deadline !== undefined && Date.now() >= deadline))
         return {
             kind: 'single_file',
             direction,
             status: timedOut ? 'unknown' : 'error',
             timedOut: timedOut || undefined,
-            failureStage: timedOut ? 'verification_timeout' : 'remote_metadata_or_hash',
-            retryable: true,
+            failureStage: timedOut
+                ? 'verification_timeout'
+                : sessionChanged
+                  ? 'verification_session_changed'
+                  : 'remote_metadata_or_hash',
+            retryable: !sessionChanged,
             error: error instanceof Error ? error.message : String(error),
         }
     }
@@ -3173,11 +3882,7 @@ function resolveSftpDownloadFileTarget(
     localPath: string,
     style: 'posix' | 'win32' | 'sftp-posix' = 'posix'
 ): string {
-    if (localPath.endsWith(path.sep)) {
-        fs.mkdirSync(localPath, { recursive: true })
-        return path.join(localPath, remotePathModule(style).basename(remotePath))
-    }
-    if (fs.existsSync(localPath) && fs.statSync(localPath).isDirectory()) {
+    if (localPath.endsWith(path.sep) || (fs.existsSync(localPath) && fs.statSync(localPath).isDirectory())) {
         return path.join(localPath, remotePathModule(style).basename(remotePath))
     }
     return localPath
@@ -3188,7 +3893,8 @@ async function syncWithSftpWithTimeout(
     localPath: string,
     remotePath: string,
     direction: 'upload' | 'download',
-    options: SyncOptions
+    options: SyncOptions,
+    timings: SyncTimings
 ): Promise<SyncResult> {
     const timeout = remainingSftpTimeout(options.deadline) ?? options.operationTimeout ?? 600_000
     const deadline = options.deadline ?? Date.now() + timeout
@@ -3223,14 +3929,13 @@ async function syncWithSftpWithTimeout(
             deadline,
         },
         accumulator,
-        warnings
+        warnings,
+        timings
     )
     const timer = setTimeout(() => controller.abort(new SftpOperationTimeoutError(timeout)), timeout)
     try {
         const result = await operation
-        return result.verification?.status === 'unknown'
-            ? { ...result, operationStatus: 'unknown', timedOut: true }
-            : result
+        return result.verification?.status === 'unknown' ? { ...result, timedOut: true } : result
     } finally {
         if (timer) {
             clearTimeout(timer)
@@ -3246,41 +3951,15 @@ async function syncWithSftp(
     direction: 'upload' | 'download',
     options: SyncOptions,
     accumulator: DirectoryTransferAccumulator,
-    warnings: string[]
+    warnings: string[],
+    timings: SyncTimings
 ): Promise<SyncResult> {
     throwIfAborted(options.signal)
     if (options.delete) {
         warnings.push('delete option is not supported in SFTP mode (requires rsync)')
     }
 
-    if (options.dryRun) {
-        const localExists = fs.existsSync(localPath)
-        const localStats = localExists ? fs.lstatSync(localPath) : undefined
-        const remoteTargetExists = await remoteExists(alias, remotePath, options.deadline, options.signal)
-        return {
-            success: true,
-            method: 'sftp',
-            commandSummary: {
-                dryRun: true,
-                direction,
-                recursive: options.recursive !== false,
-                followSymlinks: options.followSymlinks === true,
-                deleteRequested: options.delete === true,
-                deleteSupported: options.delete ? false : undefined,
-                excludeCount: options.exclude?.length ?? 0,
-                localExists,
-                localIsDirectory: localStats?.isDirectory(),
-                localIsSymlink: localStats?.isSymbolicLink(),
-                remoteTargetExists,
-                wouldOverwrite: direction === 'upload' ? remoteTargetExists : localExists,
-            },
-            output:
-                'Dry run mode: would transfer files via SFTP' +
-                (warnings.length ? `. Warning: ${warnings.join('; ')}` : ''),
-        }
-    }
-
-    if (options.delete) {
+    if (options.delete && !options.dryRun) {
         return {
             success: false,
             method: 'sftp',
@@ -3289,151 +3968,185 @@ async function syncWithSftp(
         }
     }
 
+    const operationStartedAt = Date.now()
     try {
-        if (direction === 'upload') {
-            const stats = options.followSymlinks ? fs.statSync(localPath) : fs.lstatSync(localPath)
-            if (stats.isSymbolicLink()) {
-                return {
-                    success: false,
-                    method: 'sftp',
-                    stats: { added: 0, updated: 0, deleted: 0, skipped: 0, failed: 1 },
-                    output: 'Refusing to upload symlink at top level (set followSymlinks=true to traverse)',
-                }
-            }
-            if (stats.isDirectory() && options.recursive === false) {
-                return {
-                    success: false,
-                    method: 'sftp',
-                    operationStatus: 'failed',
-                    stats: { added: 0, updated: 0, deleted: 0, skipped: 0, failed: 1 },
-                    output: 'recursive=false does not support directories; use a file source or enable recursion',
-                }
-            }
-            if (stats.isDirectory()) {
-                const result = await uploadDirectory(
-                    alias,
-                    localPath,
-                    remotePath,
-                    options.exclude,
-                    undefined,
-                    options.followSymlinks ?? false,
-                    { files: 0, directories: 0, bytes: 0 },
-                    0,
-                    options.signal,
-                    '',
-                    options.remotePathStyle,
-                    undefined,
-                    accumulator,
-                    options.deadline,
-                    options.onProgress,
-                    options.throttle
+        const {
+            deadline,
+            signal,
+            remotePathStyle: style,
+            exclude,
+            followSymlinks,
+            onProgress,
+            throttle,
+            onDispatch,
+        } = options
+        const upload = direction === 'upload'
+        const localSource = upload ? validateSyncUploadSource(localPath, followSymlinks).stats : undefined
+        const remoteSource = upload ? undefined : await readSyncDownloadSource(alias, remotePath, options)
+        const preview: SftpTraversalState['preview'] = options.dryRun ? { files: [], pathBytes: 0 } : undefined
+        let fileCount: number
+        let estimatedBytes: number
+        let remoteTargetExists: boolean
+        let wouldOverwrite: boolean
+        const sourceIsDirectory = localSource?.isDirectory() ?? remoteSource!.isDirectory
+        if (sourceIsDirectory) {
+            if (options.recursive === false) {
+                throw new Error(
+                    'recursive=false is not supported for directory sources; use a file source or enable recursion'
                 )
+            }
+            const traversal: SftpTraversalState = { files: 0, directories: 0, bytes: 0, preview }
+            const result = upload
+                ? await uploadDirectory(
+                      alias,
+                      localPath,
+                      remotePath,
+                      exclude,
+                      undefined,
+                      followSymlinks,
+                      traversal,
+                      0,
+                      signal,
+                      '',
+                      style,
+                      undefined,
+                      accumulator,
+                      deadline,
+                      onProgress,
+                      throttle,
+                      onDispatch
+                  )
+                : await downloadDirectory(
+                      alias,
+                      remotePath,
+                      localPath,
+                      exclude,
+                      undefined,
+                      traversal,
+                      0,
+                      signal,
+                      '',
+                      style,
+                      accumulator,
+                      deadline,
+                      onProgress,
+                      throttle,
+                      onDispatch
+                  )
+            if (!preview) {
                 return buildDirectorySyncResult(result, warnings)
             }
-            const targetRemotePath = await resolveSftpUploadFileTarget(
-                alias,
-                localPath,
-                remotePath,
-                options.remotePathStyle,
-                options.deadline,
-                options.signal
-            )
-            const existed = await remoteExists(alias, targetRemotePath, options.deadline, options.signal)
-            const { size } = await uploadFile(
-                alias,
-                localPath,
-                targetRemotePath,
-                options.onProgress,
-                undefined,
-                undefined,
-                options.signal,
-                options.followSymlinks === true,
-                false,
-                remainingSftpTimeout(options.deadline, options.signal),
-                options.throttle
-            )
-            accumulator.addFile(size, existed)
-            return {
-                ...buildSyncResult(1, size, warnings, 0, { added: existed ? 0 : 1, updated: existed ? 1 : 0 }),
-                verification: await buildSingleFileVerification(
-                    alias,
-                    localPath,
-                    targetRemotePath,
-                    'upload',
-                    options.verifySha256 !== false,
-                    options.deadline,
-                    options.signal
-                ),
+            fileCount = traversal.files
+            estimatedBytes = traversal.bytes
+            if (upload) {
+                remoteTargetExists = preview.remoteTargetExists ?? false
+                wouldOverwrite = remoteTargetExists
+            } else {
+                remoteTargetExists = true
+                wouldOverwrite = fs.existsSync(localPath)
+                if (wouldOverwrite && !fs.statSync(localPath).isDirectory()) {
+                    throw new Error(`Local path exists and is not a directory: ${localPath}`)
+                }
             }
-        }
-
-        // download
-        const info = await getFileInfo(
-            alias,
-            remotePath,
-            remainingSftpTimeout(options.deadline, options.signal),
-            options.remotePathStyle,
-            options.signal
-        )
-        if (info.isDirectory && options.recursive === false) {
-            return {
-                success: false,
-                method: 'sftp',
-                operationStatus: 'failed',
-                stats: { added: 0, updated: 0, deleted: 0, skipped: 0, failed: 1 },
-                output:
-                    'recursive=false is not supported for directory sources; use a file ' +
-                    'source or enable recursion',
+        } else {
+            if (preview && !(localSource?.isFile() ?? remoteSource!.isFile)) {
+                throw new Error(`${upload ? 'Local' : 'Remote'} sync source is not a regular file or directory`)
             }
+            remainingSftpTimeout(deadline, signal)
+            const targetRemotePath = upload
+                ? await resolveSftpUploadFileTarget(alias, localPath, remotePath, style, deadline, signal)
+                : remotePath
+            const targetLocalPath = upload ? localPath : resolveSftpDownloadFileTarget(remotePath, localPath, style)
+            remoteTargetExists = !upload || (await remoteExists(alias, targetRemotePath, deadline, signal))
+            wouldOverwrite = upload ? remoteTargetExists : fs.existsSync(targetLocalPath)
+            if (!preview) {
+                const transferTimeout = remainingSftpTimeout(deadline, signal)
+                const { size } = upload
+                    ? await uploadFile(
+                          alias,
+                          targetLocalPath,
+                          targetRemotePath,
+                          onProgress,
+                          undefined,
+                          undefined,
+                          signal,
+                          followSymlinks === true,
+                          false,
+                          transferTimeout,
+                          throttle,
+                          onDispatch
+                      )
+                    : await downloadFile(
+                          alias,
+                          targetRemotePath,
+                          targetLocalPath,
+                          onProgress,
+                          undefined,
+                          signal,
+                          transferTimeout,
+                          throttle,
+                          onDispatch
+                      )
+                accumulator.addFile(size, wouldOverwrite)
+                timings.operation = Date.now() - operationStartedAt
+                return {
+                    ...buildSyncResult(1, size, warnings, 0, {
+                        added: wouldOverwrite ? 0 : 1,
+                        updated: wouldOverwrite ? 1 : 0,
+                    }),
+                    verification: await measureSyncPhase(timings, 'postTransferMetadata', () =>
+                        buildSingleFileVerification(
+                            alias,
+                            targetLocalPath,
+                            targetRemotePath,
+                            direction,
+                            options.verifySha256 !== false,
+                            deadline,
+                            signal
+                        )
+                    ),
+                }
+            }
+            if (!upload) {
+                validateLocalPathAgainstAllowList(targetLocalPath)
+                wouldOverwrite = (await existingDownloadTargetMode(targetLocalPath)) !== undefined
+            }
+            fileCount = 1
+            estimatedBytes = localSource?.size ?? remoteSource!.size
+            addSftpPreviewFile(preview, { path: remoteSource?.name ?? path.basename(localPath), size: estimatedBytes })
         }
-        if (info.isDirectory) {
-            const result = await downloadDirectory(
-                alias,
-                remotePath,
-                localPath,
-                options.exclude,
-                undefined,
-                {
-                    files: 0,
-                    directories: 0,
-                    bytes: 0,
-                },
-                0,
-                options.signal,
-                '',
-                options.remotePathStyle,
-                accumulator,
-                options.deadline,
-                options.onProgress,
-                options.throttle
-            )
-            return buildDirectorySyncResult(result, warnings)
-        }
-        remainingSftpTimeout(options.deadline, options.signal)
-        const targetLocalPath = resolveSftpDownloadFileTarget(remotePath, localPath, options.remotePathStyle)
-        const existed = fs.existsSync(targetLocalPath)
-        const { size } = await downloadFile(
-            alias,
-            remotePath,
-            targetLocalPath,
-            options.onProgress,
-            undefined,
-            options.signal,
-            remainingSftpTimeout(options.deadline, options.signal),
-            options.throttle
-        )
-        accumulator.addFile(size, existed)
+        const skipped = accumulator.toResult()
+        const localExists = fs.existsSync(localPath)
+        const localStats = localExists ? fs.lstatSync(localPath) : undefined
+        remainingSftpTimeout(deadline, signal)
         return {
-            ...buildSyncResult(1, size, warnings, 0, { added: existed ? 0 : 1, updated: existed ? 1 : 0 }),
-            verification: await buildSingleFileVerification(
-                alias,
-                targetLocalPath,
-                remotePath,
-                'download',
-                options.verifySha256 !== false,
-                options.deadline,
-                options.signal
-            ),
+            success: true,
+            method: 'sftp',
+            preview: {
+                fileCount,
+                estimatedBytes,
+                files: preview.files,
+                truncated: preview.files.length < fileCount,
+                skippedSymlinks: skipped.skippedSymlinks,
+                skippedUnsupported: skipped.skippedUnsupported,
+                maxFiles: SFTP_SYNC_MAX_FILES,
+                maxBytes: sourceIsDirectory ? SFTP_SYNC_MAX_BYTES : undefined,
+            },
+            commandSummary: {
+                dryRun: true,
+                direction,
+                recursive: options.recursive !== false,
+                followSymlinks: followSymlinks === true,
+                deleteRequested: options.delete === true,
+                deleteSupported: options.delete ? false : undefined,
+                excludeCount: exclude?.length ?? 0,
+                localExists,
+                localIsDirectory: localStats?.isDirectory(),
+                localIsSymlink: localStats?.isSymbolicLink(),
+                remoteTargetExists,
+                wouldOverwrite,
+            },
+            output: warnings.length ? `Warning: ${warnings.join('; ')}` : undefined,
         }
     } catch (err) {
         const result = buildDirectorySyncResult(accumulator.toResult(), warnings)
@@ -3443,11 +4156,19 @@ async function syncWithSftp(
             ...result,
             success: false,
             operationStatus: 'failed',
-            ...outcome,
+            ...(!options.dryRun || err instanceof SftpTraversalLimitError || outcome.failureStage === 'preflight'
+                ? outcome
+                : {}),
+            cancelled:
+                Boolean(
+                    options.signal?.aborted && !timedOut && !(options.signal.reason instanceof SessionChangedError)
+                ) || undefined,
             timedOut: timedOut || undefined,
             stats: { ...result.stats!, failed: Math.max(1, result.stats!.failed) },
             output: [result.output, err instanceof Error ? err.message : String(err)].filter(Boolean).join('; '),
         }
+    } finally {
+        timings.operation ??= Date.now() - operationStartedAt
     }
 }
 
@@ -3470,12 +4191,14 @@ async function uploadDirectory(
     accumulator: DirectoryTransferAccumulator = new DirectoryTransferAccumulator(),
     deadline?: number,
     onProgress?: (progress: TransferProgress) => void,
-    throttle?: (bytes: number) => Promise<void>
+    throttle?: (bytes: number) => Promise<void>,
+    onDispatch?: () => void
 ): Promise<DirectoryTransferResult> {
     throwIfAborted(signal)
 
     recordSftpDirectory(traversal, depth, localPath)
     const realPath = fs.realpathSync(localPath)
+    const readOnly = Boolean(inspectNames || traversal.preview)
     const ownSftp = !sharedSftp && !inspectNames
     const sftp = inspectNames
         ? undefined
@@ -3493,16 +4216,33 @@ async function uploadDirectory(
     try {
         validateLocalPathAgainstAllowList(localPath)
         remainingSftpTimeout(deadline, signal)
-        if (!inspectNames) {
-            await mkdir(alias, remotePath, true, sftp, remainingSftpTimeout(deadline, signal), style, signal)
+        if (traversal.preview) {
+            const exists = await sftpDirectoryExists(sftp!, remoteNormalize(style, remotePath), deadline, signal)
+            if (depth === 0) {
+                traversal.preview.remoteTargetExists = exists
+            }
+        } else if (!readOnly) {
+            await mkdir(
+                alias,
+                remotePath,
+                true,
+                sftp,
+                remainingSftpTimeout(deadline, signal),
+                style,
+                signal,
+                onDispatch
+            )
         }
         throwIfAborted(signal)
 
         const items = fs.readdirSync(localPath)
         // 先分类：目录串行（递归会自己并发文件）；文件并发上传，避免单 SSH session 上 channel 过多
         const subDirItems: string[] = []
-        const fileItems: { name: string; stats: fs.Stats }[] = []
+        const fileItems: string[] = []
         for (const item of items) {
+            if (readOnly) {
+                remainingSftpTimeout(deadline, signal)
+            }
             const itemRelativePath = relativeBase ? `${relativeBase}/${item}` : item
             if (matchesDirectoryExclude(itemRelativePath, exclude)) {
                 continue
@@ -3513,7 +4253,7 @@ async function uploadDirectory(
                 continue
             }
             if (!followSymlinks && stats.isSymbolicLink()) {
-                if (!inspectNames) {
+                if (!readOnly) {
                     console.warn(`[ssh_sync] skipping symlink: ${itemLocalPath}`)
                 }
                 accumulator.addSkippedSymlink()
@@ -3526,23 +4266,23 @@ async function uploadDirectory(
                 }
                 subDirItems.push(item)
             } else if (stats.isFile()) {
-                recordSftpFile(traversal, stats.size, depth, itemLocalPath)
-                fileItems.push({ name: item, stats })
+                recordSftpFile(traversal, stats.size, depth, itemLocalPath, itemRelativePath)
+                fileItems.push(item)
             } else {
                 accumulator.addSkippedUnsupported(itemRelativePath)
             }
         }
 
         if (inspectNames) {
-            inspectNames(remotePath, [...subDirItems, ...fileItems.map(({ name }) => name)])
-        } else {
+            inspectNames(remotePath, [...subDirItems, ...fileItems])
+        } else if (!readOnly) {
             // 文件并发上传
-            await runWithConcurrency(fileItems, SFTP_PARALLEL_LIMIT, async ({ name, stats }) => {
+            await runWithConcurrency(fileItems, SFTP_PARALLEL_LIMIT, async (name) => {
                 const itemLocalPath = path.join(localPath, name)
                 const itemRemotePath = remoteJoin(style, remotePath, name)
                 const existed = await sftpExists(sftp!, itemRemotePath, remainingSftpTimeout(deadline, signal), signal)
                 try {
-                    await uploadFile(
+                    const { size } = await uploadFile(
                         alias,
                         itemLocalPath,
                         itemRemotePath,
@@ -3553,9 +4293,10 @@ async function uploadDirectory(
                         followSymlinks,
                         false,
                         remainingSftpTimeout(deadline, signal),
-                        throttle
+                        limitSftpPayload(traversal, itemLocalPath, throttle),
+                        onDispatch
                     )
-                    accumulator.addFile(stats.size, existed)
+                    accumulator.addFile(size, existed)
                 } catch (error) {
                     accumulator.addFailed()
                     throw error
@@ -3583,7 +4324,8 @@ async function uploadDirectory(
                 accumulator,
                 deadline,
                 onProgress,
-                throttle
+                throttle,
+                onDispatch
             )
         }
     } finally {
@@ -3613,15 +4355,17 @@ async function downloadDirectory(
     accumulator: DirectoryTransferAccumulator = new DirectoryTransferAccumulator(),
     deadline?: number,
     onProgress?: (progress: TransferProgress) => void,
-    throttle?: (bytes: number) => Promise<void>
+    throttle?: (bytes: number) => Promise<void>,
+    onDispatch?: () => void
 ): Promise<DirectoryTransferResult> {
-    throwIfAborted(signal)
-
-    recordSftpDirectory(traversal, depth, remotePath)
-    const ownSftp = !sharedSftp
-    const sftp = sharedSftp ?? (await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline, signal), signal))
-
+    let checkingRootEntries = process.platform === 'win32' && depth === 0
+    let ownedSftp: SFTPWrapper | undefined
     try {
+        throwIfAborted(signal)
+        recordSftpDirectory(traversal, depth, remotePath)
+        const sftp =
+            sharedSftp ??
+            (ownedSftp = await getSftpWithinDeadline(alias, remainingSftpTimeout(deadline, signal), signal))
         validateLocalPathAgainstAllowList(localPath)
         const items = await listDir(
             alias,
@@ -3653,18 +4397,27 @@ async function downloadDirectory(
                 }
                 remoteNames.push(item.name)
             }
-            verifyWindowsDownloadNames(localPath, remoteNames, remainingSftpTimeout(deadline, signal))
+            await verifyWindowsDownloadNames(localPath, remoteNames, deadline, signal)
         }
         remainingSftpTimeout(deadline, signal)
+        checkingRootEntries = false
         validateLocalPathAgainstAllowList(localPath)
-        if (!fs.existsSync(localPath)) {
+        if (fs.existsSync(localPath)) {
+            if (!fs.statSync(localPath).isDirectory()) {
+                throw new Error(`Local path exists and is not a directory: ${localPath}`)
+            }
+        } else if (!traversal.preview) {
             fs.mkdirSync(localPath, { recursive: true })
+            onDispatch?.()
         }
         // 分类：文件并发下载,目录串行递归
         const fileItems: typeof items = []
         const dirItems: typeof items = []
         const symlinkItems: typeof items = []
         for (const item of items) {
+            if (traversal.preview) {
+                remainingSftpTimeout(deadline, signal)
+            }
             const itemRelativePath = relativeBase ? `${relativeBase}/${item.name}` : item.name
             if (matchesDirectoryExclude(itemRelativePath, exclude, item.isDirectory)) {
                 continue
@@ -3672,7 +4425,12 @@ async function downloadDirectory(
             if (item.isDirectory) {
                 dirItems.push(item)
             } else if (item.isFile) {
-                recordSftpFile(traversal, item.size, depth, item.path)
+                if (traversal.preview) {
+                    const target = path.join(localPath, item.name)
+                    validateLocalPathAgainstAllowList(target)
+                    await existingDownloadTargetMode(target)
+                }
+                recordSftpFile(traversal, item.size, depth, item.path, itemRelativePath)
                 fileItems.push(item)
             } else if (item.isSymlink) {
                 symlinkItems.push(item)
@@ -3681,26 +4439,29 @@ async function downloadDirectory(
             }
         }
 
-        await runWithConcurrency(fileItems, SFTP_PARALLEL_LIMIT, async (item) => {
-            const itemLocalPath = path.join(localPath, item.name)
-            const existed = fs.existsSync(itemLocalPath)
-            try {
-                await downloadFile(
-                    alias,
-                    item.path,
-                    itemLocalPath,
-                    onProgress,
-                    sftp,
-                    signal,
-                    remainingSftpTimeout(deadline, signal),
-                    throttle
-                )
-                accumulator.addFile(item.size, existed)
-            } catch (error) {
-                accumulator.addFailed()
-                throw error
-            }
-        })
+        if (!traversal.preview) {
+            await runWithConcurrency(fileItems, SFTP_PARALLEL_LIMIT, async (item) => {
+                const itemLocalPath = path.join(localPath, item.name)
+                const existed = fs.existsSync(itemLocalPath)
+                try {
+                    const { size } = await downloadFile(
+                        alias,
+                        item.path,
+                        itemLocalPath,
+                        onProgress,
+                        sftp,
+                        signal,
+                        remainingSftpTimeout(deadline, signal),
+                        limitSftpPayload(traversal, item.path, throttle),
+                        onDispatch
+                    )
+                    accumulator.addFile(size, existed)
+                } catch (error) {
+                    accumulator.addFailed()
+                    throw error
+                }
+            })
+        }
 
         for (const item of dirItems) {
             const itemLocalPath = path.join(localPath, item.name)
@@ -3718,18 +4479,24 @@ async function downloadDirectory(
                 accumulator,
                 deadline,
                 onProgress,
-                throttle
+                throttle,
+                onDispatch
             )
         }
 
         for (const item of symlinkItems) {
-            console.warn(`[ssh_sync] skipping remote symlink: ${item.path}`)
+            if (!traversal.preview) {
+                console.warn(`[ssh_sync] skipping remote symlink: ${item.path}`)
+            }
             accumulator.addSkippedSymlink()
         }
-    } finally {
-        if (ownSftp) {
-            sftp.end()
+    } catch (error) {
+        if (!checkingRootEntries) {
+            throw error
         }
+        throw syncPreflightError(error)
+    } finally {
+        ownedSftp?.end()
     }
 
     return accumulator.toResult()

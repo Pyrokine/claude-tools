@@ -100,7 +100,8 @@ OpenSSH 按原生规则处理 `Host`、`Match`、`Include` 和 `ProxyJump`，其
 
 每条命令使用独立 shell，`runAs`、`cwd` 和 `env` 显式指定，原终端的 `su` 或环境变量变更不作为新通道状态
 
-取消单项只针对已经验证的目标进程；断开 alias 关闭该 alias 的自有通道；MCP 退出关闭自身通道和子进程，用户 master 与终端连接保持打开
+取消单项只针对已经验证的目标进程；断开 alias 时关闭该 alias 的自有通道
+MCP 关停时停止受理新连接和传输，取消正在准备的连接，等待已受理的上传、下载和同步完成发布或清理临时文件，再关闭相应连接；用户的 OpenSSH master 与终端连接保持打开
 
 远端退出状态无法确认时，受影响 operation 保持 `unknown`；`ssh_reconnect`
 重新绑定配置所指的已有 master，不创建新的 master
@@ -226,21 +227,30 @@ ssh2 连接启用 TCP_NODELAY，减少交互命令和小文件 SFTP 请求之间
 | `ssh_quick_exec`    | 一次性执行：连接、执行、断开    |
 | `ssh_exec_script`   | 上传并执行远端临时脚本          |
 
+`ssh_exec` 超时后，原命令的远端状态未知，回执包含 `details.remoteProcessKnown=false`
+确认原命令状态后，再决定是否重新执行
+尚未启动且无需 PTY 或标准输入的长命令，可用 [`ssh_operation_start`](#可跟踪任务) 启动并取得 `operationId`
+
 `ssh_exec_script.interpreter` 表示可执行文件名或路径，选项通过 `interpreterArgs` 单独传递，例如 `interpreter="python3", interpreterArgs=["-I"]`
 数组每项作为独立参数转义，省略时沿用默认空参数；POSIX 默认使用 bash，Windows 默认使用连接 shell，保留 cmd 或 PowerShell 的脚本调用方式
+脚本从标准输入读数据时，使用 `stdin` 单独传入 UTF-8 内容，执行通道发送输入后关闭标准输入，输入不会写入临时脚本、解释器参数或命令文本，脚本仍可自行输出这些内容
 
 远端为 Windows 时，`ssh_exec_script` 给 PowerShell 脚本写入 UTF-8 BOM，避免 Windows
-PowerShell 将 Unicode 脚本误读为系统编码；CMD 脚本先切换到代码页 65001 再执行 UTF-8 内容，切换失败则终止；POSIX 脚本内容保持不变
+PowerShell 将 Unicode 脚本误读为系统编码；CMD 脚本先切换到代码页 65001 再执行 UTF-8 内容，切换失败则终止。Windows 两种连接 shell 都支持含空格的脚本路径，并返回所选解释器的退出码；POSIX 脚本内容保持不变
+
+脚本全程使用请求开始时选定的连接；alias 改绑时停止后续阶段，清理未完成时报告原临时文件未移除。`keepScript=true` 在脚本启动后保留临时文件，上传或准备失败时仍尝试清理；删除回执超时时，清理结果为未知
+SFTP 上传失败时，脚本不会执行，回执包含 `failureStage`、服务端已确认的字节数 `acknowledgedBytes`，以及服务端已返回的数值状态码 `sftpStatusCode`
+服务端只返回通用 `Failure`（`sftpStatusCode=4`）时，具体原因仍未知
 
 ### 可跟踪任务
 
-| 工具                   | 描述                                    |
-| ---------------------- | --------------------------------------- |
-| `ssh_operation_start`  | 启动可跟踪的长时间远端命令              |
-| `ssh_operation_status` | 读取状态、PID、退出码和输出计数         |
-| `ssh_operation_read`   | 按字节偏移读取有上限的 stdout 和 stderr |
-| `ssh_operation_cancel` | 校验进程身份后取消任务                  |
-| `ssh_operation_list`   | 列出未过期任务，可按 alias 过滤         |
+| 工具                   | 描述                                 |
+| ---------------------- | ------------------------------------ |
+| `ssh_operation_start`  | 启动可跟踪的长时间远端命令           |
+| `ssh_operation_status` | 立即读取状态，或在指定时限内等待终态 |
+| `ssh_operation_read`   | 按字节偏移读取有上限的输出           |
+| `ssh_operation_cancel` | 请求取消任务                         |
+| `ssh_operation_list`   | 列出未过期任务，可按 alias 过滤      |
 
 ### 文件操作
 
@@ -257,6 +267,7 @@ PowerShell 将 Unicode 脚本误读为系统编码；CMD 脚本先切换到代�
 
 `ssh_read_file` 接受普通文件，空文件返回空内容
 目录在打开读取流前被拒绝，并提示使用 `ssh_list_dir`；其他非普通目标返回类型错误
+`timeout` 分别限制每次 SFTP 操作，超时回执中的 `failureStage` 为 `sftp_acquisition`（获取通道）、`stat`（读取文件元数据）或 `read`（读取文件内容，含编码探测和 `lineRange`）
 
 ### PTY 会话（持久化交互式终端）
 
@@ -316,6 +327,8 @@ ssh_read_file(
 均拒绝读取；Windows 会话文件和临时下载文件在写入正文前设置并验证私有 DACL；Windows 脚本和 atomic 上传的临时文件先由 SFTP
 独占创建空文件，DACL 验证后才写入正文，清理也使用 SFTP
 
+脚本准备、ACL 校验和目录名称检查支持 Windows OpenSSH 默认的 `cmd` shell，这些检查需要远端 PowerShell，较长的名称列表不经过命令行传递；若 Windows PowerShell 无法在临时目录编译名称检查程序，传输在预检阶段停止
+
 Windows tracked operation 返回 PID 与创建时间；取消时检查进程命令行中的随机 marker 和创建时间，匹配后才执行
 `taskkill /T /F`；`cancellationStatus` 分别返回 `requested`、`unknown` 或 `unsupported`，关闭 SSH
 channel 不代表取消成功；DACL 和进程行为仍需原生 Windows 环境验收
@@ -340,6 +353,7 @@ ordinal 大小写规则，并查询已存在目标父目录的大小写敏感标
 `case_semantics_unverified`，此时没有上传或创建目录，dry-run 也不写入；已存在且启用大小写敏感的目录允许保留仅大小写不同的名称，不从祖先目录推断新目录的规则；没有候选时不增加
 PowerShell 或
 exec 要求，普通 SFTP-only 上传继续可用，POSIX 上传保留其名称语义
+下载到本地 Windows 目录时，名称检查收到取消后停止，不写入正在检查的目录；当普通文件的目标被非普通文件占用时，目录预览与实际下载均返回失败
 
 ## 使用示例
 
@@ -450,7 +464,7 @@ OpenSSH 配置准备按请求 alias、`configHost` 或初始连接地址登记�
 
 宿主取消请求后，批量命令与排队中的并行任务停止派发，`stopOnError=false` 同样生效
 脚本停止后续上传、权限准备和解释器执行，迟到的 sudo 通道不再接收密码
-脚本清理使用独立期限，最长 30000 ms，仅删除本次创建的临时文件
+脚本清理仅删除本次创建的临时文件，取得 SFTP 通道和等待删除应答共用独立期限，最长 30000 ms；应答超时后删除结果仍未知
 `keepScript=true` 在开始执行后保留脚本，上传或准备失败时仍执行清理
 取消仅关闭本次通道，其他请求及复用的 OpenSSH master 继续可用
 
@@ -513,7 +527,7 @@ POSIX 分类将 here-doc 正文视为输入，支持引用及部分引用 delimi
 
 ```
 ssh_operation_start(alias="server", command="long-running-job", maxOutputBytes=1048576, startTimeoutMs=30000)
-ssh_operation_status(operationId="op_xxx")
+ssh_operation_status(operationId="op_xxx", waitMs=5000)
 ssh_operation_read(operationId="op_xxx", stdoutOffset=0, stderrOffset=0, maxBytes=65536)
 ssh_operation_cancel(operationId="op_xxx")
 ```
@@ -534,6 +548,8 @@ listener 会在 SSH exec callback 返回前安装，极短命令即使立即输�
 channel 关闭但未提供退出码或信号时，tracked operation 同样进入 `unknown`，`exitCode=null`，保留输出、marker、PID 和 retention
 元数据
 重复命令前检查远端实际状态，已知退出码、信号与已确认取消继续保留各自终态
+
+`ssh_operation_status` 默认立即返回，传入 `waitMs` 可等待终态，范围为 1 至 30000 ms，等待超期时返回当前状态及 `waitTimedOut=true`，停止等待不影响任务本身
 
 POSIX tracked 命令使用可用的 `setsid -w` 等待实际命令，包括 `setsid` 派生子进程的情况；非零退出为
 `failed`，零退出仍可含 stderr 输出命令在 `sh` 下执行，`pipefail` 等 Bash 选项须显式使用 `bash -lc`；没有 `setsid`
@@ -572,7 +588,9 @@ ssh_read_file(alias="server", remotePath="/tmp/mcp-log-errors.txt", maxBytes=655
 
 日志查询由通用命令和文件工具组合完成；`ssh_exec_script.timeout` 分别限制临时脚本上传、权限准备和执行阶段，每阶段独立计时，显式值为正整数，最大 3600000 ms；清理阶段独立计时，使用请求值与 30000 ms 中的较小值，省略参数时为 30000 ms
 
-未传显式超时时，命令保持 30000 ms 默认值，SFTP 保持 600000 ms 默认值，宿主请求期限独立生效；长时间观察使用 `ssh_operation_start/status/read/cancel`，同步 exec 被宿主中止时远端进程停止状态仍为未知
+未传显式超时时，命令保持 30000 ms 默认值，SFTP 保持 600000 ms 默认值，宿主请求期限独立生效
+同步脚本超时或失去执行通道时，可返回 `operationStatus="unknown"` 和 `remoteProcessKnown=false`，再次执行前检查原任务
+要跟踪尚未启动的长脚本任务，将不含输入数据的脚本暂存到已授权的远端路径，再用 `ssh_operation_start` 指定解释器执行该脚本，通过 `ssh_operation_read` 读取输出、通过 `ssh_operation_status` 查询终态
 
 ### 设置环境变量
 
@@ -625,22 +643,17 @@ ssh_read_file(alias="server", remotePath="/var/log/app.log", offset=1048576, max
 ssh_read_file(alias="server", remotePath="/var/log/app.log", lineRange="120-180")
 ```
 
-`ssh_upload` 返回本地路径策略诊断、远端父目录探测、远端目标元数据和可选校验结果；默认省略 `verification`，显式请求
-`verifySize=true` 等校验后返回该字段
-`atomic=true`
-使用不可预测的同目录临时路径和 SFTP 独占创建，返回
-`diagnostics.tempRemotePath`，先对临时文件完成全部请求的校验，再 rename 到目标路径；响应使用 `finalRemotePath`
-表示最终目标，`verifiedRemotePath` 表示实际执行校验的路径，atomic 校验还会返回 `verifiedTempRemotePath`，
-`verification.actual.remotePath` 始终描述真正被校验的文件，即使该临时路径随后已被 rename，最终状态需要结合
-`targetReplaced` 和 `targetReplacementStatus` 判断；已有目标通过 OpenSSH `posix-rename@openssh.com`
-扩展替换，新目标使用标准 SFTP rename；客户端无法发出 rename 请求或服务端明确拒绝时返回
-`operationStatus="failed"`、`targetReplaced=false` 和
-`targetReplacementStatus="not_replaced"`，请求发出后丢失完成应答时，返回 `operationStatus="unknown"`、
-`targetReplaced=null` 和 `targetReplacementStatus="unknown"`，重试前应先检查目标内容；两种失败都会尝试清理临时文件；
-`verifySize`、`verifyMd5`、`verifyMode`、`verifyOwner`、`verifyMtime`
-会追加显式传输校验，父目录和目标探测、递归建目录、文件哈希、rename、临时文件清理都使用 SFTP，普通上传不依赖 GNU
-`stat`、`md5sum`、`sha256sum`、`mkdir`、`mv` 或
-`rm`，可用于禁用 exec 的 SFTP-only 服务和 BSD 系统，目录 manifest 校验也通过 SFTP 读取远端目录树
+`ssh_upload` 返回本地路径策略诊断、远端父目录探测、远端目标元数据和可选校验结果，使用 `verifySize`、`verifyMd5`、
+`verifyMode`、`verifyOwner` 或 `verifyMtime` 指定校验项
+`atomic=true` 时，工具在目标目录独占创建随机命名的临时文件，在 `diagnostics.tempRemotePath` 返回临时路径，全部指定校验通过后才执行 rename
+`finalRemotePath` 表示最终目标，`verifiedRemotePath`、`verifiedTempRemotePath`（仅原子上传）和 `verification.actual.remotePath` 在 rename 后仍指向校验时使用的路径
+
+已有目标使用 `posix-rename@openssh.com` 替换，新目标使用标准 SFTP rename
+未发出 rename 请求或服务端明确拒绝时，工具尝试删除临时文件，返回 `operationStatus="failed"`、`targetReplaced=false` 和 `targetReplacementStatus="not_replaced"`
+已发出 rename 请求但结果未确认时，返回 `operationStatus="unknown"`、`targetReplaced=null` 和 `targetReplacementStatus="unknown"`，工具跳过清理，重试前检查目标和临时路径
+
+父目录和目标探测、递归建目录、文件哈希、rename 和临时文件清理使用 SFTP，普通上传可用于 SFTP-only 服务，无需 GNU
+`stat`、`md5sum`、`sha256sum`、`mkdir`、`mv` 或 `rm`，目录 manifest 校验也通过 SFTP 读取远端目录树
 
 `ssh_download` 先以 `0600` mode 写入目标同目录的临时文件，SFTP 流关闭且传输字节数与 SFTP `stat`
 报告的大小一致后再 rename 到本地目标；新文件保持 `0600`；替换普通文件时保留其 `rwx`
@@ -655,13 +668,16 @@ user、cwd 和可用的后续读取建议，`ssh_read_file` 默认读取 1 MiB�
 `next_offset`；行范围读取不执行远端 shell 工具
 
 `ssh_upload`、`ssh_download`、`ssh_read_file`、`ssh_write_file`、`ssh_list_dir`、`ssh_file_info` 和 `ssh_mkdir`
-支持 `timeout`，默认 10 分钟，最大 1 小时，下载与失败诊断共用一次总期限
-取消或超期后停止远端探测，保留原错误与本地详情，其他文件工具仍按单个 SFTP 操作计时
-上传和写入已派发 OPEN、WRITE 或 CLOSE 且丢失完成应答时，返回 `operationStatus="unknown"`；服务端明确拒绝返回 `failed`
-上传前只读探测失败也返回 `failed`，`failureStage="preflight"`，已确认写入字节为 0
-`failureStage`、受影响路径与 `acknowledgedBytes` 保留已确认进度，`retryable=false` 表示写入不会自动重放，重写前检查路径状态
-原子上传失败单列临时路径与 `finalRemotePath`，临时写入失败保留最终目标；下载失败返回 `failed`，区分临时传输与
-`local_rename`，已有目标保持原内容
+支持 `timeout`，默认 10 分钟，最大 1 小时
+下载与失败诊断共用一次总期限，取消或超期后停止远端探测，保留原错误与本地详情
+下载失败返回 `failed`，区分临时传输与 `local_rename`，已有目标保持原内容
+
+宿主取消 `ssh_upload` 后，工具停止新的探测、传输、校验和 rename；上传已确认但校验中断时，保留 `transferSuccess=true`
+上传前只读探测失败返回 `operationStatus="failed"`、`failureStage="preflight"`，已确认写入字节为 0
+上传和写入已派发 OPEN、WRITE 或 CLOSE 但未收到确认时，返回 `operationStatus="unknown"`；服务端明确拒绝时返回 `failed`
+`failureStage`、受影响路径和 `acknowledgedBytes` 保留已确认进度；`retryable=false` 时先检查路径再重试
+原子上传失败单列临时路径与 `finalRemotePath`，临时写入失败保留最终目标。MCP 客户端仅显示 `ssh_upload` 或 `ssh_mkdir` 取消时，
+使用 `ssh_file_info` 检查受影响路径再重试
 
 `ssh_list_dir` 和 `ssh_file_info` 返回按 `07777` 掩码提取的数值 `mode`，`permissions` 用作展示，其中 setuid/setgid 使用
 `s`/`S`，sticky 使用 `t`/`T`；`verifyMode` 支持 `4755` 等四位八进制值和 `-rwsr-xr-x`
@@ -769,6 +785,17 @@ ssh_sync(..., delete=true, verify={deletions: true})
 会被明确拒绝，相对排除模式按源目录下的相对路径匹配，不含 `/` 的模式匹配每一级 basename
 尾部 `/` 将模式限定为目录，`provider/` 排除每一级同名目录及其内容，保留名为 `provider` 的普通文件
 
+`dryRun=true` 只读，不传输或删除文件，SFTP 的 `preview` 返回匹配的普通文件数、预计字节数、跳过的链接和不支持的条目数量，并在 16 KiB 的条目预算内列出最多 100 个相对路径及大小
+`preview.truncated` 表示文件清单未全部展示，单文件预览使用实际传输的目标路径，目标参数为目录时，`wouldOverwrite` 检查目录内将写入的文件
+SFTP 上传预览也检查已有的目录目标，包括各级子目录，目标需要是目录但实际为文件时，预览会报告失败
+
+SFTP 递归同步和预览共用服务端上限：`SSH_MCP_SFTP_MAX_FILES` 默认允许 10000 个匹配文件，`SSH_MCP_SFTP_MAX_BYTES` 默认限制总大小为 10 GiB
+预览成功时返回预计字节数及 `preview.maxFiles`、`preview.maxBytes`，上传或下载时，并发文件与子目录共用一份字节预算，超出剩余预算的数据不会写向目标
+文件数超限返回 `SFTP_SYNC_FILE_LIMIT` 和 `maxFiles`，字节数超限返回 `SFTP_SYNC_BYTE_LIMIT` 和 `maxBytes`
+`filesTransferred` 和 `bytesTransferred` 统计已确认传输完成的文件数和实测字节数，同步中途停止时也保留这些计数
+上传失败后远端可留下未传完的文件，下载失败则保留既有本地文件
+`verify.maxEntries`、`verify.maxFileBytes` 和 `verify.maxTotalBytes` 单独限制校验，可用 `dryRun` 规划较小批次
+
 单文件上传要求远端父目录存在，已知父目录缺失或父路径为文件时，在上传前返回 `failureStage="remote_prepare"` 和 `REMOTE_PARENT_NOT_FOUND` 或
 `REMOTE_PARENT_NOT_DIRECTORY`
 缺失目录使用 `ssh_mkdir` 创建，目录同步仍按递归创建规则执行
@@ -777,7 +804,13 @@ ssh_sync(..., delete=true, verify={deletions: true})
 客户端请求带 `_meta.progressToken` 时，SFTP 和 rsync 的单文件及递归同步按实际传输进度发送 `notifications/progress`，每秒最多一次
 `progress` 是递增通知序号，`message` 给出当前文件的字节数和百分比，总量已知时一并显示；未传 token 的调用保留相同传输结果
 取消后停止后续通知，通知失败产生 warning，并在可取得时返回 `progressWarning`，实际传输保留自身结果
-操作期限、客户端绝对请求期限和由进度重置的空闲期限分别生效
+操作期限、客户端绝对请求期限和由进度重置的空闲期限分别生效，rsync 的完成 `output` 保留有界的文件明细和统计，进度行不占用该预算，最近一次进度通过 `lastProgress` 返回
+
+长时间同步可用 `ssh_sync(..., background=true)` 在传输前取得 `operationId`，用 `ssh_operation_status` 查看状态与 `lastProgress`，任务结束后用 `ssh_operation_read` 从 `stdout` 读取同步结果 JSON
+同步在启动前就停止时，通过状态查看 `error`；结果最多保存 1 MiB，解析前检查 `stdoutTruncated`，终态记录保留 1 小时
+用 `ssh_operation_cancel` 请求停止同步，再查询终态。排队或读取删除基线期间收到取消或 alias 断开时，传输尚未派发，任务以 `cancelled` 结束；基线读取超时返回 `failed` 和 `timedOut=true`，其他基线错误返回 `failed` 和原因
+传输完成后取消已请求的校验时，任务以 `cancelled` 结束，结果保留 `transferSuccess=true`、已传文件数和字节数。一次同步的传输与校验使用同一连接；alias 改绑时，未完成的校验报告连接变化，已确认的传输结果保留
+传输结果为 `unknown` 时，检查已派发的文件写入、目录创建或删除。同一 alias 同时最多运行一个后台同步任务
 
 普通文件可在 upload 和 download 中使用 `verify.sha256`、`verify.owner`、`verify.mode` 与 Windows
 `verify.aclSddl`，校验目标为实际传输的文件，结果使用 `kind="single_file"`
@@ -801,47 +834,63 @@ MiB、总哈希字节 1 GiB，可通过 `verify.maxEntries`、`verify.maxFileByt
 `verifyOwner` 和 `verifyMode`，目录、download 或 dryRun 使用这两个字段时，工具在传输前拒绝请求
 文件和目录逐项校验均可使用 `verify.owner` 和 `verify.mode`
 校验不会自动执行 chown/chmod，SFTP 新目录使用目标端默认权限，新下载文件使用
-`0600`，覆盖既有本地普通文件保留其 rwx 内容和 owner 匹配不代表 mode 匹配，请求 mode 校验时，已完成的传输仍会因权限不同而返回校验失败
+`0600`，覆盖既有本地普通文件保留其 rwx；请求 mode 校验后，权限不同会令已完成的传输返回校验失败
+rsync 默认在接收方有权限时保留源属主和属组，设置 `preserveOwnerGroup=false` 后使用目标端的归属规则，不指定目标属主，`verify.owner` 仍比较源和目标的属主
 
-ssh2 session 在直连且存在已校验 key path 或可用 SSH agent 时选择 rsync，password、inline key 和 jump
-host 会使用 SFTP，因为独立 OpenSSH 进程无法安全继承对应路由或认证材料 OpenSSH master
-session 不经过这项凭证选择，也不回退到 SFTP，`preflightTimeout`、`connectTimeout` 和 `operationTimeout`
-分别限制能力预检、rsync SSH 建连和完整传输，默认值为 10 秒、30 秒和 10 分钟，不具备 rsync 条件的 session 会返回
-`rsyncProbe.status="skipped"`
-和路由判定原因，不再省略 probe 同步总期限也覆盖父目录元数据探测、SFTP 获取、逐文件传输和校验，同步之外的父目录探测保持 10
+对于具有已校验 key path 或可用 SSH agent 的 ssh2 直连，rsync 使用该连接已验证的远端地址和主机密钥，OpenSSH 使用本次专用配置，跳过本机 SSH 配置
+无法确认同一端点时，在当前会话使用 SFTP，并报告 `rsync_session_identity_unavailable`；password、inline key 和 jump host 使用 SFTP，OpenSSH master 会话复用原连接，不改用 SFTP
+Windows 客户端仅在路由和 `rsyncProfile` 允许使用 rsync 时检查密钥路径的 ACL
+
+本机和远端能力检查共用 `preflightTimeout`，默认 10 秒，包含 Windows 二次 rsync 探测所需的连接；超时返回 `phaseStatus.capabilityPreflight="failed"`，不具备 rsync 条件时返回 `rsyncProbe.status="skipped"`
+该连接超时时，`fallbackReason` 为 `rsync_connect_timeout`，SFTP 回退沿用原会话和剩余操作时间
+向 Windows 上传目录时，文件名预检超时会在传输前停止，并返回 `failureStage="preflight"`、`timedOut=true`、`timeout` 和 `phaseDurations.capabilityPreflight`
+OpenSSH master 会话的本机或远端 rsync 能力检查超时时，同步在传输前停止，返回 `failureStage="preflight"`、`timedOut=true`、`timeout` 和 `phaseDurations.capabilityPreflight`
+Windows SFTP 目录下载在派发前读取源元信息、打开根目录通道或检查文件名超时时，返回 `operationStatus="failed"` 和 `failureStage="preflight"`
+
+`phaseDurations` 分别记录各阶段耗时，单位为毫秒：`capabilityPreflight` 记录本机和远端的能力检查，Windows 的连接检查和二次 rsync 探测均计入该阶段，`connect` 单列连接检查的耗时
+`operation` 记录所选传输或预览，`postTransferMetadata` 记录 SFTP 单文件传输后读取大小、权限等元信息的耗时，`verification` 记录显式请求的校验耗时
+
+`connectTimeout` 和 `operationTimeout` 默认分别为 30 秒和 10 分钟，同步总期限也覆盖父目录元数据探测、SFTP 获取、逐文件传输和校验，同步之外的父目录探测保持 10
 秒默认期限取消或期限耗尽后，停止后续 OPEN、MKDIR 和 rename 请求，
 已经派发的请求仍可保持
 `unknown`
 本地与远端目录遍历、内容哈希、删除基线及传输后的 ACL 校验共用这条绝对期限
 校验超期会关闭本次持有的哈希流并停止后续检查，保留已完成的文件数、字节数与 `transferSuccess`，整体返回 `success=false`
-并明确报告校验超期
+并明确报告校验超期，`phaseStatus.operation` 表示传输阶段状态，`phaseStatus.verification` 和 `phaseDurations.verification` 分别记录请求校验的状态与耗时，`verification.failureStage` 区分超期与取消
+校验阶段使用剩余的 `operationTimeout`
 
 `bandwidthLimitKiBps` 为可选总传输限速，单位 KiB/s（1 KiB = 1024 bytes），适用于双向 rsync 和 SFTP，省略时保持原不限速行为，SFTP 并发文件和递归子目录共用本次限速，
 元数据和显式校验读取单独消耗资源，例如 `ssh_sync(..., bandwidthLimitKiBps=1024)` 请求 1 MiB/s
 
-取消运行中的 rsync 请求时，工具终止并等待本次自有本地进程组，保留已报告的文件明细、删除计数和 `lastProgress`，返回 `cancelled=true`、`operationStatus="unknown"`，
-已派发的远端写入和删除需要检查实际状态，alias、其他请求和复用的 OpenSSH master 保持可用
+取消运行中的 rsync 请求时，工具终止并等待本次本地进程组，保留已报告的文件明细、删除计数和 `lastProgress`
+退出结果未确认时返回 `cancelled=true`、`operationStatus="unknown"`，先检查已派发的远端写入和删除
+收到退出码 0 后，取消剩余输出读取时传输仍为 `completed`，提前停止读取会报告 `outputTruncated=true`
+alias、其他请求和复用的 OpenSSH master 保持可用；rsync 未启动时返回 `operationStatus="failed"`，传输尚未派发
+后台同步保存的 JSON 正文与状态查询使用同一 `status`，`operationStatus` 单独表示传输结果，后续校验失败时仍保留已完成的传输结果
 
 目录 `checks` 使用 `null` 表示未请求，`true` 表示已执行且匹配，`false` 表示不匹配，顶层 `verificationStatus` 区分未请求、跳过、匹配、不匹配和错误，
 显式单文件 SHA-256 校验只完整读取每端一次，并将摘要共享给 `transportVerification`，保留字节预算及元数据稳定性检查
 
+`ssh_write_file(..., mode="0600")` 以指定的 POSIX 权限创建普通文件，接受 `0000` 至 `0777` 的八进制字符串，允许省略首位 `0`
+指定 `mode` 时拒绝已有目标及 `append=true`，工具核实打开文件的权限后才发送内容，远端应用了不同权限或无法读取权限时返回失败，已确认创建的空文件会保留
+成功时返回实际 `mode` 和 `permissions`，省略 `mode` 保留既有写入和追加行为，Windows 使用 ACL 并拒绝此参数
+
 `ssh_mkdir` 使用 SFTP 登录身份，命令 `runAs` 单独生效，响应包含 `loginUser`、`runAs`、`creationIdentity="sftp_login"` 和实际数值 `owner`、
-`group`、`mode` 及 `permissions`，后续目录访问由返回的权限决定，工具保持既有属主和权限策略
-创建已确认后，后续元信息读取失败时返回 `success=true`、`operationStatus="completed"`、`retryable=false` 和 `metadataStatus="unavailable"`，
-`metadataError` 按既有错误格式保留元信息读取错误及超时详情，未取得的 `owner`、`group`、`mode` 和 `permissions` 省略，使用 `ssh_file_info` 重新读取元信息，目录创建自身失败时保留原错误响应
+`group`、`mode` 及 `permissions`，后续目录访问由返回的权限决定
+宿主取消后，工具停止创建后续目录和读取元信息，已创建的目录保留
+创建已确认且元信息因取消或读取失败而不可用时，结果保留 `success=true`、`operationStatus="completed"`、`retryable=false` 和 `metadataStatus="unavailable"`
+`metadataError` 保留原因及超时详情，使用 `ssh_file_info` 读取已省略的 `owner`、`group`、`mode` 和 `permissions`
+MKDIR 已派发且结果未确认时，返回 `operationStatus="unknown"`、`failureStage="mkdir"` 和对应的 `mkdirPath`，再次创建前检查该路径，目录同步在此状态下仍保留已传文件数和字节数
 
 目录根摘要按路径的 UTF-8 字节排序，不依赖枚举顺序或 locale，大小写不同与 NFC/NFD 不同的名称保持独立，不归一化文件名
 
-rsync 模式设置
-`StrictHostKeyChecking=accept-new`，SFTP 使用已建立 ssh2 连接的 known_hosts 策略完整的 OpenSSH 主机证书和配置策略通过复用已有
-OpenSSH
-master 使用 SFTP 不支持
+完整的 OpenSSH 主机证书和配置策略通过已有 OpenSSH master 使用，SFTP 不支持
 `delete=true`，此类请求会明确失败，不会报告已经删除 rsync 从完整 stdout 流按完整明细行统计上传和下载，展示预览单独限制长度，
 `outputTruncated`
 表示预览省略了尾部文本
 
-符号链接被跳过时，校验会说明目录不完整，download 可排除这些链接后重新同步和校验，`followSymlinks`
-只控制 upload，目录传输失败会保留已知成功文件数、字节数和失败计数单文件在上传完成或原子下载发布后立即登记文件数与字节数，再执行哈希校验校验超时保留这些计数，校验状态返回
+显式选择符号链接作为下载源时，下载该链接指向的文件或目录。下载目录时跳过目录内部的链接，源目录本身是链接时也遵守此规则；这些条目导致校验不完整时，可排除它们再同步和校验，`followSymlinks` 只控制上传
+目录传输失败时保留已完成文件数、字节数和失败计数。单文件在上传完成或原子下载发布后登记文件数与字节数，再执行哈希校验，校验超时保留这些计数，校验状态返回
 `unknown`，字节传完不代表哈希匹配；部分文件完成后发生超时，远端状态仍可为 `unknown`
 
 SFTP 在全部 WRITE 与 CLOSE 收到成功应答后才计入上传成功文件，WRITE 失败或写入流提前关闭时返回传输失败，包含未触发 error 事件的情况
@@ -851,8 +900,11 @@ SFTP 在全部 WRITE 与 CLOSE 收到成功应答后才计入上传成功文件�
 的同目录名称检查使用目标目录原生大小写属性与 ordinal 比较，保留精确同名更新，
 无法取得原生名称语义时明确报错
 
-`ssh_upload(timeout=...)` 将该期限应用于每次元数据、摘要、传输、校验、rename 和清理操作，清理失败单独报告 tracked
-operation 终态输出以残缺 UTF-8 字符结束时明确返回编码错误；运行中的未完成字符仍可等待后续字节
+`ssh_upload(timeout=...)` 将该期限应用于每次元数据读取、摘要计算、传输、校验和 rename
+临时文件清理使用独立期限，仅处理已确认属于本次上传且仍在同一连接上的临时文件，取消后开始的清理最长 30 秒
+OPEN 或 rename 结果未确认时保留现场供检查，清理失败单独报告
+
+跟踪任务的终态输出以残缺 UTF-8 字符结束时返回编码错误；运行中的未完成字符仍可等待后续字节
 
 ### 持久化 PTY 会话（top、tmux 等）
 

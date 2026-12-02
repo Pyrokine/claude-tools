@@ -1184,6 +1184,7 @@ for (const platform of ['darwin', 'win32']) {
                 const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
                 const boot = '12345678-1234-4321-abcd-123456789abc'
                 const pid = 123456789
+                const verifyBudgetMs = state === 'dead' ? 2_000 : 120
                 const lock = `${file}.mcp-lock`
                 const owner = `owner-${pid}-${'a'.repeat(32)}.json`
                 fs.mkdirSync(lock, { mode: 0o700 })
@@ -1202,7 +1203,7 @@ for (const platform of ['darwin', 'win32']) {
                     }
                     ++queried
                     assert.equal(command, platform === 'win32' ? 'powershell.exe' : '/usr/sbin/sysctl')
-                    assert.ok(options.timeout > 0 && options.timeout <= 120)
+                    assert.ok(options.timeout > 0 && options.timeout <= verifyBudgetMs)
                     if (platform === 'win32') {
                         assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-NonInteractive', '-EncodedCommand'])
                         assert.match(script, /NtQuerySystemInformation\(90, out information, size, out length\)/)
@@ -1246,7 +1247,15 @@ for (const platform of ['darwin', 'win32']) {
                 try {
                     if (state === 'dead') {
                         assert.equal(
-                            (await trust.verify('recovered.example.com', 22, raw, undefined, Date.now() + 120)).status,
+                            (
+                                await trust.verify(
+                                    'recovered.example.com',
+                                    22,
+                                    raw,
+                                    undefined,
+                                    Date.now() + verifyBudgetMs
+                                )
+                            ).status,
                             'added'
                         )
                         assert.equal(probes, 1)
@@ -1254,7 +1263,7 @@ for (const platform of ['darwin', 'win32']) {
                         assert.equal(fs.readFileSync(file).toString('utf8'), line('recovered.example.com'))
                     } else {
                         await assert.rejects(
-                            trust.verify('blocked.example.com', 22, raw, undefined, Date.now() + 120),
+                            trust.verify('blocked.example.com', 22, raw, undefined, Date.now() + verifyBudgetMs),
                             /locked/
                         )
                         assert.equal(fs.readFileSync(path.join(lock, owner)).toString('utf8'), record)

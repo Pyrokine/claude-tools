@@ -37,17 +37,21 @@ const maxOutputSizeSchema = z
     .optional()
     .describe('stdout/stderr 各自的 UTF-8 字节上限，超过后截断并返回提示')
 
+const stdinSchema = z
+    .string()
+    .optional()
+    .describe('以 UTF-8 写入执行通道的标准输入并发送 EOF；省略时保持原行为，输入独立于命令和脚本内容')
+
 const execSchema = z.object({
-    stdin: z
-        .string()
-        .optional()
-        .describe('以 UTF-8 写入命令标准输入并发送 EOF，省略时保持原输入行为；输入不加入命令、日志或错误'),
+    stdin: stdinSchema,
     alias: z.string().describe('连接别名'),
     command: z.string().describe('要执行的命令'),
     timeout: z
         .number()
         .optional()
-        .describe('超时（毫秒），默认 30000，长时间命令可设更大值如 600000（10 分钟），或用 ssh_pty_start 替代'),
+        .describe(
+            '超时（毫秒），默认 30000；尚未启动且无需 PTY 或 stdin 的长命令可用 ssh_operation_start 跟踪，交互命令可用 ssh_pty_start'
+        ),
     cwd: z.string().optional().describe('工作目录（可选）'),
     env: z.record(z.string(), z.string()).optional().describe('额外环境变量'),
     pty: z.boolean().optional().describe('是否使用 PTY 模式（用于 top 等交互式命令）'),
@@ -124,6 +128,7 @@ const execParallelSchema = z.object({
 const execScriptSchema = z.object({
     alias: z.string().describe('连接别名'),
     script: z.string().describe('脚本内容'),
+    stdin: stdinSchema,
     interpreter: z.string().optional().describe('解释器可执行文件名或路径，POSIX 默认 bash，Windows 默认连接 shell'),
     interpreterArgs: z
         .array(z.string().refine((value) => !value.includes('\0'), '解释器参数不能包含 NUL'))
@@ -428,13 +433,12 @@ async function handleExecParallel(
     }
 }
 
-async function cleanupRemoteScript(alias: string, remotePath: string, timeout?: number): Promise<string | undefined> {
+async function cleanupRemoteScript(
+    cleanup: (timeout?: number) => Promise<void>,
+    timeout?: number
+): Promise<string | undefined> {
     try {
-        await fileOps.removeRemoteFile(
-            alias,
-            remotePath,
-            Math.min(timeout ?? DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS)
-        )
+        await cleanup(Math.min(timeout ?? DEFAULT_EXEC_TIMEOUT_MS, DEFAULT_EXEC_TIMEOUT_MS))
         return undefined
     } catch (error) {
         return error instanceof Error ? error.message : String(error)
@@ -486,12 +490,17 @@ async function prepareRemoteScript(
     }
 }
 
+const SCRIPT_TRACKING_HINT =
+    '同步脚本的远端进程状态未知；要跟踪尚未启动的长任务，请用 ssh_operation_start 执行命令或调用已暂存的脚本'
+
 async function handleExecScript(
     args: z.infer<typeof execScriptSchema>,
     extra?: RequestHandlerExtra<ServerRequest, ServerNotification>
 ) {
     let remotePath: string | undefined
     let remoteSftpPath: string | undefined
+    const assertCurrentSession = fileOps.bindRemoteSession(args.alias)
+    const cleanup = fileOps.bindRemoteFileCleanup(args.alias, () => remoteSftpPath!)
     let ownsRemotePath = false
     let executionStarted = false
     try {
@@ -523,16 +532,11 @@ async function handleExecScript(
         if (windows) {
             const suffix = interpreter.toLowerCase().startsWith('cmd') ? '.cmd' : '.ps1'
             const name = `mcp-ssh-script-${randomUUID()}${suffix}`
-            const tempResult = await sessionManager.exec(
-                args.alias,
-                encodedPowershell(windowsTemporaryPathScript(name)),
-                {
-                    timeout: args.timeout,
-                    signal: extra?.signal,
-                    useLoginUser: true,
-                    maxOutputSize: 4096,
-                }
-            )
+            const tempResult = await sessionManager.execWindowsControl(args.alias, windowsTemporaryPathScript(name), {
+                timeout: args.timeout,
+                signal: extra?.signal,
+                maxOutputSize: 4096,
+            })
             if (!tempResult.success) {
                 return formatError(
                     new Error(
@@ -551,6 +555,7 @@ async function handleExecScript(
             ) {
                 return formatError(new Error('Remote Windows temporary directory lookup failed'))
             }
+            assertCurrentSession()
             remoteSftpPath = sftpPath(remotePath, sessionManager.getRemotePathStyle(args.alias))
             await fileOps.prepareWindowsRemotePrivateFile(
                 args.alias,
@@ -578,6 +583,7 @@ async function handleExecScript(
         if (!remoteSftpPath) {
             return formatError(new Error('Remote temporary script path was not created'))
         }
+        assertCurrentSession()
         await fileOps.writeFile(
             args.alias,
             remoteSftpPath,
@@ -587,24 +593,25 @@ async function handleExecScript(
             extra?.signal
         )
         extra?.signal.throwIfAborted()
+        assertCurrentSession()
         if (!windows) {
             await prepareRemoteScript(args.alias, remotePath, effectiveUser, loginUser, args.timeout, extra?.signal)
         }
 
-        const command = windows
-            ? interpreterArgs.length > 0
-                ? encodedPowershell(
-                      `& ${[interpreter, ...interpreterArgs].map(quotePowershell).join(' ')} ` +
-                          (interpreter.toLowerCase().startsWith('cmd')
-                              ? `/D /V:OFF /S /C ${quotePowershell(`"${remotePath.replace(/"/g, '""')}"`)}`
-                              : `-File ${quotePowershell(remotePath)}`) +
-                          '; exit $LASTEXITCODE'
-                  )
-                : interpreter.toLowerCase().startsWith('cmd')
-                  ? `cmd.exe /D /C "${remotePath.replace(/"/g, '""')}"`
-                  : encodedPowershell(`& ${quotePowershell(remotePath)}; if (-not $?) { exit 1 }`)
-            : [interpreter, ...interpreterArgs, remotePath].map(escapeShellArg).join(' ')
+        let command: string
+        if (windows) {
+            const launch = [interpreter, ...interpreterArgs].map(quotePowershell).join(' ')
+            // cmd /S would strip the quotes that protect spaces in the script path.
+            const fileArgs = interpreter.toLowerCase().startsWith('cmd')
+                ? `/D /V:OFF /C ${quotePowershell(`"${remotePath}"`)}`
+                : `${interpreterArgs.length === 0 ? '-NoProfile -NonInteractive ' : ''}-File ${quotePowershell(remotePath)}`
+            const runner = `& ${launch} ${fileArgs}; exit $LASTEXITCODE`
+            command = sessionManager.getCommandShell(args.alias) === 'cmd' ? encodedPowershell(runner) : runner
+        } else {
+            command = [interpreter, ...interpreterArgs, remotePath].map(escapeShellArg).join(' ')
+        }
         const execOptions = {
+            stdin: args.stdin,
             timeout: args.timeout,
             signal: extra?.signal,
             cwd: args.cwd,
@@ -613,6 +620,7 @@ async function handleExecScript(
             runAs: args.targetUser ?? args.runAs,
         }
         extra?.signal.throwIfAborted()
+        assertCurrentSession()
         // noinspection JSUnusedAssignment -- read by the failure cleanup path
         executionStarted = true
         const result = args.targetUser
@@ -620,7 +628,7 @@ async function handleExecScript(
             : await sessionManager.exec(args.alias, command, execOptions)
         const cleanupWarning =
             remoteSftpPath && ownsRemotePath && args.keepScript !== true
-                ? await cleanupRemoteScript(args.alias, remoteSftpPath, args.timeout)
+                ? await cleanupRemoteScript(cleanup, args.timeout)
                 : undefined
 
         return formatResult({
@@ -628,13 +636,25 @@ async function handleExecScript(
             remotePath: args.keepScript ? remotePath : undefined,
             kept: args.keepScript === true,
             cleanupWarning,
+            ...(result.operationStatus === 'unknown'
+                ? { remoteProcessKnown: false, trackingHint: SCRIPT_TRACKING_HINT }
+                : {}),
         })
     } catch (error) {
         const cleanupWarning =
             remoteSftpPath && ownsRemotePath && (args.keepScript !== true || !executionStarted)
-                ? await cleanupRemoteScript(args.alias, remoteSftpPath, args.timeout)
+                ? await cleanupRemoteScript(cleanup, args.timeout)
                 : undefined
-        return formatError(error, { ...sftpOperationOutcome(error), cleanupWarning })
+        const outcome = sftpOperationOutcome(error)
+        const processUnknown =
+            executionStarted && (outcome.operationStatus === 'unknown' || executionFailure(error).timedOut === true)
+        return formatError(error, {
+            ...outcome,
+            cleanupWarning,
+            ...(processUnknown
+                ? { operationStatus: 'unknown', remoteProcessKnown: false, trackingHint: SCRIPT_TRACKING_HINT }
+                : {}),
+        })
     }
 }
 
@@ -644,9 +664,9 @@ export function registerExecTools(server: McpServer): void {
     server.registerTool(
         'ssh_exec',
         {
-            description: `在远程服务器执行命令
-
-返回: stdout, stderr, exitCode, duration`,
+            description:
+                '在远程服务器执行命令，返回 stdout、stderr、exitCode 和 duration\n' +
+                '超时后原命令的远端状态未知；要跟踪尚未启动且无需 PTY 或 stdin 的长命令，请用 ssh_operation_start',
             inputSchema: execSchema,
         },
         (args, extra) => handleExec(args, extra)
@@ -718,6 +738,7 @@ export function registerExecTools(server: McpServer): void {
             description:
                 '上传远端临时脚本并执行，默认执行后清理脚本；timeout 分别限制上传、准备和执行阶段，最大 3600000 ms；' +
                 '清理独立计时，使用请求值与 30000 ms 中的较小值，省略时为 30000 ms；' +
+                '上传失败时返回 SFTP failureStage、acknowledgedBytes 和可用的 sftpStatusCode；' +
                 '宿主中止后远端进程停止状态未知，长任务用 ssh_operation_start/status/read/cancel',
             inputSchema: execScriptSchema,
         },

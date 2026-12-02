@@ -543,14 +543,80 @@ test('disconnectAll cancels aliases that only have pending connections', async (
     const secondConnection = pendingConnect(manager, 'second', port)
 
     assert.equal(manager.pendingConnections.size, 2)
-    await manager.disconnectAll()
-
-    await assert.rejects(firstConnection, /cancelled/)
-    await assert.rejects(secondConnection, /cancelled/)
+    await Promise.all([
+        assert.rejects(firstConnection, /cancelled/),
+        assert.rejects(secondConnection, /cancelled/),
+        manager.disconnectAll(),
+    ])
     assert.equal(manager.pendingConnections.size, 0)
     assert.equal(manager.connectInFlight.size, 0)
     assert.equal(manager.sessions.size, 0)
 })
+
+test(
+    'W-05 shutdown closes admission and waits for connection preparation and owned resources',
+    { timeout: 5000 },
+    async (t) => {
+        const { manager } = createManager(t)
+        const config = { alias: 'existing', host: 'example.invalid', port: 22, username: 'fixture' }
+        manager.sessions.set('existing', createSession({ end() {} }))
+        manager.scheduleReconnect('existing')
+        const existing = manager.sessions.get('existing')
+        let release
+        const work = new Promise((resolve) => {
+            release = resolve
+        })
+        let preparingSignal
+        const prepared = manager.prepareConnection(undefined, async (signal) => {
+            preparingSignal = signal
+            await work
+            return config
+        })
+        const rejectedPreparation = assert.rejects(prepared, /shutting down/)
+        let finishConnect
+        let connectingSignal
+        manager.connectInternal = async (_config, _alias, pending) => {
+            connectingSignal = pending.signal
+            await new Promise((resolve) => {
+                finishConnect = resolve
+            })
+            connectingSignal.throwIfAborted()
+        }
+        const pending = manager.connect({ ...config, alias: 'in-flight' })
+        const rejectedConnect = assert.rejects(pending, /cancelled/)
+        let stopped = false
+        const child = new EventEmitter()
+        manager.trackLocalResource(child, () => {
+            stopped = true
+        })
+        let drained = false
+        const shutdown = manager.shutdown().then(() => {
+            drained = true
+        })
+        await assert.rejects(manager.connect(config), /shutting down/)
+        await assert.rejects(manager.reconnect('existing'), /shutting down/)
+        await assert.rejects(
+            manager.prepareConnection('late', () => assert.fail('late OpenSSH preparation')),
+            /shutting down/
+        )
+        assert.equal(preparingSignal.aborted, true)
+        assert.equal(connectingSignal.aborted, true)
+        await rejectedConnect
+        assert.equal(existing.reconnectTimer, undefined)
+        assert.equal(manager.sessions.size, 0)
+        assert.equal(stopped, true)
+        child.emit('close')
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.equal(drained, false)
+        release()
+        await rejectedPreparation
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.equal(drained, false)
+        finishConnect()
+        await shutdown
+        await assert.rejects(manager.connect(config), /shutting down/)
+    }
+)
 
 test('openOperationStream rejects a delayed exec callback after disconnect and reconnect', async (t) => {
     const { manager } = createManager(t)

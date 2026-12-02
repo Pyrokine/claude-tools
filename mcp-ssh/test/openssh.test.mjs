@@ -192,14 +192,19 @@ test(
             assert.equal((await sessionManager.exec(alias, 'printf alive')).stdout, 'alive')
         }
 
-        const shell = await manager.exec(
-            'one',
-            'set -o pipefail; values=(first second); [[ ${values[1]} == second ]] && printf bash; exit 7'
-        )
-        assert.equal(shell.stdout, 'bash')
+        const shell = await manager.exec('one', 'printf posix; exit 7')
+        assert.equal(shell.stdout, 'posix')
         assert.equal(shell.exitCode, 7)
         assert.equal(shell.failureKind, 'remote_command')
         assert.equal(shell.stderr, '')
+        if (path.basename(os.userInfo().shell ?? '') === 'bash') {
+            const bash = await manager.exec(
+                'one',
+                'set -o pipefail; values=(first second); [[ ${values[1]} == second ]] && printf bash; exit 7'
+            )
+            assert.equal(bash.stdout, 'bash')
+            assert.equal(bash.exitCode, 7)
+        }
 
         assert.equal(manager.disconnect('one'), true)
         assert.equal((await manager.exec('two', 'printf remaining')).stdout, 'remaining')
@@ -713,6 +718,88 @@ test(
                 testMasterAlive: f.master.exitCode === null,
             })
         )
+    }
+)
+
+test(
+    'R-07: native ssh2 key and agent rsync verify files on the authenticated endpoint',
+    {
+        skip: process.platform !== 'linux',
+    },
+    async (t) => {
+        const f = await fixture(t)
+        const key = path.join(f.directory, 'key')
+        const source = path.join(f.directory, 'source.txt')
+        fs.writeFileSync(source, 'synthetic rsync payload')
+        const scratch = path.join(f.directory, "pin's working directory")
+        fs.mkdirSync(scratch, { mode: 0o700 })
+        const temporary = process.env.TMPDIR
+        process.env.TMPDIR = scratch
+        t.after(() => {
+            if (temporary === undefined) {
+                delete process.env.TMPDIR
+            } else {
+                process.env.TMPDIR = temporary
+            }
+        })
+        const sockets = fs.mkdtempSync(path.join(process.env.SSH_MCP_TEST_SOCKET_DIR ?? os.tmpdir(), 'a-'))
+        const agentPath = path.join(sockets, 'agent')
+        const agent = spawn('ssh-agent', ['-D', '-a', agentPath], { stdio: 'ignore' })
+        t.after(async () => {
+            await stop(agent)
+            fs.rmdirSync(sockets)
+        })
+        await waitFor(() => fs.existsSync(agentPath) || agent.exitCode !== null, 'fixture SSH agent')
+        assert.equal(agent.exitCode, null)
+        const add = spawnSync('ssh-add', [key], {
+            encoding: 'utf8',
+            timeout: 5000,
+            env: { ...process.env, SSH_AUTH_SOCK: agentPath },
+        })
+        assert.ifError(add.error)
+        assert.equal(add.status, 0, add.stderr)
+        const entries = new Map()
+        registerFileTools({
+            registerTool(name, _schema, handler) {
+                entries.set(name, handler)
+            },
+        })
+        t.after(() => sessionManager.disconnectAll())
+        for (const [mode, auth] of Object.entries({
+            key: { privateKeyPath: key, agent: 'none' },
+            agent: { agent: agentPath },
+        })) {
+            const alias = `direct-${mode}`
+            await sessionManager.connect({ host: '127.0.0.1', port: f.port, username: f.user, alias, ...auth })
+            const verified = sessionManager.getSessionConnectionInfo(alias)
+            assert.match(verified.hostKey.fingerprint, /^SHA256:/)
+            const knownHosts = path.join(root, '.ssh', 'known_hosts')
+            const pin = fs.readFileSync(knownHosts).toString('utf8')
+            const scratchBefore = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('mcp-ssh-rsync-'))
+            const target = path.join(f.directory, `uploaded-${mode}.txt`)
+            const downloaded = path.join(f.directory, `downloaded-${mode}.txt`)
+            for (const [direction, localPath] of [
+                ['upload', source],
+                ['download', downloaded],
+            ]) {
+                const response = await entries.get('ssh_sync')({
+                    alias,
+                    localPath,
+                    remotePath: target,
+                    direction,
+                    verify: { sha256: true },
+                })
+                const result = JSON.parse(response.content[0].text)
+                assert.equal(result.method, 'rsync', JSON.stringify(result))
+                assert.equal(result.verificationStatus, 'matched', JSON.stringify(result))
+            }
+            assert.equal(fs.readFileSync(downloaded, 'utf8'), 'synthetic rsync payload')
+            assert.equal(fs.readFileSync(knownHosts, 'utf8'), pin)
+            assert.deepEqual(
+                fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('mcp-ssh-rsync-')),
+                scratchBefore
+            )
+        }
     }
 )
 
