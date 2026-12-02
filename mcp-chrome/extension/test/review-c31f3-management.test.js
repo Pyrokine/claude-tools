@@ -151,10 +151,14 @@ for (const [action, params, hold] of cases) {
         test(
             `C31F3-02 production ${action} rechecks ${stop} after asynchronous native preflight`,
             { timeout: 10000 },
-            async () => {
+            async (t) => {
                 await fixture(async ({ state, actions, context, controller }) => {
                     state.hold = hold;
-                    const args = { ...params, ...(stop === 'deadline' ? { deadline: Date.now() + 100 } : {}) };
+                    let now = Date.now();
+                    if (stop === 'deadline') {
+                        t.mock.method(Date, 'now', () => now);
+                    }
+                    const args = { ...params, ...(stop === 'deadline' ? { deadline: now + 100 } : {}) };
                     const operation = actions.execute(action, args, context);
                     const rejected = assert.rejects(operation, (error) => {
                         const detail = JSON.parse(error.message).error;
@@ -167,7 +171,7 @@ for (const [action, params, hold] of cases) {
                     if (stop === 'cancel') {
                         controller.abort('stop while native read is held');
                     } else {
-                        await delay(Math.max(0, args.deadline - Date.now()) + 1);
+                        now = args.deadline;
                     }
                     state.release.resolve();
                     await rejected;

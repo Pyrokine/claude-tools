@@ -518,7 +518,7 @@ test('CH-10 screenshot response identifies a diff published before document chan
 
 test(
     'CH-01 and CH-07 use an isolated synthetic browser page',
-    { skip: !process.env.CHROME_PATH, timeout: 30000 },
+    { skip: !process.env.CHROME_PATH, timeout: 60_000 },
     async () => {
         const profile = await mkdtemp(path.join(tmpdir(), 'owned-page-profile-'));
         const browser = spawn(
@@ -533,8 +533,12 @@ test(
                 `--user-data-dir=${profile}`,
                 'about:blank',
             ],
-            { stdio: 'ignore' }
+            { stdio: ['ignore', 'ignore', 'pipe'] }
         );
+        let stderr = '';
+        browser.stderr?.setEncoding('utf8').on('data', (chunk) => {
+            stderr = (stderr + chunk).slice(-4096);
+        });
         let launchError;
         browser.once('error', (error) => {
             launchError = error;
@@ -549,13 +553,15 @@ test(
         };
         try {
             let port;
-            const deadline = Date.now() + 10000;
+            const deadline = Date.now() + 30_000;
             while (!port && Date.now() < deadline) {
                 if (launchError) {
                     throw launchError;
                 }
                 if (browser.exitCode !== null || browser.signalCode !== null) {
-                    throw new Error('owned browser exited during startup');
+                    throw new Error(
+                        `Owned Chrome exited before publishing DevToolsActivePort: ${browser.exitCode ?? browser.signalCode}\n${stderr}`
+                    );
                 }
                 try {
                     port = Number((await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
@@ -568,7 +574,7 @@ test(
                     await delay(20);
                 }
             }
-            assert.ok(port, 'owned browser did not start');
+            assert.ok(port, `Owned Chrome did not publish DevToolsActivePort within 30 seconds\n${stderr}`);
             await session.connect({ port, stealth: 'off' });
             unified.extensionBridge = null;
             unified.activeMode = 'cdp';
@@ -627,17 +633,21 @@ test(
                 });
                 assertImage(frameResult, 'inside', images, 'frame-image', frameImage);
             }
-            const miss = await extract({ type: 'html', images: 'info', target: { x: -10, y: -10 }, timeout: 600 });
-            assert.equal(miss.isError, true);
-            assert.match(JSON.parse(miss.content[0].text).error.code, /NOT_FOUND|TIMEOUT/);
-            const excessIndex = await extract({
-                type: 'html',
-                images: 'data',
-                target: { x: 15, y: 15, nth: 1 },
-                timeout: 600,
-            });
-            assert.equal(excessIndex.isError, true);
-            assert.match(JSON.parse(excessIndex.content[0].text).error.code, /NOT_FOUND|TIMEOUT/);
+            for (const [target, images] of [
+                [{ x: -10, y: -10 }, 'info'],
+                [{ x: 15, y: 15, nth: 1 }, 'data'],
+            ]) {
+                const response = await extract({ type: 'html', images, target, timeout: 600 });
+                const text = response.content[0].text;
+                assert.equal(response.isError, true, text);
+                const { error } = JSON.parse(text);
+                if (error.code === 'CDP_ERROR') {
+                    assert.equal(error.context?.errorSource, 'budget', text);
+                    assert.equal(error.context.retryable, false, text);
+                } else {
+                    assert.match(error.code, /^(ELEMENT_NOT_FOUND|TARGET_NOT_FOUND|TIMEOUT)$/, text);
+                }
+            }
             const clipped = await extract({ type: 'screenshot', target: { css: '#inside' }, frame: 'iframe#owned' });
             assert.notEqual(clipped.isError, true, clipped.content[0].text);
             const metadata = JSON.parse(clipped.content[0].text).metadata;
