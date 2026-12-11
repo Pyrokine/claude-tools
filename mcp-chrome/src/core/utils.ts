@@ -200,7 +200,7 @@ $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $allowed = @($current.Value, $system.Value, $admins.Value)
-$acl = Get-Acl -LiteralPath $p
+$acl = ${directory ? '[IO.Directory]' : '[IO.File]'}::GetAccessControl($p)
 if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $current.Value) { throw 'unexpected owner' }
 $acl.SetAccessRuleProtection($true, $false)
 foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
@@ -224,7 +224,7 @@ if (${directory ? '$true' : '$false'}) {
 } else {
     [IO.File]::SetAccessControl($p, $acl)
 }
-$actual = Get-Acl -LiteralPath $p
+$actual = ${directory ? '[IO.Directory]' : '[IO.File]'}::GetAccessControl($p)
 if (-not $actual.AreAccessRulesProtected -or
     $actual.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $current.Value) {
     throw 'private ACL not applied'
