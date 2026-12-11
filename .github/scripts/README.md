@@ -35,6 +35,8 @@ the verify or all result covers the executed automated checks.
 For a clean committed candidate, omit `--allow-dirty`. CI requires the full expected SHA to match the checked-out source.
 Keep result files outside the checkout. Results record the base commit, dirty state, source identity, expected and actual
 tools, individual steps and final state. A changed source snapshot needs its affected checks repeated.
+On Windows, a brief sharing conflict delays report replacement. Persistent write errors stop validation and leave the
+last complete JSON document in place.
 
 The automated suite includes session-repair fixtures, Elenchus contracts, LF checks, History tests/lint/build/package,
 Chrome server and extension checks, repository formatting, and SSH tests/lint/package checks. Failed prerequisites

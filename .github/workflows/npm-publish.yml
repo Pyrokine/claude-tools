@@ -44,7 +44,7 @@ jobs:
         env:
             MODULE: ${{ matrix.module }}
         steps:
-            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: ${{ github.sha }}
                   persist-credentials: false
@@ -63,9 +63,10 @@ jobs:
               id: toolchain
               run: node -p "'node=' + JSON.parse(require('node:fs').readFileSync('.github/validation.json', 'utf8')).npmBuild.node" >> "$GITHUB_OUTPUT"
 
-            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
                   node-version: ${{ steps.toolchain.outputs.node }}
+                  package-manager-cache: false
 
             - name: 通过共用入口安装、测试和检查模块
               id: validation
@@ -75,7 +76,7 @@ jobs:
 
             - name: 保留失败的 npm 验证结果和步骤日志
               if: failure() && steps.validation.conclusion == 'failure'
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: npm-validation-${{ matrix.module }}-${{ github.run_id }}-${{ github.run_attempt }}
                   path: |
@@ -146,7 +147,7 @@ jobs:
                   console.log(`${metadata.name}@${metadata.version}: ${metadata.sha256}, commit ${metadata.commit}`);
                   NODE
 
-            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: npm-${{ matrix.module }}-${{ github.run_id }}
                   path: |
@@ -171,7 +172,7 @@ jobs:
             contents: read
             actions: read
         steps:
-            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: ${{ github.sha }}
                   persist-credentials: false
@@ -203,7 +204,7 @@ jobs:
             MODULE: ${{ matrix.module }}
             NPM_CONFIG_USERCONFIG: /dev/null
         steps:
-            - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: ${{ github.sha }}
                   persist-credentials: false
@@ -222,11 +223,12 @@ jobs:
               id: toolchain
               run: node -p "'node=' + JSON.parse(require('node:fs').readFileSync('.github/validation.json', 'utf8')).npmBuild.node" >> "$GITHUB_OUTPUT"
 
-            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
                   node-version: ${{ steps.toolchain.outputs.node }}
+                  package-manager-cache: false
 
-            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   name: npm-${{ matrix.module }}-${{ github.run_id }}
                   path: ${{ runner.temp }}/npm-release-${{ matrix.module }}

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -12,13 +13,15 @@ import {
     readFileSync,
     readlinkSync,
     realpathSync,
-    renameSync,
     statSync,
     writeFileSync,
     writeSync,
 } from 'node:fs'
+import { rename } from 'node:fs/promises'
 import { arch, platform, release } from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
@@ -396,11 +399,11 @@ function parsedVersion(output, name) {
     const value = `${output.stdout ?? ''}\n${output.stderr ?? ''}`.trim()
     const pattern =
         name === 'node'
-            ? /^v(\d+\.\d+\.\d+)$/
+            ? /^v(?<version>\d+\.\d+\.\d+)$/
             : name === 'npm'
-              ? /^(\d+\.\d+\.\d+)$/
-              : /^(?:rustc|cargo|Python) (\d+\.\d+\.\d+)(?:\s|$)/
-    const version = value.match(pattern)?.[1]
+              ? /^(?<version>\d+\.\d+\.\d+)$/
+              : /^(?:rustc|cargo|Python) (?<version>\d+\.\d+\.\d+)(?:\s|$)/
+    const version = value.match(pattern)?.groups?.version
     assert.ok(version, `Unrecognized ${name} version: ${value}`)
     return version
 }
@@ -449,7 +452,7 @@ export function makeSteps({
     const expectedVersions = full
         ? { node: profile.node, npm: profile.npm, rustc: profile.rust, cargo: profile.rust, python: profile.python }
         : { node: config.npmBuild.node, minimumNpm: config.npmBuild.minimumNpm }
-    const probe = (name, command, args, expected, minimum = false) => {
+    const probe = (name, command, args, expected = undefined, minimum = false) => {
         steps.push({
             id: `tool-${name}`,
             command,
@@ -660,11 +663,22 @@ export function resultStatus(steps, phase) {
     return phase === 'setup' ? 'setup_complete' : 'passed'
 }
 
-function saveResult(filename, result) {
+async function saveResult(filename, result) {
     mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 })
     const temporary = `${filename}.${process.pid}.tmp`
     writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
-    renameSync(temporary, filename)
+    for (let attempt = 0; ; ++attempt) {
+        try {
+            await rename(temporary, filename)
+            return
+        } catch (error) {
+            // Windows 上仍打开的报告读取句柄会暂时阻止原子替换
+            if (process.platform !== 'win32' || error.code !== 'EPERM' || attempt === 5) {
+                throw error
+            }
+            await delay(50 * (attempt + 1))
+        }
+    }
 }
 
 export async function validate(options, { root = ROOT, config = loadConfig(), env = process.env, signal } = {}) {
@@ -790,7 +804,7 @@ export async function validate(options, { root = ROOT, config = loadConfig(), en
             assert.equal(final.dirty, source.dirty, 'Source status changed during validation')
         },
     }
-    saveResult(options.output, result)
+    await saveResult(options.output, result)
     await executeSteps([start, platformStep, ...steps, end], {
         env: childEnv,
         signal,
@@ -798,13 +812,13 @@ export async function validate(options, { root = ROOT, config = loadConfig(), en
         onStep(step, completed) {
             result.steps = [...completed]
             console.log(`[${step.status}] ${step.id}${step.reason ? `: ${step.reason}` : ''}`)
-            saveResult(options.output, result)
+            return saveResult(options.output, result)
         },
     })
     result.status = resultStatus(result.steps, options.phase)
     result.complete = options.phase !== 'setup' && result.status === 'passed'
     result.completedAt = new Date().toISOString()
-    saveResult(options.output, result)
+    await saveResult(options.output, result)
     return result
 }
 

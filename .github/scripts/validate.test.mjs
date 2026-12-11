@@ -319,6 +319,7 @@ test('npm module plan does not acquire Rust, Python or unrelated checks', () => 
 test('failed prerequisite blocks only dependents and preserves parent environment', async () => {
     const inherited = { PSModulePath: 'native inherited modules' }
     const calls = []
+    const saved = []
     const result = await executeSteps(
         [
             { id: 'setup', command: 'setup' },
@@ -329,10 +330,18 @@ test('failed prerequisite blocks only dependents and preserves parent environmen
             env: inherited,
             commandRunner: async (step) => {
                 calls.push(step)
+                if (step.id === 'independent') {
+                    assert.deepEqual(saved, ['setup', 'dependent'])
+                }
                 return { status: step.id === 'setup' ? 'failed' : 'passed', exitCode: step.id === 'setup' ? 1 : 0 }
+            },
+            onStep: async (step) => {
+                await delay(0)
+                saved.push(step.id)
             },
         }
     )
+    assert.deepEqual(saved, ['setup', 'dependent', 'independent'])
     assert.deepEqual(
         result.map((step) => step.status),
         ['failed', 'blocked', 'passed']

@@ -1,0 +1,18 @@
+version: '1.0'
+linter: jetbrains/qodana-rust:2026.3
+profile:
+    name: qodana.recommended
+exclude:
+    - name: All
+      paths:
+          - .env
+          - .env.local
+          - .idea
+          - .vscode
+          - target
+          - test-output
+    - name: IncorrectFormatting
+    - name: LongLine
+      paths:
+          - build.rs
+          - src

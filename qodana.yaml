@@ -1,0 +1,29 @@
+version: '1.0'
+linter: jetbrains/qodana-js:2026.3
+profile:
+    path: .idea/inspectionProfiles/Project_Default.xml
+exclude:
+    - name: All
+      paths:
+          - .antigravitycli
+          - .baidu-cc
+          - .ccg
+          - .claude
+          - .chrome-mcp-profile
+          - .env
+          - .env.local
+          - .idea/workspace.xml
+          - .ssh-mcp-pro
+          - .vscode
+          - mcp-chrome/.chrome-mcp-profile
+          - mcp-chrome/dist
+          - mcp-chrome/extension/dist
+          - mcp-chrome/extension/node_modules
+          - mcp-chrome/node_modules
+          - mcp-claude-history
+          - mcp-ssh/.ssh-mcp-pro
+          - mcp-ssh/dist
+          - mcp-ssh/node_modules
+          - node_modules
+          - skill-cc-session-fix
+          - test-output

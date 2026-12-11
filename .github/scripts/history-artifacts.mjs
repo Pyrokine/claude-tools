@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
@@ -20,6 +21,7 @@ const commandOptions = { timeout: 120000, maxBuffer: 256 * 1024 * 1024 }
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0
+/** @param {import('node:buffer').Buffer} bytes */
 const json = (bytes) => JSON.parse(bytes.toString('utf8'))
 const writeJson = (filename, value) => fs.writeFileSync(filename, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' })
 const git = (...args) => execFileSync('git', args, { ...commandOptions, cwd: root, encoding: 'utf8' }).trim()
@@ -54,7 +56,7 @@ function sourceIdentity(commit) {
     const version = cargo
         .split(/^\[/m)
         .find((section) => section.startsWith('package]'))
-        ?.match(/^version = "([^"]+)"$/m)?.[1]
+        ?.match(/^version = "(?<version>[^"]+)"$/m)?.groups?.version
     assert.ok(version, 'History package version is missing')
     const epoch = Number(git('show', '-s', '--format=%ct', commit))
     assert.ok(positiveInteger(epoch), 'Commit timestamp is invalid')
@@ -71,7 +73,7 @@ function tagEvent(env = process.env, runGit = git) {
     assert.equal(env.GITHUB_REPOSITORY, repository)
     assert.equal(env.GITHUB_EVENT_NAME, 'push')
     const ref = env.GITHUB_REF ?? ''
-    assert.match(ref, /^refs\/tags\/v[^\s]+$/)
+    assert.match(ref, /^refs\/tags\/v\S+$/)
     const sha = env.GITHUB_SHA ?? ''
     assert.match(sha, /^[0-9a-f]{40}$/, 'Expected a complete GitHub event SHA')
     return { ref, commit: runGit('rev-parse', '--verify', `${sha}^{commit}`) }

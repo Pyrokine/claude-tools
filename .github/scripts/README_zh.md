@@ -31,6 +31,7 @@ CARGO_NET_OFFLINE=true npm run validate -- --profile linux-current --expected-co
 
 验证已提交的干净候选时省略 `--allow-dirty`，CI 要求完整 expected SHA 与实际检出的源码相同
 结果保存在源码目录外，记录基线 commit、dirty 状态、源码身份、预期与实际工具、各步骤及最终状态；源码快照改变后，重新执行受影响检查
+Windows 读取句柄短时占用报告时，验收会等待并重试替换；持续无法写入时，验收报错结束，保留上次完整的 JSON
 
 自动检查包括会话修复测试、Elenchus contract、LF、History 测试／lint／构建／打包、Chrome Server 与 Extension、仓库格式和 SSH 测试／lint／打包
 准备步骤失败时，对应下游记录受阻，独立检查继续执行；任一必需项失败，命令以失败结束

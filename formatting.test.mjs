@@ -66,8 +66,10 @@ for (const project of projects) {
         assert.equal(typed.rules['@typescript-eslint/no-floating-promises'][0], 2)
         assert.deepEqual(typed.rules['@typescript-eslint/return-await'], [2, project.returnAwait])
         const installed = require('prettier/package.json')
-        assert.equal(installed.version, prettier.version)
-        assert.equal(prettier.version, '3.9.5')
+        const pinned = require('../package.json').devDependencies.prettier
+        assert.equal(require('./package.json').devDependencies.prettier, pinned)
+        assert.equal(installed.version, pinned)
+        assert.equal(prettier.version, pinned)
     })
 
     test(`${project.name}: JS, TS, MJS and CJS round trips preserve layout and member order`, async () => {

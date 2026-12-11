@@ -98,8 +98,8 @@ RUN set -eu; \
     curl --fail --show-error --silent --location --connect-timeout 30 --max-time 120 \
         https://dl.google.com/linux/linux_signing_key.pub -o "${download}/signing-key.pub"; \
     gpg --batch --dearmor --output /usr/share/keyrings/validation-google-chrome.gpg "${download}/signing-key.pub"; \
-    printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/validation-google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' \
-        > /etc/apt/sources.list.d/validation-google-chrome.list; \
+    printf '%s %s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/validation-google-chrome.gpg]' \
+        'https://dl.google.com/linux/chrome/deb/ stable main' > /etc/apt/sources.list.d/validation-google-chrome.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends google-chrome-stable; \
     "$CHROME_PATH" --version; \
@@ -114,13 +114,27 @@ RUN set -eu; \
     else \
         groupadd --gid "$VALIDATION_GID" validator; \
     fi; \
-    useradd --uid "$VALIDATION_UID" --gid "$VALIDATION_GID" --create-home --home-dir /home/validator --shell /bin/bash validator; \
+    useradd --uid "$VALIDATION_UID" --gid "$VALIDATION_GID" --create-home \
+        --home-dir /home/validator --shell /bin/bash validator; \
     passwd --delete validator; \
     mkdir -p /run/sshd /work/source /work/target /work/results /cache/npm; \
     chmod 755 /run/sshd; \
     chown validator:validator /work/source /work/target /work/results /cache/npm; \
     mkdir -p /opt/validation; \
-    node --input-type=module -e 'import fs from "node:fs"; import {execFileSync as run} from "node:child_process"; const commands = {node: ["node", ["--version"]], npm: ["npm", ["--version"]], rust: ["rustc", ["--version"]], cargo: ["cargo", ["--version"]], python: ["python", ["--version"]], chrome: [process.env.CHROME_PATH, ["--version"]]}; const versions = Object.fromEntries(Object.entries(commands).map(([key, [command, args]]) => [key, run(command, args, {encoding: "utf8"}).trim()])); fs.writeFileSync("/opt/validation/toolchain.json", JSON.stringify({os: fs.readFileSync("/etc/os-release", "utf8"), versions}, null, 2) + "\n")'
+    node --input-type=module -e ' \
+        import fs from "node:fs"; \
+        import { execFileSync as run } from "node:child_process"; \
+        const commands = { \
+            node: ["node", ["--version"]], npm: ["npm", ["--version"]], \
+            rust: ["rustc", ["--version"]], cargo: ["cargo", ["--version"]], \
+            python: ["python", ["--version"]], chrome: [process.env.CHROME_PATH, ["--version"]] \
+        }; \
+        const versions = Object.fromEntries(Object.entries(commands).map( \
+            ([key, [command, args]]) => [key, run(command, args, { encoding: "utf8" }).trim()] \
+        )); \
+        fs.writeFileSync("/opt/validation/toolchain.json", JSON.stringify( \
+            { os: fs.readFileSync("/etc/os-release", "utf8"), versions }, null, 2 \
+        ) + "\n");'
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends unzip \
