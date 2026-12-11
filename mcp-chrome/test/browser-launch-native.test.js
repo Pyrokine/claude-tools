@@ -85,7 +85,7 @@ for (const tempKind of ['short', '62-byte', 'long']) {
             const deadline = Date.now() + 5000;
             for (;;) {
                 const state = await readFile(processStat, 'utf8').catch((error) => {
-                    if (error.code !== 'ENOENT') {
+                    if (!['ENOENT', 'ESRCH'].includes(error.code)) {
                         throw error;
                     }
                     return '';
