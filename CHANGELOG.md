@@ -1,5 +1,107 @@
 # Changelog
 
+## v1.22.0 - 2026-12-11
+
+## Versions
+
+- mcp-claude-history: 2.3.0 → 2.4.0
+- mcp-chrome Server and Extension: 3.1.3 → 4.0.0
+- mcp-ssh: 3.4.0 → 4.0.0
+
+## What's Changed
+
+### mcp-claude-history
+
+- feat: Freeze and page through the History source catalog before reading message bodies, including Workflow agent sessions
+- fix: Bound ordinary searches to the bytes present when each source opens. Detect replacement, truncation, or edits to bytes already read
+- fix: Apply regular expressions to scan pages, preserve pagination across recoverable budget errors, and report incomplete counts for oversized content
+- fix: Preserve `sources_only` in CLI catalog restart queries
+- fix: Negotiate MCP 2025-11-25 when a legacy initialize request asks for 2026-07-28
+- chore: Require Rust 1.89 or newer for source builds. Prebuilt binaries do not require Rust
+
+### mcp-chrome
+
+- breaking: Require Node.js 22.22.2 or later on 22.x, 24.15.0 or later on 24.x, or 26.0.0 or later
+- feat: Use `uploadMethod: "native"` to select files that Chrome can read on the controlled page, without routing file bytes through the MCP Server
+- feat: Use Chrome DevTools MCP features from the `devtools` tool, with a separate browser and diagnostic workspace
+- fix: Start Chrome on Linux when `TMPDIR` is too long for its startup socket. Remove Chrome's private temporary directory after it exits
+- fix: Keep page actions, read failures, and browser event replies associated with the correct page and request deadline
+- fix: Keep explicitly scoped CDP cookies available without a default page, and report DOM results as non-serializable
+- fix: Read back the file input after native clear and distinguish an empty selection from an unavailable observation
+- fix: Validate the real parent directory of diagnostic artifacts, and retain default artifacts after diagnostic shutdown
+- fix: Preserve complete Unicode characters across text pages and in their saved files
+- fix: Report missing Extension extraction targets with locator diagnostics
+- fix: Confirm script execution when Chrome rejects the return value, and keep execution unconfirmed on a native termination without evidence
+- fix: Keep sparse array slots intact in Extension evaluate results and report array lengths that exceed the node budget
+- fix: Report queued evaluate requests that were cancelled as not started
+- fix: Distinguish a CDP relay upload target lost before assignment from an unconfirmed assignment
+- fix: Pass signed Linux mouse-path coordinates without treating negative values as command options
+
+### mcp-ssh
+
+- breaking: Require Node.js 22.22.2 or later on 22.x, 24.15.0 or later on 24.x, or 26.0.0 or later
+- feat: Select an existing remote script staging directory with `remoteTempDir`, independently of the script's working directory
+- feat: Verify an explicit POSIX single-file transfer by comparing SHA-256 digests without downloading the remote file again
+- fix: Return distinct errors for invalid text encodings and byte offsets, and identify untracked operations separately from remote process status
+- fix: Stop the other digest read when file verification fails, preserving the transfer result
+
+### Repository validation
+
+- chore: Update npm, Cargo and CI dependencies and validate the supported Node and Rust baselines
+- fix: Retry atomic validation report replacement when a Windows reader briefly holds the file open
+
+---
+
+## 版本
+
+- mcp-claude-history：2.3.0 → 2.4.0
+- mcp-chrome Server 和 Extension：3.1.3 → 4.0.0
+- mcp-ssh：3.4.0 → 4.0.0
+
+## 更新内容
+
+### mcp-claude-history
+
+- feat: 可先冻结来源目录并分页查看，再读取消息正文，覆盖 Workflow 子会话
+- fix: 普通搜索按每个来源打开时的字节数读取，检测文件替换、截短和已读内容被改写
+- fix: 分页扫描支持正则匹配，遇到可恢复的预算错误时保留分页状态，正文超限时报告计数不完整
+- fix: CLI 来源目录重启参数保留 `sources_only`
+- fix: 旧式初始化请求使用 MCP 2026-07-28 时，Server 返回协商版本 2025-11-25
+- chore: 源码构建最低需要 Rust 1.89，预编译二进制可直接运行
+
+### mcp-chrome
+
+- breaking: 运行需要 Node.js 22.22.2 以上的 22.x、24.15.0 以上的 24.x，或 26.0.0 及更新版本
+- feat: 用 `uploadMethod: "native"` 在受控页选择 Chrome 可读的文件，文件正文由 Chrome 直接读取
+- feat: 通过 `devtools` 使用 Chrome DevTools MCP 功能，诊断浏览器和工作目录独立
+- fix: Linux 下 `TMPDIR` 超过启动套接字长度时仍可启动 Chrome，Chrome 退出后清理其私有临时目录
+- fix: CDP 无默认页时可在显式范围内操作 Cookie，求值返回 DOM 节点时明确报告无法序列化
+- fix: 原生清空后回读文件控件，区分已确认的空列表与无法回读
+- fix: 校验诊断产物的真实父目录，诊断关闭后仍可读取默认产物
+- fix: 页面动作、读取失败和浏览器事件回执保留正确的页面归属与请求期限
+- fix: 文本分页保留完整的 Unicode 字符，内联结果与保存的文件内容一致
+- fix: Extension 找不到提取目标时返回定位错误及诊断
+- fix: Chrome 拒绝序列化结果时确认脚本已执行，原生终止且执行情况未确认时保留未知
+- fix: Extension 求值结果保留数组空槽，数组长度超过节点上限时返回对应错误原因
+- fix: 排队中的 evaluate 请求取消时返回脚本未执行
+- fix: 区分 CDP 中转上传的赋值前目标失效与赋值结果未确认
+- fix: Linux 鼠标路径保留有符号坐标，负数不再被误读为命令选项
+
+### mcp-ssh
+
+- breaking: 运行需要 Node.js 22.22.2 以上的 22.x、24.15.0 以上的 24.x，或 26.0.0 及更新版本
+- feat: 用 `remoteTempDir` 指定远端已存在的脚本暂存目录，与脚本工作目录分别设置
+- feat: POSIX 单文件传输可直接比较两端的 SHA-256 摘要，无需再次下载远端文件
+- fix: 区分无效文本编码和字节偏移，单独返回当前实例未跟踪的任务及未知的远端进程状态
+- fix: 文件摘要一端读取失败时停止另一端，保留传输结果
+
+### 仓库验收
+
+- chore: 更新 npm、Cargo 和 CI 依赖，验证新版 Node 与 Rust 支持范围
+- fix: Windows 读取句柄短时占用报告时，重新尝试原子替换
+
+**Full Changelog**: https://github.com/Pyrokine/claude-tools/compare/v1.21.0...v1.22.0
+
 ## v1.21.0 - 2026-12-02
 
 ## Versions

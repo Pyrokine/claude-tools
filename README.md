@@ -24,8 +24,8 @@ MCP servers and skills for Claude Code.
 
 ## Installation
 
-The TypeScript MCP servers require Node.js 20.19 or newer. Build the history server with Rust 1.88 or newer, or use a
-prebuilt release binary.
+The TypeScript MCP servers support Node.js 22 (22.22.2 or newer), 24 (24.15.0 or newer), and 26 or newer.
+Build the History server with Rust 1.89 or newer, or use a prebuilt release binary.
 
 ### mcp-ssh
 
@@ -58,13 +58,11 @@ Each subdirectory README includes source build instructions and client-specific 
 
 ## Module versions
 
-- mcp-claude-history 2.3.0: Resumable full-content exports, bounded line searches, and safer output publication
+- mcp-claude-history 2.4.0: Paged source catalogs, Workflow agent sessions, and consistency checks for ordinary searches
 
-- mcp-chrome 3.1.3: Page-condition checks before saving notes, deadline-bounded management reads, and accurate CDP
-  screenshot crops for independent CSS transforms
+- mcp-chrome 4.0.0: Native file selection in controlled pages and a separate Chrome instance for DevTools diagnostics
 
-- mcp-ssh 3.4.0: Script stdin, background sync, bounded waits for operation completion, and structured preflight
-  results for reused OpenSSH connections
+- mcp-ssh 4.0.0: An explicit remote script staging directory, clearer text read errors, and remote SHA-256 verification
 
 - skill-elenchus 1.2.0: Diff, snapshot and design scopes, evidence levels, and shared review budgets
 
@@ -75,9 +73,13 @@ are preserved, and page creation or metadata changes keep existing collapsed sta
 restart. Full task names stay in page metadata. Default creation uses an existing window in the background. At task
 end, close only pages created for that task and explicitly intended to be temporary; retain user pages and reusable output.
 
-Use `input` with `{type:"upload", target:{css:"input[type=file]"}, files:["./review.zip"]}` to select local files in
-Extension or CDP mode. Paths belong to the MCP Server machine; `files:[]` clears the selection. The combined file
-size must be below 50 MiB. See the [upload examples](./mcp-chrome/README.md#upload-local-files) for site verification.
+When Chrome can read the authorized files, use [native file selection](./mcp-chrome/README.md#native-file-selection)
+on the same controlled page and check the site's upload status. If native selection is unavailable and no selection
+was made, use `uploadMethod: "relay"` to transfer files from the MCP Server machine, with a combined size below 50 MiB.
+See the [upload guide](./mcp-chrome/README.md#upload-local-files) for both paths and other options.
+
+Use [`devtools`](./mcp-chrome/README.md#devtools---isolated-chrome-diagnostics) for the Chrome DevTools tool set, including
+extension debugging and performance reports. It runs in an isolated Chrome instance through the same MCP Server.
 
 Use `manage` to prepare dialog, download or network observation, then use the references returned by `logs` to handle
 that dialog, save the original attachment, or read the same request's body. Request routing and HTTP authentication
@@ -136,9 +138,38 @@ The release tag consumes successful artifacts for that exact SHA. Missing, expir
 stop publication. Changed source requires validation of the new candidate; reuse unaffected evidence under unchanged
 inputs and execution conditions. See the [validation guide](./.github/scripts) for commands and result scope.
 
+### Qodana static analysis
+
+The root Qodana configuration scans Chrome Server, its extension and SSH with the shared `Project Default` inspection
+profile. Rust and Python use separate linters with their own project roots. The scans cover source and tests and skip
+dependencies and build output. Prettier and rustfmt still own formatting.
+
+Run the Docker commands below from the repository root. For JS/TS type resolution, install the locked dependencies
+in `mcp-chrome`, `mcp-chrome/extension` and `mcp-ssh` before scanning. Set `QODANA_TOKEN` to the Qodana Cloud project
+token for the JS or Rust scan; Qodana associates the report with that project. The Python Community command runs
+without a token. The commands save reports under `test-output/qodana/`.
+
+```bash
+mkdir -p test-output/qodana/{js,rust,python}
+
+docker run --rm -e QODANA_TOKEN \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/js:/data/results" \
+    jetbrains/qodana-js:2026.3 scan --results-dir /data/results
+
+docker run --rm -e QODANA_TOKEN \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/rust:/data/results" \
+    jetbrains/qodana-rust:2026.3 scan --results-dir /data/results \
+    --project-dir /data/project/mcp-claude-history --repository-root /data/project
+
+docker run --rm \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/python:/data/results" \
+    jetbrains/qodana-python-community:2026.3 scan --results-dir /data/results \
+    --project-dir /data/project/skill-cc-session-fix --repository-root /data/project
+```
+
 ## Formatting
 
-Run `npm ci` in the repository root to install the locked Prettier 3.9.5 for both the IDE and command line:
+Run `npm ci` in the repository root to install the locked Prettier 3.10.2 for both the IDE and command line:
 
 ```bash
 npm ci
@@ -179,7 +210,7 @@ This delegates the text line-length rule while retaining file coverage, type che
 
 Install and enable a Prettier IDE plugin compatible with your JetBrains IDE build.
 The shared `.idea/prettier.xml` uses **Automatic configuration** and the root formatting rules; the root and module
-packages pin Prettier 3.9.5. It enables **Run on 'Reformat Code' action** (`Ctrl+Alt+L`) and **Run on save** for JS/TS,
+packages pin Prettier 3.10.2. It enables **Run on 'Reformat Code' action** (`Ctrl+Alt+L`) and **Run on save** for JS/TS,
 JSON, stylesheets, Vue/Astro, Markdown, HTML, YAML and `.prettierrc`. These settings are under **Settings → Languages &
 Frameworks → JavaScript → Prettier**.
 

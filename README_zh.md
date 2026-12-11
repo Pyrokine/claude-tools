@@ -24,8 +24,8 @@ Claude Code 的 MCP Server 和 Skill 工具集
 
 ## 安装
 
-TypeScript MCP Server 需要 Node.js 20.19 或更新版本，History server 源码构建需要 Rust
-1.88 或更新版本，也可以直接使用 Release 里的预编译二进制
+TypeScript MCP Server 支持 Node.js 22（22.22.2 及以上）、24（24.15.0 及以上）、26 及更新主版本
+History 从源码构建需要 Rust 1.89 或更新版本，也可直接使用 Release 中的预编译二进制
 
 ### mcp-ssh
 
@@ -58,11 +58,11 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 
 ## 子模块版本
 
-- mcp-claude-history 2.3.0：全文导出续读、有限行搜索及导出结果的安全写入
+- mcp-claude-history 2.4.0：分页查看来源目录、读取 Workflow 子会话、检查普通搜索的来源一致性
 
-- mcp-chrome 3.1.3：备注保存前校验页面条件、管理读取沿用请求期限、修正独立 CSS 变换下的 CDP 截图裁剪
+- mcp-chrome 4.0.0：在受控页原生选文件，使用独立 Chrome 进行 DevTools 诊断
 
-- mcp-ssh 3.4.0：脚本标准输入、后台同步、按期限等待任务结束，以及 OpenSSH 复用连接的结构化预检结果
+- mcp-ssh 4.0.0：指定远端脚本暂存目录、区分文本读取错误、在远端计算 SHA-256 进行校验
 
 - skill-elenchus 1.2.0：差异、完整快照和设计范围，证据分级与共享评审预算
 
@@ -72,8 +72,11 @@ Extension 将持续工作的页面跨步骤保留在同一可信组，独立活�
 重启后 attach 原工作页恢复分组，完整任务名称保存在页面元数据中
 默认在已有窗口后台创建页面，任务结束后仅关闭明确为本任务创建的临时页，保留用户页面和可复用产物
 
-使用 `input` 的 `{type:"upload", target:{css:"input[type=file]"}, files:["./review.zip"]}` 在 Extension 或 CDP 模式选择本地文件
-路径属于 MCP Server 所在机器，`files:[]` 清空选择，文件总大小须低于 50 MiB，站点收件验证见[上传示例](./mcp-chrome/README_zh.md#上传本地文件)
+Chrome 可读取已授权文件时，在同一受控页优先用 [Chrome 原生选文件](./mcp-chrome/README_zh.md#chrome-原生选文件)，再核对站点收件结果
+原生选文件不可用且确认未执行时，可用 `uploadMethod: "relay"` 中转 MCP Server 可读的文件，总大小须低于 50 MiB
+两种路径的用法和其他方式见[上传指南](./mcp-chrome/README_zh.md#上传本地文件)
+
+使用 [`devtools`](./mcp-chrome/README_zh.md#devtools---隔离的-chrome-诊断) 在同一个 MCP Server 中调用 Chrome DevTools 工具组，包括扩展调试和性能报告，诊断操作使用独立的 Chrome 实例
 
 用 `manage` 准备对话框、下载或网络观察，再按 `logs` 返回的引用处理对应弹窗、保存原附件或读取同一次请求的正文
 请求控制与 HTTP 认证限定在受控页面，见[浏览器事件与原文件](./mcp-chrome/README_zh.md#浏览器事件与原文件)
@@ -117,9 +120,36 @@ profile 覆盖 Linux 常规、最低工具链、Windows 原生和 macOS 原生�
 候选运行完成跨平台检查、四个 History 目标构建和各原生成品的 `build-info`，通过后将归档保存在 Actions artifacts，此时不创建 Release
 release tag 消费同一 SHA 的成功候选制品，候选缺失、过期或身份不符时停止发布；源码改变后验证新候选，输入与执行条件未变的有效证据继续复用，命令与覆盖范围见[验收指导](./.github/scripts/README_zh.md)
 
+### Qodana 静态分析
+
+根目录配置使用共享的 `Project Default` 检查规则扫描 Chrome Server、Extension 和 SSH，Rust 和 Python 分别在各自目录使用专用扫描器
+扫描覆盖源码和测试，跳过依赖和构建产物，排版仍由 Prettier 和 rustfmt 负责
+
+在仓库根目录执行下列 Docker 命令；扫描 JS/TS 前，在 `mcp-chrome`、`mcp-chrome/extension` 和 `mcp-ssh` 安装锁定的依赖，供扫描器解析类型
+JS 或 Rust 扫描通过 `QODANA_TOKEN` 使用对应的 Qodana Cloud 项目 token，Qodana 将报告关联到该项目；Python Community 命令无需 token
+命令将报告保存到 `test-output/qodana/` 下
+
+```bash
+mkdir -p test-output/qodana/{js,rust,python}
+
+docker run --rm -e QODANA_TOKEN \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/js:/data/results" \
+    jetbrains/qodana-js:2026.3 scan --results-dir /data/results
+
+docker run --rm -e QODANA_TOKEN \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/rust:/data/results" \
+    jetbrains/qodana-rust:2026.3 scan --results-dir /data/results \
+    --project-dir /data/project/mcp-claude-history --repository-root /data/project
+
+docker run --rm \
+    -v "$PWD:/data/project" -v "$PWD/test-output/qodana/python:/data/results" \
+    jetbrains/qodana-python-community:2026.3 scan --results-dir /data/results \
+    --project-dir /data/project/skill-cc-session-fix --repository-root /data/project
+```
+
 ## 格式化
 
-在仓库根目录执行 `npm ci`，为 IDE 和命令行安装同一份锁定的 Prettier 3.9.5：
+在仓库根目录执行 `npm ci`，为 IDE 和命令行安装同一份锁定的 Prettier 3.10.2：
 
 ```bash
 npm ci
@@ -156,7 +186,7 @@ cargo fmt --manifest-path mcp-claude-history/Cargo.toml --check
 该参数将文本行长规则交给格式化器，保留文件覆盖、类型检查和其他质量检查
 
 在 JetBrains IDE 中安装并启用与其 build 兼容的 Prettier 插件
-共享的 `.idea/prettier.xml` 使用 **Automatic configuration** 和根格式规则，根目录与模块包均锁定 Prettier 3.9.5
+共享的 `.idea/prettier.xml` 使用 **Automatic configuration** 和根格式规则，根目录与模块包均锁定 Prettier 3.10.2
 项目设置启用 **Run on 'Reformat Code' action**（`Ctrl+Alt+L`）和 **Run on save**，
 覆盖 JS/TS、JSON、样式文件、Vue/Astro、Markdown、HTML、YAML 和 `.prettierrc`
 设置位置为 **Settings → Languages & Frameworks → JavaScript → Prettier**
