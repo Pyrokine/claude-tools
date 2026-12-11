@@ -602,10 +602,13 @@ impl<'de> serde::Deserializer<'de> for MessageField<'de> {
     }
 }
 
-/// retain_message 返回 false 时只保留工具关联字段，仍验证完整正文
+/// 按原始类型和时间判断是否保留正文
+pub(crate) type RecordRetention<'a> = &'a dyn Fn(&str, &str) -> bool;
+
+/// 排除正文时仍验证 JSON 并保留工具关联字段
 pub fn parse_message_record(
     line: &str,
-    retain_message: Option<&dyn Fn(&str) -> bool>,
+    retain_message: Option<RecordRetention<'_>>,
 ) -> Result<Option<MessageRecord>, serde_json::Error> {
     // 序列沿用 MessageRecord 的必填字段校验
     if !line.trim_start().starts_with('{') {
@@ -720,7 +723,7 @@ pub fn parse_message_record(
             .unwrap_or_default();
         let prompt = serde_json::from_str::<String>(text.get())?;
         let message = retain_message
-            .is_none_or(|retain| retain(&timestamp))
+            .is_none_or(|retain| retain(record_type.as_deref().unwrap_or_default(), &timestamp))
             .then(|| serde_json::json!({"content": prompt}));
         return Ok(Some(MessageRecord {
             uuid,
@@ -742,7 +745,7 @@ pub fn parse_message_record(
     let association_only = retain_message.is_some_and(|retain| {
         get("timestamp")
             .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
-            .is_some_and(|timestamp| !retain(&timestamp))
+            .is_some_and(|timestamp| !retain(record_type.as_deref().unwrap_or_default(), &timestamp))
     });
     let fields = fields
         .into_iter()
@@ -1638,41 +1641,23 @@ pub fn extract_image_data(record: &MessageRecord, index: usize) -> Option<(Strin
     Some((ext.to_string(), decoded))
 }
 
-/// 从 tool_result 内容字段中提取文本字符串
-fn extract_tool_result_texts(item: &serde_json::Value) -> Vec<String> {
-    let mut texts = Vec::new();
-    if let Some(content) = item.get("content") {
-        if let Some(s) = content.as_str() {
-            texts.push(s.to_string());
-        } else if let Some(sub_arr) = content.as_array() {
-            for sub in sub_arr {
-                if let Some(text) = sub.get("text").and_then(|t| t.as_str()) {
-                    texts.push(text.to_string());
-                }
-            }
-        }
-    }
-    texts
-}
-
 /// 将内容中的图片替换为占位符，保留完整工具输入
 pub fn replace_images_with_placeholders(record: &MessageRecord) -> String {
-    extract_and_replace_images(record).0
+    extract_and_replace_images(record).0.into_owned()
 }
 
-/// 一次遍历同时提取图片列表和带占位符的完整文本
-pub fn extract_and_replace_images(record: &MessageRecord) -> (String, Vec<ImageInfo>) {
-    let Some(message) = &record.message else {
-        return (String::new(), Vec::new());
-    };
-    let Some(content) = message.get("content") else {
-        return (String::new(), Vec::new());
+/// 一次遍历同时提取图片列表和完整文本，单段正文直接借用
+pub fn extract_and_replace_images(record: &MessageRecord) -> (std::borrow::Cow<'_, str>, Vec<ImageInfo>) {
+    use std::borrow::Cow;
+
+    let Some(content) = record.message.as_ref().and_then(|message| message.get("content")) else {
+        return (Cow::Borrowed(""), Vec::new());
     };
     if let Some(s) = content.as_str() {
-        return (s.to_string(), Vec::new());
+        return (Cow::Borrowed(s), Vec::new());
     }
     let Some(arr) = content.as_array() else {
-        return (String::new(), Vec::new());
+        return (Cow::Borrowed(""), Vec::new());
     };
 
     let mut text_parts = Vec::new();
@@ -1682,31 +1667,45 @@ pub fn extract_and_replace_images(record: &MessageRecord) -> (String, Vec<ImageI
         match item_type {
             "image" => {
                 if let Some(source) = item.get("source") {
-                    let size = source
-                        .get("data")
-                        .and_then(|d| d.as_str())
-                        .map(|d| d.len())
-                        .unwrap_or(0);
+                    let size = source.get("data").and_then(|data| data.as_str()).map_or(0, str::len);
                     let size_mb = size as f64 / 1024.0 / 1024.0;
-                    text_parts.push(format!("[IMAGE:{idx} size={size_mb:.1}MB]"));
+                    text_parts.push(Cow::Owned(format!("[IMAGE:{idx} size={size_mb:.1}MB]")));
                     images.push(ImageInfo { index: idx, size });
                 }
             }
             "tool_use" => {
                 let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
                 let input = item.get("input").map(serde_json::Value::to_string).unwrap_or_default();
-                text_parts.push(format!("[TOOL_USE:{name}({input})]"));
+                text_parts.push(Cow::Owned(format!("[TOOL_USE:{name}({input})]")));
             }
-            "tool_result" => text_parts.extend(extract_tool_result_texts(item)),
+            "tool_result" => {
+                if let Some(content) = item.get("content") {
+                    if let Some(text) = content.as_str() {
+                        text_parts.push(Cow::Borrowed(text));
+                    } else if let Some(parts) = content.as_array() {
+                        text_parts.extend(
+                            parts
+                                .iter()
+                                .filter_map(|part| part.get("text")?.as_str())
+                                .map(Cow::Borrowed),
+                        );
+                    }
+                }
+            }
             _ => {
                 if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                    text_parts.push(text.to_string());
+                    text_parts.push(Cow::Borrowed(text));
                 }
             }
         }
     }
 
-    (text_parts.join("\n"), images)
+    let text = match text_parts.len() {
+        0 => Cow::Borrowed(""),
+        1 => text_parts.pop().expect("one text part"),
+        _ => Cow::Owned(text_parts.join("\n")),
+    };
+    (text, images)
 }
 
 /// 返回字符串中第 n 个字符的 byte 偏移；越界则返回字符串总长度
@@ -2327,7 +2326,9 @@ pub fn ref_prefix(session_id: &str) -> String {
 }
 
 pub fn session_matches_ref(session_id: &str, requested: &str) -> bool {
-    session_id == requested || ref_prefix(session_id) == requested
+    session_id == requested
+        || session_id.strip_prefix("agent-") == Some(requested)
+        || ref_prefix(session_id) == requested
 }
 
 /// 解析 "start-end" 格式的范围字符串
@@ -4104,7 +4105,7 @@ mod tests {
         }
         for raw in cases {
             let full = parse_message_record(&raw, None);
-            let projected = parse_message_record(&raw, Some(&|_| false));
+            let projected = parse_message_record(&raw, Some(&|_, _| false));
             match (full, projected) {
                 (Ok(mut full), Ok(mut projected)) => {
                     if let Some(record) = &mut full {
@@ -4139,8 +4140,8 @@ mod tests {
         for value in records {
             let raw = value.to_string();
             let full = parse_message_record(&raw, None).unwrap().unwrap();
-            let projected = parse_message_record(&raw, Some(&|_| false)).unwrap().unwrap();
-            let retained = parse_message_record(&raw, Some(&|_| true)).unwrap().unwrap();
+            let projected = parse_message_record(&raw, Some(&|_, _| false)).unwrap().unwrap();
+            let retained = parse_message_record(&raw, Some(&|_, _| true)).unwrap().unwrap();
             assert_eq!(format!("{full:?}"), format!("{retained:?}"));
             assert_eq!(tool_block_count(&full), tool_block_count(&projected));
             let metadata = |blocks: Vec<AssociatedToolBlock<'_>>| {

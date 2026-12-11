@@ -68,7 +68,14 @@ pub struct SearchResult {
     #[serde(skip)]
     pub match_pos: Option<usize>,
     #[serde(skip)]
-    pub locator: Option<(crate::record_reader::SourceSpan, std::sync::Arc<std::fs::Metadata>)>,
+    pub(crate) locator: Option<SearchSourceLocator>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SearchSourceLocator {
+    pub span: crate::record_reader::SourceSpan,
+    pub metadata: std::sync::Arc<std::fs::Metadata>,
+    pub fingerprint: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]

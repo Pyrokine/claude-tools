@@ -10,7 +10,7 @@ use rmcp::{
     schemars, tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use crate::config::Config;
 use crate::context::{ContextParams, context};
@@ -101,7 +101,7 @@ pub struct SearchToolParams {
     /// true 搜索所有项目；与 project 互斥，默认 false
     #[serde(default)]
     pub all: Option<bool>,
-    /// 所选项目内的会话 ID 或前缀，逗号分隔；跨项目检索使用 all=true，子会话另设 subagents=true
+    /// 会话 ID 或 8 字符 ref 前缀，逗号分隔；子会话接受裸 Agent ID 或 agent-<id>，另设 subagents=true；跨项目使用 all=true
     #[serde(default)]
     pub sessions: Option<String>,
     /// 原样使用 search 或 scan metadata 返回的精确 source，选择一个物理文件；与显式 project、sessions 取交集，子会话仍需 subagents=true
@@ -110,6 +110,9 @@ pub struct SearchToolParams {
     /// 精确来源数组，每组最多 128 个；与 source 互斥，project/session/subagents 条件仍生效
     #[serde(default)]
     pub sources: Option<Vec<String>>,
+    /// sources 模式只返回目录项，不附带重复路径的 scan_query；默认 false
+    #[serde(default)]
+    pub sources_only: Option<bool>,
     /// sources 模式释放来源目录，需要 cursor；不删除用户导出
     #[serde(default)]
     pub release: Option<bool>,
@@ -176,7 +179,7 @@ pub struct SearchToolParams {
     /// normal 设置为 true 时读取到 lines 包含范围减去排除范围后的末行
     #[serde(default)]
     pub bounded_lines: Option<bool>,
-    /// normal 将 pattern 作为 Rust regex，拒绝 look-around 和 backreference；scan 不支持 regex
+    /// normal 和 scan 将 pattern 作为 Rust regex；逻辑正文单条上限 8 MiB，拒绝 look-around 和 backreference
     #[serde(default)]
     pub regex: Option<bool>,
     #[serde(default)]
@@ -407,26 +410,73 @@ fn error_text(text: String) -> Result<CallToolResult, McpError> {
 }
 
 fn tool_text_result(result: Result<impl serde::Serialize, ErrorResponse>) -> Result<CallToolResult, McpError> {
-    serialized_tool_text_result(result, true)
+    serialized_tool_text_result(result, true, std::convert::identity)
 }
 
 fn compact_tool_text_result(result: Result<impl serde::Serialize, ErrorResponse>) -> Result<CallToolResult, McpError> {
-    serialized_tool_text_result(result, false)
+    serialized_tool_text_result(result, false, std::convert::identity)
+}
+
+fn scan_after_search_deadline(
+    mut error: ErrorResponse,
+    params: &SearchParams,
+    mut filters: serde_json::Value,
+) -> ErrorResponse {
+    if error.error != "deadline_exceeded" {
+        return error;
+    }
+    if params.slice.is_some()
+        || params.offset != 0
+        || params.limit == Some(0)
+        || params.bounded_lines
+        || params.output.is_some()
+        || params.dry_run
+        || !params.ignored_keys.is_empty()
+    {
+        error.message = "历史读取超过执行时间；请保留查询模式，按 project、sessions 或 source 缩小来源".to_string();
+        return error;
+    }
+    if params.use_regex {
+        filters["regex"] = serde_json::json!(true);
+    }
+    if let Some(since) = params.since {
+        filters["since"] = serde_json::json!(since.to_rfc3339());
+    }
+    if let Some(until) = params.until {
+        filters["until"] = serde_json::json!(until.query_value());
+    }
+    filters["mode"] = serde_json::json!("scan");
+    filters["structured"] = serde_json::json!(params.structured.as_deref().unwrap_or("full"));
+    filters["max_total"] = serde_json::json!(params.max_total);
+    if let Some(limit) = params.limit.filter(|&limit| limit <= 10_000) {
+        filters["limit"] = serde_json::json!(limit);
+    }
+    let original = error.available.clone();
+    error.details_mut().insert("scan_query".to_string(), filters);
+    error.details_mut().insert(
+        "scan_order".to_string(),
+        serde_json::json!("physical_record_order_without_global_uuid_deduplication"),
+    );
+    if !serde_json::to_vec_pretty(&error).is_ok_and(|encoded| encoded.len() <= params.max_total.min(1024 * 1024)) {
+        error.available = original;
+    }
+    error
 }
 
 fn serialized_tool_text_result(
     result: Result<impl serde::Serialize, ErrorResponse>,
     pretty: bool,
+    map_error: impl FnOnce(ErrorResponse) -> ErrorResponse,
 ) -> Result<CallToolResult, McpError> {
     let value = match result {
         Ok(value) => value,
-        Err(error) => return error_text(pretty_error(error)),
+        Err(error) => return error_text(pretty_error(map_error(error))),
     };
     let mut bytes = Vec::new();
     match crate::record_reader::serialize_json(&mut bytes, &value, pretty) {
         Ok(_) => ok_text(String::from_utf8(bytes).expect("JSON is UTF-8")),
         Err(error) if matches!(error.error.as_str(), "cancelled" | "deadline_exceeded") => {
-            error_text(pretty_error(error))
+            error_text(pretty_error(map_error(error)))
         }
         Err(error) => Err(McpError::internal_error(
             format!("history response serialization failed: {}", error.message),
@@ -467,6 +517,11 @@ impl McpHistoryService {
         }
         let scanning = mode == "scan";
         let sourcing = mode == "sources";
+        if !sourcing && p.sources_only.is_some() {
+            return error_text(pretty_error(crate::utils::invalid_arguments(
+                "sources_only 需要 mode=sources",
+            )));
+        }
         if !sourcing && p.release.unwrap_or(false) {
             return error_text(pretty_error(crate::utils::invalid_arguments(
                 "release 需要 mode=sources",
@@ -522,6 +577,7 @@ impl McpHistoryService {
             sessions,
             source: p.source,
             sources: p.sources.unwrap_or_default(),
+            sources_only: p.sources_only.unwrap_or(false),
             output_content: p.output_content.unwrap_or_else(|| "preview".to_string()),
             since,
             until,
@@ -599,7 +655,17 @@ impl McpHistoryService {
                 Err(error) => error_text(pretty_error(error)),
             };
         }
-        run_history_work(context, move || search(&cfg, params), compact_tool_text_result).await
+        let recovery = params.clone();
+        run_history_work(
+            context,
+            move || search(&cfg, params),
+            move |result| {
+                serialized_tool_text_result(result, false, |error| {
+                    scan_after_search_deadline(error, &recovery, explicit_filters)
+                })
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -781,13 +847,19 @@ impl McpHistoryService {
     }
 }
 
+const STDIO_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+
 #[tool_handler]
 impl ServerHandler for McpHistoryService {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_protocol_version(ProtocolVersion::LATEST)
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(STDIO_PROTOCOL_VERSION)
             .with_server_info(Implementation::new("mcp-claude-history", env!("CARGO_PKG_VERSION")))
             .with_instructions("MCP server for searching Claude Code conversation history")
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&STDIO_PROTOCOL_VERSION))
     }
 }
 
@@ -802,6 +874,23 @@ pub async fn run_mcp_server_rmcp() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_preserves_initialize_negotiation() {
+        let service = McpHistoryService::new();
+        let supported = service.supported_protocol_versions();
+        assert!(!supported.contains(&ProtocolVersion::V_2026_07_28));
+        for (requested, expected) in [
+            (ProtocolVersion::V_2024_11_05, "2024-11-05"),
+            (ProtocolVersion::V_2025_11_25, "2025-11-25"),
+            (ProtocolVersion::V_2026_07_28, "2025-11-25"),
+        ] {
+            let request = InitializeRequestParams::new(ClientCapabilities::default(), Implementation::new("test", "1"))
+                .with_protocol_version(requested);
+            let negotiated = service.negotiate_initialize(&request).unwrap();
+            assert_eq!(negotiated.protocol_version.as_str(), expected);
+        }
+    }
 
     async fn test_context() -> rmcp::service::RequestContext<rmcp::RoleServer> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1028,7 +1117,7 @@ mod tests {
             assert_eq!(body["available"]["details"][0]["id"], "fixture");
         }
         for limit in [129, 129, 129, 129, 129, 1] {
-            let params = serde_json::json!({"mode":"sources", "project":"fixture", "limit":limit});
+            let params = serde_json::json!({"mode":"sources", "project":"fixture", "sources_only":true, "limit":limit});
             let result = service
                 .history_search(
                     Parameters(serde_json::from_value(params).unwrap()),
@@ -1041,6 +1130,9 @@ mod tests {
             if limit == 1 {
                 assert_ne!(result["isError"], true, "{result}");
                 assert_eq!(body["items"].as_array().unwrap().len(), 1);
+                assert!(body["items"][0]["modified_at"].is_string());
+                assert!(body["scan_query"].is_null());
+                assert_eq!(body.to_string().matches("fixture1.jsonl").count(), 1);
                 let params = body["release_query"].clone();
                 let released = service
                     .history_search(
@@ -1348,7 +1440,7 @@ mod tests {
                         cancel: Box::new(move || cancellation.cancel()),
                     })
                 },
-                move |result| serialized_tool_text_result(result, pretty),
+                move |result| serialized_tool_text_result(result, pretty, std::convert::identity),
             )
             .await
             .unwrap();
@@ -2585,6 +2677,75 @@ mod tests {
             "project": "project",
             "tools": "Bash,mcp__mcp-ssh__ssh_exec"
         });
+        let search_params = SearchParams {
+            pattern: "fixture-needle".into(),
+            projects: vec!["project".into()],
+            tools: vec!["Bash".into(), "mcp__mcp-ssh__ssh_exec".into()],
+            limit: Some(1),
+            ..SearchParams::default()
+        };
+        let expired = crate::record_reader::WorkControl::new(|| false, std::time::Duration::ZERO);
+        let timeout = expired
+            .run(|| search(&service.config, search_params.clone()))
+            .unwrap_err();
+        assert_eq!(timeout.error, "deadline_exceeded");
+        for use_regex in [false, true] {
+            let pattern = if use_regex {
+                r"\bfixture-needle\b"
+            } else {
+                "fixture-needle"
+            };
+            let mut filters = base.clone();
+            filters["pattern"] = serde_json::json!(pattern);
+            let params = SearchParams {
+                pattern: pattern.into(),
+                use_regex,
+                ..search_params.clone()
+            };
+            let rendered = expired
+                .run(|| {
+                    serialized_tool_text_result(Ok(0), false, |error| {
+                        scan_after_search_deadline(error, &params, filters)
+                    })
+                })
+                .unwrap();
+            let rendered = serde_json::to_value(rendered).unwrap();
+            assert_eq!(rendered["isError"], true);
+            let rendered: serde_json::Value =
+                serde_json::from_str(rendered["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(rendered["error"], "deadline_exceeded");
+            let recovery = &rendered["available"];
+            assert_eq!(
+                recovery["scan_order"],
+                "physical_record_order_without_global_uuid_deduplication"
+            );
+            let next = recovery["scan_query"].clone();
+            assert_eq!(next["mode"], "scan");
+            assert_eq!(next["pattern"], pattern);
+            assert_eq!(next["regex"].as_bool().unwrap_or_default(), use_regex);
+            assert_eq!(next["tools"], base["tools"]);
+            assert_eq!(next["limit"], 1);
+            let first = service
+                .history_search(Parameters(serde_json::from_value(next).unwrap()), test_context().await)
+                .await
+                .unwrap();
+            let first = serde_json::to_value(first).unwrap();
+            assert_ne!(first["isError"], true, "{first}");
+            let first: serde_json::Value = serde_json::from_str(first["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(first["results"][0]["tool"], "Bash");
+            assert_eq!(first["has_more"], true);
+            assert!(first["next_query"]["cursor"].is_string());
+            service.scans.release(first["scan_id"].as_str().unwrap()).unwrap();
+        }
+        let offset = SearchParams {
+            offset: 1,
+            ..search_params
+        };
+        assert!(
+            scan_after_search_deadline(timeout, &offset, base.clone())
+                .available
+                .is_none()
+        );
         for mode in ["normal", "dry_run", "summary", "aggregate", "output"] {
             let mut params = base.clone();
             if mode == "output" {
@@ -3327,11 +3488,16 @@ mod tests {
             tool_router: McpHistoryService::tool_router(),
         };
         let mut collections = Vec::new();
-        for mode in ["normal", "scan"] {
+        for (mode, regex) in [("normal", false), ("normal", true), ("scan", false), ("scan", true)] {
             let started = std::time::Instant::now();
-            let mut query = serde_json::json!({"mode":mode,"all":true,"subagents":true,"pattern":pattern,
+            let query_pattern = if regex {
+                regex::escape(pattern)
+            } else {
+                pattern.to_string()
+            };
+            let mut query = serde_json::json!({"mode":mode,"all":true,"subagents":true,"pattern":query_pattern,"regex":regex,
                 "since":"2026-10-28","until":"2026-10-30","types":"user","subtypes":"human",
-                "limit":100,"max_content":100,"max_total":100000});
+                "limit":3,"max_content":100,"max_total":100000});
             if mode == "scan" {
                 query["scan_bytes"] = serde_json::json!(16384);
             }
@@ -3349,10 +3515,12 @@ mod tests {
                     assert_eq!(row["line"], 3);
                     assert_eq!(row["content"], pattern);
                     assert_eq!(row["timestamp"], "2026-10-29T12:00:00Z");
-                    rows.insert(
-                        serde_json::json!({"source":row["source"],"uuid":row["uuid"],"line":row["line"],
+                    assert!(
+                        rows.insert(
+                            serde_json::json!({"source":row["source"],"uuid":row["uuid"],"line":row["line"],
                         "type":row["type"],"subtype":row["subtype"],"content":row["content"]})
-                        .to_string(),
+                            .to_string(),
+                        )
                     );
                 }
                 if body["has_more"] == false {
@@ -3382,6 +3550,7 @@ mod tests {
                 let metadata: serde_json::Value =
                     serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
                 assert_eq!(metadata["dimensions"]["files"]["returned"], 12);
+                service.scans.release(last["scan_id"].as_str().unwrap()).unwrap();
             } else {
                 assert_eq!(last["stats"]["total_matches_exact"], true);
             }
@@ -3392,7 +3561,7 @@ mod tests {
             );
             collections.push(rows);
         }
-        assert_eq!(collections[0], collections[1]);
+        assert!(collections.iter().all(|rows| rows == &collections[0]));
         assert_eq!(fs::read_to_string(root.join(".owner")).unwrap(), owner);
         drop(service);
         fs::remove_dir_all(root).unwrap();

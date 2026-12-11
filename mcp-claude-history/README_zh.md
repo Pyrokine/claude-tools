@@ -4,12 +4,12 @@
 
 Claude Code 对话历史搜索工具
 
-模块版本：2.3.0
+模块版本：2.4.0
 
 会话列表同时显示自定义名称与 UUID，大规模历史检索保留精确匹配数、筛选条件和分页
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89+-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ![Linux](https://img.shields.io/badge/Linux_x86__64-tested-success)
@@ -48,6 +48,10 @@ context 和 trace 的 `max_total` 限制最终紧凑 JSON 响应的 UTF-8 字节
 使用原始提取消息的 Unicode 字符半开坐标，脱敏会先检查完整消息，再选择 range，与敏感值任何部分相交就返回标记不要按脱敏预览计算
 range 坐标，`redaction=off`
 返回对应的完整原文范围
+
+## MCP stdio 协议兼容
+
+使用旧式 `initialize` 握手时，Server 最高协商到 MCP `2025-11-25`；在该握手中请求 `2026-07-28` 时，客户端收到 `2025-11-25`，应使用协商返回的版本
 
 ## 安装
 
@@ -186,10 +190,10 @@ Windows 下可用现存的盘符或 UNC 路径选择项目，匹配时使用规�
 跨项目查找会话时使用 `all=true`，或显式指定 `project`，两者互斥
 
 `subagents=false`（默认值）只搜索主 JSONL 文件，`true` 包括 `<session>/subagents/`、`<session>/remote-agents/`
-下的直接 agent 文件，以及已识别的嵌套布局 `<session>/subagents/workflows/<run>/agent-<id>.jsonl` Workflow
-journal 不属于对话来源，`sessions`
-匹配各文件自身 ID，选择父会话 ID 不会自动包含子会话普通、summary、aggregate、dry_run 和导出响应始终返回
-`stats.effective_filters.subagents`，包括 false 该字段表示有效配置，实际文件范围查看 coverage 或
+下的直接 Agent 文件，以及 `<session>/subagents/workflows/<run>/agent-<id>.jsonl` 中的 Workflow 子会话，Workflow journal 不属于对话来源
+
+`sessions` 按各文件自身的 ID 筛选，子会话可使用 Workflow 回执里的裸 Agent ID、`agent-<id>` 或 8 字符 ref 前缀，选择父会话 ID 时仅匹配父会话
+普通、summary、aggregate、dry_run 和导出响应始终返回布尔型 `stats.effective_filters.subagents`，实际文件范围查看 coverage 或
 `dry_run`，续查保持相同范围
 
 normal 和 scan 都支持 `source`，CLI 使用 `--source`，原样使用 search 或 scan metadata 返回的绝对物理来源省略 `project`
@@ -348,9 +352,15 @@ MiB 时分别返回 `session_window_limit`、`session_window_memory_limit`，不
 #### normal 响应预算
 
 normal 保留时间排序、UUID 去重、regex 和 slice，收集到 50,000 个命中或 32 MiB 结果缓存时停止并报告缺口
-每次请求的执行期限为 120 秒，`limit` 限制返回条数，匹配仍检查选定来源；逐批遍历全部来源使用 scan
+每次请求的执行期限为 120 秒，`limit` 限制返回条数，匹配仍检查选定来源
+普通 MCP 查询超时且参数兼容 scan 时，使用 `available.scan_query` 按原筛选条件和 `regex` 设置分页
+scan 按物理记录顺序返回并保留重复 UUID；要保留 normal 的排序和去重，使用 `project`、`sessions` 或精确 `source` 缩小查询范围
+
+不带 `output` 的 normal 查询以各文件打开时的字节数为读取边界，之后追加的记录留给下次查询
+对近期有写入或检测到变化的文件，工具复核已读取的字节，文件被替换、截短、已读字节被改写或连续写入导致无法完成复核时返回 `source_changed`
+
 Rust regex 不支持 look-around 和 backreference
-normal 与 scan 完整验证 JSON，跳过缓存正文和未知外层字段的内存构造；文件名 pattern 仍匹配消息正文，时间、类型、工具归因和脱敏规则保持，精确选择物理文件使用 `source`
+normal 与 scan 完整验证 JSON，跳过缓存正文和未知外层字段的内存构造；文件名 pattern 匹配消息正文，精确选择物理文件使用 `source`
 重复的同名外层字段沿用最后值；`user` 和 `assistant` 记录必须带 `message`，显式 `null` 有效
 `lines_scanned` 统计读取的 JSONL 物理行，`records_in_scope` 统计行号和时间范围内、类型和正文筛选前的有效可查询记录，`total_matches` 统计实际命中
 normal 默认校验整个来源；`bounded_lines=true`（CLI 为 `--bounded-lines`）读到 `lines` 排除后最后一个允许的物理行，例如 `lines="1-100,!91-100"` 读到第 90 行
@@ -372,6 +382,9 @@ normal 默认校验整个来源；`bounded_lines=true`（CLI 为 `--bounded-line
 独立选择完整工具 JSON 或带精确 get 指针的预览，排序阶段保存记录位置，写入时逐条生成正文
 `aggregate=true` 时，响应与 manifest 返回所有已收集命中的聚合计数，导出正文仍写入选中的行
 
+指定 `until` 的首次导出只读取各来源打开时已有的字节，随后追加的记录留在本次导出范围之外
+工具在发布前校验原有字节，无法确认原内容完整时返回 `source_changed`
+
 每个导出包最多 20,000 条、16 MiB，停在完整 JSONL 行末；已得到完整排序结果且写出至少一条时，达到条数或字节上限会返回 `next_query`
 续读时保留返回的筛选条件、范围和 `export_snapshot`（CLI 为 `--export-snapshot`），写入新的导出包
 续读校验已扫描的来源内容、命中顺序和剩余范围；内容、筛选条件或范围变化，或已选精确来源消失时，返回 `source_changed`，不发布新分段
@@ -382,13 +395,14 @@ manifest 分别报告 `record_set_complete`、`content_complete` 与绝对半开
 
 #### 来源目录与分组扫描
 
-`history_search(mode="sources", ...)` 冻结受支持来源路径清单，分页阶段不读取消息正文 `limit`
-默认 128，范围为 1..128，每页返回 `enumeration_complete`、`source_progress`、`files_total`、`items` 与可执行的
-`scan_query` 通过 `next_query` 继续目录分页，结束后执行 `release_query` 私有磁盘清单合计最多 128
-MiB，目录状态内存最多 32
-MiB，每实例最多四个目录，空闲 20 分钟过期，每次访问续期；释放、过期、枚举失败和正常进程退出都会清理清单；强制退出后，后续目录请求只清理已过期且能确认所属进程已退出的自有清单无效
-limit 在枚举来源前拒绝，
-首次响应失败会释放本次新目录，调整预算后用原筛选重新请求；已有 cursor 的可恢复预算错误保留续查参数，不消费来源项
+`history_search(mode="sources", ...)` 冻结来源路径清单，分页时只读取文件元数据。`limit` 默认 128，范围为 1..128
+每页返回 `enumeration_complete`、`source_progress`、`files_total`、`items` 和可执行的 `scan_query`；用 `next_query` 续读，结束后执行 `release_query`
+每项的 `modified_at` 是建立目录时读取的 UTC 文件修改时间，取不到时为 `null`
+设置 `sources_only=true`（CLI：`--sources-only`）时，路径只出现在 `items`，`scan_query` 为 `null`；发起正文扫描时，将选中的 `items[].source` 放入 `sources`，沿用原项目和消息筛选条件
+
+私有磁盘清单合计最多 128 MiB，目录状态内存最多 32 MiB。每个实例最多四个目录，空闲 20 分钟过期，访问后续期
+释放、过期、枚举失败和正常进程退出都会清理清单；强制退出后，后续目录请求只清理已过期且已确认所属进程退出的清单
+首次响应失败会释放新目录；已有 cursor 的可恢复预算错误保留续查参数，不消费来源项
 项目选择失败保留领域错误码与候选列表，同一服务器仍可处理修正后的请求
 
 页提交前取消或到期会释放本次新建目录，页提交后的迟到取消或到期保留成功页、续查及释放参数
@@ -403,9 +417,9 @@ CLI `search --mode sources` 输出目录页，`search --mode scan --grouped`
 首次枚举来源时，若 metadata 配额失败且尚未返回正文，CLI
 可缩小分组；其他失败返回已输出页数和条数、失败分组及未消费分组，退出码非零，已部分消费的分组不自动重放正文错误保持为主错误，metadata
 失败放在
-`metadata_error` 中，CLI 清理会释放本进程 cursor，因此错误返回 `restart_query` 和
-`restart_sources_query`，不返回失效的续查凭据 `restart_query`
-从该组正文开头重新读取，包含此前已返回的行；`restart_sources_query` 重新枚举来源，预算错误保留 `required_bytes`
+`metadata_error` 中；CLI 退出前释放本进程的 cursor，错误回执提供重新开始所需的参数
+`restart_query` 从该组正文开头重读，包含此前已返回的行；`restart_sources_query` 重新枚举来源，并保留请求中的 `sources_only=true`
+预算错误包含 `required_bytes`
 
 #### 逐批 scan
 
@@ -414,8 +428,10 @@ scan 按确定的文件和物理行顺序返回，保留重复 UUID 的来源，
 `scan_complete=true` 且 `has_more=false`
 
 行扫描、索引和正文投影共用单批 `scan_bytes`，长行可跨批次处理，累计 `stats.bytes_processed` 包含重复读取，数值可超过来源文件的字节数
-`scan_ms` 限制单批主动处理时间；scan 拒绝 regex、slice、非零 offset、output 和 dry_run；响应分别返回 `scan_id`、累计
-`stats`、`scan_complete`、`counts_exact` 和 `attribution_complete`
+`scan_ms` 限制单批主动处理时间；scan 拒绝 `slice`、非零 `offset`、`output` 和 `dry_run`
+`regex=true` 对不超过 8 MiB 的逻辑正文完整匹配，超过时记录 `regex_content_limit`、来源和行号，继续读取后续记录，并报告 `counts_exact=false`
+
+响应分别返回 `scan_id`、累计 `stats`、`scan_complete`、`counts_exact` 和 `attribution_complete`
 完整 coverage、有效筛选、summary 桶、warning 和归因记录通过 `history_scan_metadata`
 读取；非法 UTF-8 和损坏 JSON，包括损坏超大记录，计入
 `invalid_records`，metadata 保留实际 source/ref/line；扫描继续读取合法后缀，返回

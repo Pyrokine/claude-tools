@@ -185,7 +185,7 @@ pub fn resolve_exact_source(
     Ok((project, session, absolute))
 }
 
-pub fn matches_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
+pub fn contains_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
     if actual.len() < expected.len() {
         return false;
     }
@@ -203,7 +203,12 @@ pub fn matches_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> bool 
             return false;
         }
     }
-    actual.len() != expected.len() || actual.modified().ok() == expected.modified().ok()
+    true
+}
+
+pub fn matches_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
+    contains_snapshot(expected, actual)
+        && (actual.len() != expected.len() || actual.modified().ok() == expected.modified().ok())
 }
 
 /// Unix 上逐级打开目录，拒绝读取目录或文件替换后的链接目标
@@ -345,7 +350,7 @@ mod tests {
             "parent.jsonl",
             "parent/subagents/agent-direct.jsonl",
             "parent/remote-agents/agent-remote.jsonl",
-            "parent/subagents/workflows/run/agent-nested.jsonl",
+            "parent/subagents/workflows/run/agent-a1234567890abcdef.jsonl",
             "parent/subagents/workflows/run/journal.jsonl",
         ] {
             fs::write(root.join(name), b"{}\n").unwrap();
@@ -359,12 +364,16 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            collect_session_files(&projects, &["agent-nested".to_string()], true)
-                .unwrap()
-                .len(),
-            1
-        );
+        for selector in ["agent-a1234567890abcdef", "a1234567890abcdef", "a1234567"] {
+            let selected = collect_session_files(&projects, &[selector.to_string()], true).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].1, "agent-a1234567890abcdef");
+            assert!(
+                collect_session_files(&projects, &[selector.to_string()], false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         for (_, _, path) in &files {
             assert!(open_session_file(path).is_ok());
         }

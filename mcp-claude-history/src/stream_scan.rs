@@ -449,6 +449,7 @@ fn scan_filters(params: &SearchParams) -> Result<Value, ErrorResponse> {
         ("failed_tool_results", json!(params.failed_tool_results)),
         ("redaction", json!(params.redaction.as_str())),
         ("structured", json!(params.structured)),
+        ("sources_only", json!(params.sources_only)),
         ("max_content", json!(params.max_content)),
         ("max_content_tool_result", json!(params.max_content_tool_result)),
         (
@@ -485,6 +486,7 @@ fn check_frozen_filters(
             "sessions" => merged.sessions = supplied.sessions.clone(),
             "source" => merged.source = supplied.source.clone(),
             "sources" => merged.sources = supplied.sources.clone(),
+            "sources_only" => merged.sources_only = supplied.sources_only,
             "output_content" => merged.output_content = supplied.output_content.clone(),
             "since" => merged.since = supplied.since,
             "until" => merged.until = supplied.until,
@@ -594,15 +596,12 @@ impl ScanStore {
             bytes,
             milliseconds,
         };
-        if request.params.use_regex
-            || request.params.slice.is_some()
+        if request.params.slice.is_some()
             || request.params.offset != 0
             || request.params.output.is_some()
             || request.params.dry_run
         {
-            return Err(invalid_arguments(
-                "scan 不支持 regex、slice、非零 offset、output 或 dry_run",
-            ));
+            return Err(invalid_arguments("scan 不支持 slice、非零 offset、output 或 dry_run"));
         }
         let (id, sequence, driver) = if let Some(cursor) = &request.cursor {
             let (id, sequence) = cursor
@@ -630,6 +629,7 @@ impl ScanStore {
                 request.params.structured = Some("preview".to_string());
             }
             let params = prepare_scan_params(config, request.params)?;
+            let regex = search::build_search_regex(&params)?;
             let frozen_params = params.clone();
             let metadata = Arc::new(Mutex::new(ScanMetadata::new(scan_filters(&params)?)));
             let (commands, incoming) = mpsc::channel();
@@ -659,7 +659,7 @@ impl ScanStore {
                 .spawn(move || {
                     let control_gate = gate.clone();
                     let control = WorkControl::from_read_budget(move |maximum| control_gate.checkpoint(maximum));
-                    let result = control.run(|| scan_files(&config, params, &gate, &worker_metadata));
+                    let result = control.run(|| scan_files(&config, params, regex.as_ref(), &gate, &worker_metadata));
                     if let Ok(mut metadata) = worker_metadata.lock()
                         && let Err(error) = &result
                     {
@@ -1233,6 +1233,7 @@ fn snapshot_file(snapshot: &Snapshot) -> Result<std::fs::File, ErrorResponse> {
 fn scan_files(
     config: &Config,
     params: SearchParams,
+    regex: Option<&regex::Regex>,
     gate: &Gate,
     shared: &Arc<Mutex<ScanMetadata>>,
 ) -> Result<(), ErrorResponse> {
@@ -1254,10 +1255,11 @@ fn scan_files(
             .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
         // Source names live in the existing private disk catalog; retain only snapshot and progress in memory.
         scan.reserve(std::mem::size_of::<Metadata>() + std::mem::size_of::<FileCoverage>() + 8)?;
-        scan.sources
-            .as_mut()
-            .expect("scan source catalog")
-            .append((project, session, path), MAX_CATALOG_BYTES)?;
+        scan.sources.as_mut().expect("scan source catalog").append(
+            (project, session, path),
+            Some(&metadata),
+            MAX_CATALOG_BYTES,
+        )?;
         scan.files.push(FileCoverage {
             project: String::new(),
             session: String::new(),
@@ -1301,7 +1303,8 @@ fn scan_files(
             metadata.warnings.push(warning.clone());
         }
     }
-    let pattern = (!params.pattern.is_empty()).then(|| parse_search_pattern(&params.pattern, params.case_sensitive));
+    let pattern = (!params.use_regex && !params.pattern.is_empty())
+        .then(|| parse_search_pattern(&params.pattern, params.case_sensitive));
     for (file_index, metadata) in snapshots.into_iter().enumerate() {
         check_work()?;
         let (project, session, path) = shared
@@ -1319,6 +1322,16 @@ fn scan_files(
             metadata,
         };
         let snapshot = &snapshot;
+        let prefix = ref_prefix(&snapshot.session);
+        let ctx = RecordBuildContext {
+            project_id: &snapshot.project,
+            session_id: &snapshot.session,
+            source: &snapshot.path,
+            prefix: &prefix,
+            params: &params,
+            regex,
+            pattern: pattern.as_ref(),
+        };
         let file = snapshot_file(snapshot)?;
         let mut lines = RecordLines::new(file, snapshot.metadata.len());
         let mut tracker = ToolAssociationTracker::default();
@@ -1382,25 +1395,25 @@ fn scan_files(
                                         false,
                                     )?;
                                 }
-                                let prefix = ref_prefix(&snapshot.session);
                                 let result = search::build_search_result(
-                                    &RecordBuildContext {
-                                        project_id: &snapshot.project,
-                                        session_id: &snapshot.session,
-                                        source: &snapshot.path,
-                                        prefix: &prefix,
-                                        params: &params,
-                                        regex: None,
-                                        pattern: pattern.as_ref(),
-                                    },
+                                    &ctx,
                                     located.line,
                                     &record,
                                     &blocks,
                                     time_match,
                                     &mut attribution,
-                                )?;
-                                record_issues(shared, snapshot, located.line, &blocks, &params, Some(&attribution))?;
-                                Ok(result)
+                                );
+                                if result.is_ok() {
+                                    record_issues(
+                                        shared,
+                                        snapshot,
+                                        located.line,
+                                        &blocks,
+                                        &params,
+                                        Some(&attribution),
+                                    )?;
+                                }
+                                result
                             }
                         }
                         Ok(None) => Ok(None),
@@ -1412,23 +1425,17 @@ fn scan_files(
                         .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?
                         .counters
                         .oversized_records += 1;
-                    indexed_result(
-                        snapshot,
-                        located.span,
-                        located.line,
-                        &params,
-                        pattern.as_ref(),
-                        &mut tracker,
-                        shared,
-                    )
-                }?;
-                if tracker.pending_len() > MAX_TOOL_BLOCKS || tracker.pending_bytes() > MAX_TOOL_PENDING_BYTES {
+                    indexed_result(snapshot, &ctx, located.span, located.line, &mut tracker, shared)
+                };
+                if !result.as_ref().is_err_and(|error| error.error != "regex_content_limit")
+                    && (tracker.pending_len() > MAX_TOOL_BLOCKS || tracker.pending_bytes() > MAX_TOOL_PENDING_BYTES)
+                {
                     return Err(reader_error(
                         "tool_pending_cap",
                         "未配对工具调用超出有界状态容量，请按会话分别调查",
                     ));
                 }
-                Ok(result)
+                result
             })();
             lines.recycle(&mut located);
             let result = match parsed_result {
@@ -1438,6 +1445,21 @@ fn scan_files(
                         .lock()
                         .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
                     metadata.counters.invalid_records += 1;
+                    metadata.issue(
+                        &snapshot.project,
+                        &snapshot.session,
+                        &snapshot.source,
+                        located.line,
+                        &error.error,
+                        false,
+                    )?;
+                    None
+                }
+                Err(error) if error.error == "regex_content_limit" => {
+                    let mut metadata = shared
+                        .lock()
+                        .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
+                    metadata.counts_exact = false;
                     metadata.issue(
                         &snapshot.project,
                         &snapshot.session,
@@ -1544,32 +1566,26 @@ fn record_issues(
 
 fn indexed_result(
     snapshot: &Snapshot,
+    ctx: &RecordBuildContext<'_>,
     span: SourceSpan,
     line: usize,
-    params: &SearchParams,
-    pattern: Option<&SearchPattern>,
     tracker: &mut ToolAssociationTracker,
     shared: &Arc<Mutex<ScanMetadata>>,
 ) -> Result<Option<SearchResult>, ErrorResponse> {
     let mut attribution = Vec::new();
     let mut scope = search::SearchScopeCounts::default();
     let result = search::build_indexed_search_result(
-        &RecordBuildContext {
-            project_id: &snapshot.project,
-            session_id: &snapshot.session,
-            source: &snapshot.path,
-            prefix: &ref_prefix(&snapshot.session),
-            params,
-            regex: None,
-            pattern,
-        },
+        ctx,
         span,
         line,
         || snapshot_file(snapshot),
         tracker,
         &mut attribution,
         &mut scope,
-    )?;
+    );
+    if result.as_ref().is_err_and(|error| error.error != "regex_content_limit") {
+        return result;
+    }
     let mut metadata = shared
         .lock()
         .map_err(|_| reader_error("scan_state_error", "扫描统计不可用"))?;
@@ -1594,11 +1610,11 @@ fn indexed_result(
             &reason,
             true,
         )?;
-        if !params.servers.is_empty() || !params.tools.is_empty() {
+        if !ctx.params.servers.is_empty() || !ctx.params.tools.is_empty() {
             metadata.counts_exact = false;
         }
     }
-    Ok(result)
+    result
 }
 
 const MAX_CATALOG_BYTES: u64 = 128 * 1024 * 1024;
@@ -1668,8 +1684,18 @@ impl SourceCatalog {
         created
     }
 
-    fn append(&mut self, file: crate::session_files::SessionFile, maximum: u64) -> Result<(), ErrorResponse> {
-        let mut line = serde_json::to_vec(&file).map_err(|error| reader_error("serialize_error", error.to_string()))?;
+    fn append(
+        &mut self,
+        file: crate::session_files::SessionFile,
+        metadata: Option<&Metadata>,
+        maximum: u64,
+    ) -> Result<(), ErrorResponse> {
+        let modified_at = metadata
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .map(chrono::DateTime::<chrono::Utc>::from);
+        let mut line = serde_json::to_vec(&(file, modified_at))
+            .map_err(|error| reader_error("serialize_error", error.to_string()))?;
         line.push(b'\n');
         if line.len() as u64 > maximum.saturating_sub(self.bytes) {
             return Err(ErrorResponse {
@@ -1701,7 +1727,9 @@ impl SourceCatalog {
         std::io::BufReader::new(file)
             .read_line(&mut line)
             .map_err(|error| reader_error("sources_io_error", error.to_string()))?;
-        serde_json::from_str(&line).map_err(|error| reader_error("sources_io_error", error.to_string()))
+        let (file, _): (crate::session_files::SessionFile, Option<chrono::DateTime<chrono::Utc>>) =
+            serde_json::from_str(&line).map_err(|error| reader_error("sources_io_error", error.to_string()))?;
+        Ok(file)
     }
 }
 
@@ -1808,24 +1836,21 @@ impl ScanStore {
                 return Err(invalid_arguments("sources release 需要 cursor"));
             }
             let params = prepare_scan_params(config, request.params.clone())?;
-            if params.use_regex
-                || params.slice.is_some()
-                || params.offset != 0
-                || params.output.is_some()
-                || params.dry_run
-            {
+            if params.slice.is_some() || params.offset != 0 || params.output.is_some() || params.dry_run {
                 return Err(invalid_arguments(
-                    "sources 不支持 regex、slice、offset、output 或 dry_run；正文筛选保留在 scan_query",
+                    "sources 不支持 slice、非零 offset、output 或 dry_run；正文筛选保留在 scan_query",
                 ));
             }
+            search::build_search_regex(&params)?;
             if catalogs.len() >= MAX_SCANS {
                 return Err(reader_error("sources_quota", "最多保留 4 个来源目录，请 release"));
             }
             let mut catalog = SourceCatalog::new(params.clone())?;
             let remaining = MAX_CATALOG_BYTES.saturating_sub(catalogs.values().map(|catalog| catalog.bytes).sum());
-            let mut append = |file| {
+            let mut append = |file: crate::session_files::SessionFile| {
                 check_work()?;
-                catalog.append(file, remaining)
+                let metadata = std::fs::symlink_metadata(&file.2).ok();
+                catalog.append(file, metadata.as_ref(), remaining)
             };
             let enumeration = (|| {
                 if params.source.is_some() || !params.sources.is_empty() {
@@ -1912,11 +1937,17 @@ impl ScanStore {
             query["sources"] = json!([]);
             query.as_object_mut().expect("query").remove("source");
             query.as_object_mut().expect("query").remove("offset");
+            if catalog.params.sources_only {
+                query = Value::Null;
+            }
             let mut next = search::build_next_query(&catalog.params, 0);
             next["mode"] = json!("sources");
             next["cursor"] = json!(format!("{id}:{}", sequence + 1));
             next["limit"] = json!(limit);
             next["max_total"] = json!(maximum);
+            if catalog.params.sources_only {
+                next["sources_only"] = json!(true);
+            }
             next.as_object_mut().expect("query").remove("offset");
             let next_size = next.to_string().len();
             let mut page = json!({
@@ -1939,11 +1970,19 @@ impl ScanStore {
                 {
                     break;
                 }
-                let (project, session, source): (String, String, String) =
-                    serde_json::from_str(&line).map_err(|error| reader_error("sources_io_error", error.to_string()))?;
-                let item = json!({"project":project,"session":session,"source":source});
-                let extra =
-                    item.to_string().len() + json!(source).to_string().len() + if items.is_empty() { 0 } else { 2 };
+                let ((project, session, source), modified_at): (
+                    (String, String, String),
+                    Option<chrono::DateTime<chrono::Utc>>,
+                ) = serde_json::from_str(&line).map_err(|error| reader_error("sources_io_error", error.to_string()))?;
+                let item = json!({"project":project,"session":session,"source":source,"modified_at":modified_at});
+                let separator = usize::from(!items.is_empty());
+                let extra = item.to_string().len()
+                    + separator
+                    + if catalog.params.sources_only {
+                        0
+                    } else {
+                        json!(source).to_string().len() + separator
+                    };
                 let consumed = catalog.returned + items.len() + 1;
                 let mut size =
                     fixed_size + array_bytes + extra + consumed.to_string().len() - catalog.returned.to_string().len();
@@ -1966,13 +2005,17 @@ impl ScanStore {
                 array_bytes += extra;
                 response_size = size;
                 items.push(item);
-                sources.push(source);
+                if !catalog.params.sources_only {
+                    sources.push(source);
+                }
                 offset += line.len() as u64;
             }
             if !items.is_empty() {
                 let consumed = catalog.returned + items.len();
                 page["items"] = json!(items);
-                page["scan_query"]["sources"] = json!(sources);
+                if !catalog.params.sources_only {
+                    page["scan_query"]["sources"] = json!(sources);
+                }
                 page["source_progress"]["end"] = json!(consumed);
                 page["has_more"] = json!(consumed < catalog.count);
                 if consumed == catalog.count {
@@ -2119,25 +2162,101 @@ mod tests {
         }
     }
     #[test]
+    fn regex_scan_preserves_cursor_filters_and_reports_unchecked_records() {
+        let mut indexed = human("fixture2");
+        indexed["envelope_padding"] = json!("x".repeat(MAX_JSONL_LINE_BYTES));
+        let oversized = format!("{} fixture0", "x".repeat(MAX_JSONL_LINE_BYTES));
+        let fixture = Fixture::new([human("前缀 fixture1"), human(&oversized), indexed, human("fixture23")]);
+        let store = ScanStore::default();
+        let mut request = fixture.request();
+        request.params.use_regex = true;
+        request.params.pattern = "(?=fixture)".into();
+        assert_eq!(
+            store
+                .search(&fixture.config, request, Arc::new(|| false))
+                .unwrap_err()
+                .error,
+            "invalid_regex"
+        );
+        let mut request = fixture.request();
+        request.params.use_regex = true;
+        request.params.pattern = r"\bfixture[12]\b".into();
+        request.params.limit = Some(1);
+        let params = request.params.clone();
+        let first: Value =
+            serde_json::from_str(&store.search(&fixture.config, request, Arc::new(|| false)).unwrap()).unwrap();
+        let id = first["scan_id"].as_str().unwrap();
+        assert_eq!(first["results"][0]["line"], 1);
+        let mut altered = fixture.request();
+        altered.cursor = first["next_query"]["cursor"].as_str().map(str::to_string);
+        altered.explicit_filters = json!({"regex":false});
+        assert_eq!(
+            store
+                .search(&fixture.config, altered, Arc::new(|| false))
+                .unwrap_err()
+                .error,
+            "cursor_filter_mismatch"
+        );
+        let mut page = first.clone();
+        let mut lines = Vec::new();
+        while page["has_more"] == true {
+            let mut request = fixture.request();
+            request.params = params.clone();
+            request.cursor = page["next_query"]["cursor"].as_str().map(str::to_string);
+            page = serde_json::from_str(&store.search(&fixture.config, request, Arc::new(|| false)).unwrap()).unwrap();
+            lines.extend(
+                page["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["line"].as_u64().unwrap()),
+            );
+        }
+        assert_eq!(lines, [3]);
+        assert_eq!(page["counts_exact"], false);
+        assert_eq!(page["scan_complete"], true);
+        assert_eq!(page["stats"]["invalid_records"], 0);
+        assert_eq!(page["stats"]["records_in_scope"], 4);
+        let metadata: Value = serde_json::from_str(
+            &store
+                .metadata(MetadataRequest {
+                    scan_id: id.into(),
+                    cursor: None,
+                    limit: 100,
+                    max_total: 40_000,
+                    release: false,
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        let issue = metadata["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["value"]["reason"] == "regex_content_limit")
+            .unwrap();
+        assert_eq!(issue["value"]["line"], 2);
+        assert_eq!(issue["value"]["source"], fixture.source.to_str().unwrap());
+        store.release(id).unwrap();
+    }
+
+    #[test]
     fn session_filters_match_normal_errors_without_collecting_scan_paths() {
         let fixture = Fixture::new([human("main")]);
-        let direct = fixture
-            .source
-            .parent()
-            .unwrap()
-            .join("parent/subagents/agent-shared.jsonl");
-        let nested = fixture
-            .source
-            .parent()
-            .unwrap()
-            .join("parent/subagents/workflows/run/agent-shared.jsonl");
+        let id = "a1122334455667788";
+        let path = fixture.source.parent().unwrap();
+        let direct = path.join(format!("parent/subagents/agent-{id}.jsonl"));
+        let nested = path.join(format!("parent/subagents/workflows/run/agent-{id}.jsonl"));
         for source in [&direct, &nested] {
             fs::create_dir_all(source.parent().unwrap()).unwrap();
             fs::write(source, format!("{}\n", human("child"))).unwrap();
         }
         for (filters, expected) in [
             (vec!["missing".to_string()], "session_not_found"),
-            (vec!["agent-shared".to_string()], "session_ambiguous"),
+            (vec![format!("agent-{id}")], "session_ambiguous"),
+            (vec![id.to_string()], "session_ambiguous"),
+            (vec![id[..8].to_string()], "session_ambiguous"),
+            (vec![id[..9].to_string()], "session_not_found"),
             (
                 vec!["scan-session".to_string(), "missing".to_string()],
                 "session_not_found",
@@ -2183,7 +2302,7 @@ mod tests {
         }
         let store = ScanStore::default();
         let mut request = fixture.request();
-        request.params.sessions = vec!["agent-shared".into()];
+        request.params.sessions = vec![id.into()];
         request.params.subagents = true;
         request.params.sources = vec![
             direct.to_string_lossy().into_owned(),
@@ -2224,7 +2343,7 @@ mod tests {
                 &self,
                 request: CallToolRequestParams,
                 context: RequestContext<RoleServer>,
-            ) -> Result<CallToolResult, rmcp::ErrorData> {
+            ) -> Result<CallToolResponse, rmcp::ErrorData> {
                 let store = self.store.clone();
                 let config = self.config.clone();
                 let metadata = self.metadata.clone();
@@ -2263,12 +2382,12 @@ mod tests {
                 })
                 .await
                 .unwrap();
-                Ok(match result {
+                Ok(CallToolResponse::Complete(match result {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
                     Err(error) => {
                         CallToolResult::error(vec![ContentBlock::text(serde_json::to_string(&error).unwrap())])
                     }
-                })
+                }))
             }
         }
         let fixture = Fixture::new([human("first"), human("second"), human("third")]);
@@ -2714,6 +2833,70 @@ mod tests {
         assert_eq!(error.available.as_ref().unwrap()["consumed_sources"], 1);
         assert_eq!(error.available.as_ref().unwrap()["released"], true);
         assert!(store.catalogs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sources_only_freezes_file_modified_times_across_pages() {
+        let fixture = Fixture::new([human("first")]);
+        let second = fixture.source.with_file_name("fixture-second.jsonl");
+        fs::write(&second, "").unwrap();
+        let original = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        for path in [&fixture.source, &second] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(original)
+                .unwrap();
+        }
+        let store = ScanStore::default();
+        let params = SearchParams {
+            projects: vec!["-scan-fixture".into()],
+            limit: Some(1),
+            sources_only: true,
+            ..SearchParams::default()
+        };
+        let read = |params, cursor, filters| {
+            store.sources(
+                &fixture.config,
+                SourcesRequest {
+                    params,
+                    cursor,
+                    release: false,
+                    explicit_filters: filters,
+                },
+            )
+        };
+        let first: Value = serde_json::from_str(&read(params.clone(), None, json!({})).unwrap()).unwrap();
+        let next = first["next_query"]["cursor"].as_str().map(str::to_string);
+        assert_eq!(first["next_query"]["sources_only"], true);
+        for path in [&fixture.source, &second] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(original + Duration::from_secs(10))
+                .unwrap();
+        }
+        let wrong = SearchParams {
+            sources_only: false,
+            ..params.clone()
+        };
+        assert_eq!(
+            read(wrong, next.clone(), json!({"sources_only": false}))
+                .unwrap_err()
+                .error,
+            "cursor_filter_mismatch"
+        );
+        let next: Value = serde_json::from_str(&read(params, next, json!({"sources_only": true})).unwrap()).unwrap();
+        assert_ne!(first["items"][0]["source"], next["items"][0]["source"]);
+        for page in [first, next] {
+            assert_eq!(
+                page["items"][0]["modified_at"],
+                json!(chrono::DateTime::<chrono::Utc>::from(original))
+            );
+            assert!(page["scan_query"].is_null());
+        }
     }
 
     #[test]

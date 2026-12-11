@@ -4,13 +4,13 @@ English | [中文](README_zh.md)
 
 A conversation history search tool for Claude Code
 
-Module version: 2.3.0
+Module version: 2.4.0
 
 Session lists show custom titles alongside UUIDs. Large-history searches preserve exact match counts, filtering and
 pagination.
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89+-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ![Linux](https://img.shields.io/badge/Linux_x86__64-tested-success)
@@ -49,6 +49,10 @@ in full. `today` uses the UTC calendar. RFC3339 `until` remains inclusive at the
 `history_get.range` uses half-open Unicode character offsets in the original extracted message. Redaction checks the
 whole message before selecting the range; any overlap with a sensitive value returns a marker. Do not compute range
 offsets from redacted previews. `redaction=off` returns the exact original range.
+
+## MCP stdio compatibility
+
+For the legacy `initialize` handshake, the server negotiates through MCP `2025-11-25`. A client that requests `2026-07-28` through that handshake receives `2025-11-25` and should accept the negotiated version.
 
 ## Installation
 
@@ -192,7 +196,8 @@ exclusive.
 `subagents=false` (the default) searches only main JSONL files. `true` includes direct agent files under
 `<session>/subagents/`, `<session>/remote-agents/`, and the known nested layout
 `<session>/subagents/workflows/<run>/agent-<id>.jsonl`. Workflow journals are not conversation sources. `sessions`
-matches each file's own ID; selecting a parent ID does not automatically include its children.
+matches each file's own ID. For an agent file, use the bare ID from the workflow receipt, `agent-<id>`, or its
+8-character ref prefix. Selecting a parent ID does not include its children.
 `stats.effective_filters.subagents` is always present, including when false, in normal, summary, aggregate, dry-run, and
 export responses. This reports configuration; use coverage or `dry_run` to inspect selected files. Continuations retain
 the same scope.
@@ -388,11 +393,19 @@ included. The response reports `serialized_bytes`, `max_total_bytes`, `limits_ap
 
 Normal search retains timestamp ordering, UUID de-duplication, regex, and slice. Collection stops at 50,000 matches or
 32 MiB of cached results and reports the gap. Each request has a 120-second execution deadline. `limit` bounds returned
-rows; matching still examines the selected sources. Use scan for incremental progress through the full source set.
-Rust regex does not support look-around or backreferences. Normal search and scan validate complete JSON while leaving
-ignored cache payloads and
-unknown envelope fields unmaterialized. Filename patterns still match message content, with unchanged date, type,
-association, and redaction rules; they do not select source paths. Use `source` for an exact physical file.
+rows; matching still examines the selected sources. If a compatible MCP search reaches the deadline, resend
+`available.scan_query` to start a paged scan with the same filters, including `regex`. Scan returns records in physical
+order and preserves duplicate UUIDs. To keep normal ordering and de-duplication, narrow the query with `project`,
+`sessions`, or an exact `source`.
+
+Normal search without `output` reads up to the byte count captured when it opens each file. It leaves later appends for
+another search. For a recently written file or a detected file change, it verifies the bytes already read. The search
+returns `source_changed` if the file
+was replaced or truncated, the bytes already read changed, or continued writes prevent verification.
+
+Rust regex does not support look-around or backreferences. Normal search and scan validate complete JSON without loading
+ignored cache payloads or unknown envelope fields. Filename patterns match message content; use `source` to select a
+physical file.
 Repeated top-level keys keep the last value. `user` and `assistant` records require `message`; an explicit `null` is valid.
 `lines_scanned` counts physical JSONL lines consumed. `records_in_scope` counts valid searchable records inside the line
 and time ranges before type and text matching; `total_matches` counts matches. By default, normal search validates the
@@ -421,6 +434,10 @@ previews. `structured` independently selects full tool JSON or a bounded preview
 retains source locations and generates bodies one row at a time. With `aggregate=true`, the response and manifest
 include counts over all collected matches; the file still contains the selected rows.
 
+An initial export with `until` reads only the bytes present when each source is opened. Later appends stay outside
+that export. The tool verifies the original bytes before publishing and returns `source_changed` when it cannot confirm
+that the captured content stayed intact.
+
 Each bundle is capped at 20,000 rows and 16 MiB and ends on a complete JSONL row. When these limits stop an exact export
 after writing at least one row, `next_query` resumes the remaining range. Reuse the returned filters, range, and
 `export_snapshot` (CLI: `--export-snapshot`) and write to a new bundle. Continuation checks the scanned source bytes,
@@ -438,7 +455,11 @@ reports `record_set_complete`, `content_complete`, and the absolute half-open `u
 Use `history_search(mode="sources", ...)` to freeze and page supported source paths without scanning message bodies.
 `limit` defaults to 128 and is limited to 1..128. Each page includes `enumeration_complete`, `source_progress`,
 `files_total`, `items`, and an executable `scan_query`. Follow `next_query` for the next source page and use the
-returned `release_query` when finished. Sources are stored in private disk manifests, capped at 128 MiB total per
+returned `release_query` when finished. Each item includes `modified_at`, the UTC file modification time captured
+when the catalog was built, or `null` if unavailable. For an inventory that lists each path once, set
+`sources_only=true` (CLI: `--sources-only`). In that mode `scan_query` is `null`; pass the selected `items[].source`
+paths as `sources` in a separate scan with the original project and message filters.
+Sources are stored in private disk manifests, capped at 128 MiB total per
 instance; retained catalog state is capped at 32 MiB, with at most four catalogs. Access renews a 20-minute idle TTL.
 Release, expiration, enumeration failure, and normal process exit remove manifests. After a forced exit, a later catalog
 request removes expired owned manifests only after confirming the owner process has exited. Invalid limits are rejected
@@ -460,8 +481,8 @@ enumeration metadata-quota error may divide a group before any body rows have re
 page/row counts, the failed group, and queued unconsumed groups; they exit nonzero and do not replay a partly consumed
 group. The body error remains primary, with metadata failures under `metadata_error`. CLI cleanup releases process-local
 cursors, so errors provide `restart_query` and `restart_sources_query` instead of expired continuation credentials.
-`restart_query` starts that group's body again, including previously returned rows; `restart_sources_query` starts
-source enumeration again. `required_bytes` remains available for budget errors.
+`restart_query` reads the group's body again, including previously returned rows. `restart_sources_query` starts
+source enumeration again and keeps `sources_only=true` when requested. Budget errors include `required_bytes`.
 
 #### Incremental scan
 
@@ -472,12 +493,15 @@ empty result page can still make progress; continue until `scan_complete=true` a
 
 `scan_bytes` limits the combined bytes processed by line scanning, indexing, and projection in one batch. A long line
 can span batches. Cumulative `stats.bytes_processed` counts repeated reads and can exceed the source file size.
-`scan_ms` limits active batch processing. Scan rejects regex, slice,
-nonzero offset, output, and dry-run. Its response
-reports `scan_id`, cumulative `stats`, `scan_complete`, `counts_exact`, and `attribution_complete` separately. Read full
-coverage, effective filters, summary buckets, warnings, and attribution records through `history_scan_metadata`. Invalid
-UTF-8 and malformed JSON records, including oversized records, are counted in `invalid_records` and listed with their
-source/ref/line in metadata. Scan continues through valid suffixes and reports `counts_exact=false`. Capacity,
+`scan_ms` limits active batch processing. Scan rejects slice, nonzero offset, output, and dry-run. For `regex=true`,
+scan checks logical message bodies up to 8 MiB. It lists larger bodies under `regex_content_limit` with their source
+and line, continues with later records, and reports `counts_exact=false`.
+
+The response reports `scan_id`, cumulative `stats`, `scan_complete`, `counts_exact`, and `attribution_complete`
+separately. Read coverage, effective filters, summary buckets, warnings, and attribution through
+`history_scan_metadata`. Invalid UTF-8 and malformed JSON records, including oversized records, are counted in
+`invalid_records` and listed with their source/ref/line in metadata. Scan continues through valid suffixes and
+reports `counts_exact=false`. Capacity,
 source-change, and other processing errors still fail explicitly. Long field names in message text are not rejected for
 exceeding 4 KiB. Quoted, unquoted, Unicode-escaped, and nested JSON-escaped fields retain the same redaction rules;
 invalid string escapes use the raw field text. JSON object keys in the oversized-record index remain limited to 4 KiB of

@@ -77,6 +77,10 @@ enum Commands {
         #[arg(long)]
         grouped: bool,
 
+        /// With --mode sources, omit the executable scan query from each page
+        #[arg(long, conflicts_with = "grouped")]
+        sources_only: bool,
+
         #[arg(long)]
         sources: Vec<String>,
 
@@ -110,7 +114,7 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
-        /// Session ID or canonical prefix; repeat --sessions for multiple values
+        /// Session ID, 8-character ref prefix, or bare Agent ID with --subagents; repeat --sessions for multiple values
         #[arg(long)]
         sessions: Option<Vec<String>>,
 
@@ -741,6 +745,9 @@ fn run_sources_cli(
         available.insert("catalog_released".into(), serde_json::json!(released));
         let mut restart = search::build_next_query(&params, 0);
         restart["mode"] = serde_json::json!("sources");
+        if params.sources_only {
+            restart["sources_only"] = serde_json::json!(true);
+        }
         if grouped {
             restart["limit"] = serde_json::json!(128);
             available.insert("completed_groups".into(), serde_json::json!(completed_groups));
@@ -773,6 +780,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Search {
             mode,
             grouped,
+            sources_only,
             sources,
             output_content,
             cursor,
@@ -813,6 +821,9 @@ async fn main() -> anyhow::Result<()> {
             max_total,
         } => {
             let parsed: Result<SearchParams, ErrorResponse> = (|| {
+                if sources_only && mode != "sources" {
+                    return Err(utils::invalid_arguments("--sources-only 需要 --mode sources"));
+                }
                 let (since, until) = parse_time_bounds(since.as_deref(), until.as_deref())?;
                 Ok(SearchParams {
                     pattern,
@@ -821,6 +832,7 @@ async fn main() -> anyhow::Result<()> {
                     sessions: sessions.unwrap_or_default(),
                     source,
                     sources,
+                    sources_only,
                     output_content,
                     since,
                     until,
@@ -1091,6 +1103,43 @@ mod tests {
             available["restart_query"]["sources"][0],
             source.to_string_lossy().as_ref()
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cli_catalog_restart_preserves_sources_only() {
+        let root = std::env::temp_dir().join(format!("history-cli-sources-restart-{}", std::process::id()));
+        let project = root.join("fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("fixture-session.jsonl"), "{}\n").unwrap();
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        for sources_only in [false, true] {
+            let error = run_sources_cli(
+                &config,
+                SearchParams {
+                    projects: vec!["fixture".into()],
+                    sources_only,
+                    max_total: 512,
+                    ..SearchParams::default()
+                },
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.error, "response_too_large");
+            let details = error.available.unwrap();
+            assert_eq!(details["catalog_released"], true);
+            let restart = &details["restart_sources_query"];
+            assert_eq!(restart["mode"], "sources");
+            assert_eq!(
+                restart.get("sources_only").and_then(serde_json::Value::as_bool),
+                sources_only.then_some(true)
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

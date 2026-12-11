@@ -145,6 +145,14 @@ schema 说明默认值和实际支持的布局
 **预期**：两种模式分别返回 `session_not_found` 或 `session_ambiguous`，歧义响应提供至多两个精确候选，更多候选时 `sources_truncated=true`；单个 source 选择一份，
 显式 sources 可选择两份；scan 在正文扫描前校验，候选路径按每个 filter 有界保留
 
+### search-05a-id: Workflow 裸 Agent ID
+
+**步骤**：在不同合成项目的 Workflow 目录建立子会话，依次用裸 Agent ID、带 `agent-` 的完整 ID 和 8 字符 ref 前缀通过 normal 与 scan 查询
+再创建同 ID 的直接子会话，用相同筛选查询，分别指定 `source` 和显式 `sources`，对照 `subagents=false` 与任意 9 字符截短 ID
+
+**预期**：三种 ID 形式都定位同一子会话，同 ID 来源返回 `session_ambiguous`，精确 `source` 可选定一个物理文件，显式 `sources` 保留所选文件
+关闭 `subagents` 或传入非规范截短 ID 时返回 `session_not_found`
+
 ### search-05b: 成功页后的原生 MCP 取消
 
 **步骤**：在隔离 rmcp duplex 连接中扫描三条自有 JSONL，设置每页一条；第二页统计提交后、返回前发送该请求的 `notifications/cancelled`，读取实际协议响应，再用返回的 `next_query`
@@ -623,6 +631,14 @@ MiB 的合法正文和能触发 20,000 条或 16 MiB 上限的消息，按 `next
 达到脱敏上限时保留此前完整 JSONL 行，`cap_reasons` 包含 `redaction_index_limit`，manifest 的 `unexported_range` 从首个未写入的记录开始，不返回 `next_query`
 首条正文超过字节上限时定位 `content`；工具结构导致超限时定位 `tool_input` 或 `tool_result` 和原始 block 下标
 manifest 的 `record_set_complete`、`content_complete`、`unexported_range` 和 `unexported_range_exact` 与文件一致
+
+### search-25a: 活跃来源的普通检索
+
+**步骤**：执行 `normal_search_freezes_live_sources_and_rejects_changed_prefixes`，在多个合成项目的主会话和 Workflow 子会话中搜索
+分别在普通记录、索引记录及已读字节复核期间更新时间或追加正文，再分别改写、改写后追加、替换或截短文件
+
+**预期**：更新时间及追加后仍返回打开时范围内的原记录，追加内容留给下次搜索，跨项目命中顺序和计数正确
+复核中改写已读字节后又增长，或连续写入使复核无法完成时，均返回 `source_changed`；替换与截短同样拒绝，导出范围由 search-25 独立验收
 
 ### search-26: 有限行范围减去排除
 
@@ -1103,6 +1119,15 @@ runner 都执行 `get.rs` 的对应单元测试
 **预期**：全部 50,005 条物理记录返回，重复 UUID 来源保留，每页严格满足 max_total，顺序按文件和物理行确定最终
 `scan_complete=true`、`counts_exact=true`，累计命中和返回数一致 CLI 在同一进程输出结果页再输出 metadata 页，消费方按
 `results` 与 `items` 区分，结束后释放状态，不支持跨进程 cursor
+
+### scan-01a: 跨项目正则检索与超时续查
+
+**步骤**：用基线和候选的 release 构建对同一批包含主会话、子会话、合成工具输入和结果的多个项目执行精确编号 regex，交替测量耗时
+执行 `broad_normal_and_scan_preserve_filename_pattern_and_recent_date_filters` 和 `regex_scan_preserves_cursor_filters_and_reports_unchecked_records`
+用受控期限触发普通查询或序列化超时，原样执行回执的 `available.scan_query`，消费全部 `next_query` 和 metadata，并尝试更改续查的 regex 设置
+
+**预期**：normal 保留按时间排序、UUID 去重和响应字节预算，scan 按物理记录返回并保留重复 UUID，超时恢复保留 regex 和原筛选
+续查拒绝更改冻结筛选；物理行较大、逻辑正文不超过 8 MiB 的记录继续参与匹配，逻辑正文超限则保留来源与行号诊断、继续读取后续记录，并报告 `counts_exact=false`
 
 ### scan-02: 空批次、低预算与最近页重放
 

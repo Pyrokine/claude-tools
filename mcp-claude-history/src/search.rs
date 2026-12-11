@@ -38,6 +38,7 @@ pub struct SearchParams {
     pub sessions: Vec<String>,
     pub source: Option<String>,
     pub sources: Vec<String>,
+    pub sources_only: bool,
     pub output_content: String,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     pub until: Option<UntilBound>,
@@ -82,6 +83,7 @@ impl Default for SearchParams {
             sessions: Vec::new(),
             source: None,
             sources: Vec::new(),
+            sources_only: false,
             output_content: "preview".to_string(),
             since: None,
             until: None,
@@ -153,9 +155,12 @@ impl SearchScopeCounts {
     }
 }
 
+const EXPORT_FINGERPRINT_START: u64 = 0xcbf29ce484222325;
+
 struct ExportSourceSnapshot {
     metadata: Arc<std::fs::Metadata>,
     fingerprint: u64,
+    bytes_read: u64,
 }
 
 struct FileSearchResult {
@@ -512,7 +517,7 @@ pub(crate) fn prepare_search_inputs(config: &Config, params: &SearchParams) -> R
     })
 }
 
-fn build_search_regex(params: &SearchParams) -> Result<Option<Regex>, ErrorResponse> {
+pub(crate) fn build_search_regex(params: &SearchParams) -> Result<Option<Regex>, ErrorResponse> {
     if !params.use_regex || params.pattern.is_empty() {
         return Ok(None);
     }
@@ -1951,31 +1956,172 @@ fn search_aggregate_streaming(
     })
 }
 
-fn open_export_snapshot(path: &Path, expected: &std::fs::Metadata) -> Result<std::fs::File, ErrorResponse> {
-    let file = crate::session_files::open_session_file(path)
-        .map_err(|error| reader_error("source_changed", format!("{}: {error}", path.display())))?;
-    let actual = file
-        .metadata()
-        .map_err(|error| reader_error("source_changed", error.to_string()))?;
-    #[cfg(unix)]
-    let modified_in_place = {
-        use std::os::unix::fs::MetadataExt;
-        (actual.ctime(), actual.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec())
-    };
-    #[cfg(not(unix))]
-    let modified_in_place = false;
-    if modified_in_place || actual.len() != expected.len() || !crate::session_files::matches_snapshot(expected, &actual)
-    {
-        return Err(reader_error(
-            "source_changed",
-            format!("{} 在导出期间发生变化，未发布导出", path.display()),
-        ));
-    }
-    Ok(file)
+fn fingerprint_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(hash, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3))
 }
 
-fn validate_export_source(result: &SearchResult) -> Result<std::fs::File, ErrorResponse> {
-    let (_, expected) = result
+fn same_export_version(expected: &std::fs::Metadata, actual: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (actual.ctime(), actual.ctime_nsec()) != (expected.ctime(), expected.ctime_nsec()) {
+            return false;
+        }
+    }
+    actual.len() == expected.len() && crate::session_files::matches_snapshot(expected, actual)
+}
+
+fn verify_export_read(file: &std::fs::File, version: &std::fs::Metadata) -> Result<(), ErrorResponse> {
+    if !file
+        .metadata()
+        .is_ok_and(|actual| same_export_version(version, &actual))
+    {
+        return Err(reader_error("source_changed", "来源在读取期间发生变化，未发布导出"));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum ReadDigest {
+    Export(u64),
+    Inline {
+        hash: DefaultHasher,
+        tail: [u8; 64],
+        len: usize,
+    },
+}
+
+impl ReadDigest {
+    fn new(export: bool) -> Self {
+        if export {
+            Self::Export(EXPORT_FINGERPRINT_START)
+        } else {
+            Self::Inline {
+                hash: DefaultHasher::new(),
+                tail: [0; 64],
+                len: 0,
+            }
+        }
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        match self {
+            Self::Export(hash) => *hash = fingerprint_bytes(*hash, bytes),
+            Self::Inline { hash, tail, len } => {
+                // The first pass and reread reach different buffer boundaries.
+                if *len > 0 {
+                    let count = bytes.len().min(tail.len() - *len);
+                    tail[*len..*len + count].copy_from_slice(&bytes[..count]);
+                    *len += count;
+                    if *len != tail.len() {
+                        return;
+                    }
+                    hash.write(tail);
+                    bytes = &bytes[count..];
+                }
+                let mut blocks = bytes.chunks_exact(tail.len());
+                for block in &mut blocks {
+                    hash.write(block);
+                }
+                let remainder = blocks.remainder();
+                *len = remainder.len();
+                tail[..*len].copy_from_slice(remainder);
+            }
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        match self {
+            Self::Export(hash) => *hash,
+            Self::Inline { hash, tail, len } => {
+                let mut hash = hash.clone();
+                hash.write(&tail[..*len]);
+                hash.finish()
+            }
+        }
+    }
+}
+
+struct ReadProof {
+    span: SourceSpan,
+    before: ReadDigest,
+    after: u64,
+    required: bool,
+}
+
+fn open_search_snapshot(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    proof: Option<&ReadProof>,
+    export: bool,
+) -> Result<(std::fs::File, std::fs::Metadata), ErrorResponse> {
+    let changed = || reader_error("source_changed", format!("{} 的已读取范围发生变化", path.display()));
+    let open = || {
+        crate::session_files::open_session_file(path)
+            .map_err(|error| reader_error("source_changed", format!("{}: {error}", path.display())))
+    };
+    let mut file = open()?;
+    let mut actual = file.metadata().map_err(|_| changed())?;
+    if proof.is_none_or(|proof| !proof.required) && same_export_version(expected, &actual) {
+        return Ok((file, actual));
+    }
+    let Some(ReadProof {
+        span, before, after, ..
+    }) = proof
+    else {
+        return Err(changed());
+    };
+    if !crate::session_files::contains_snapshot(expected, &actual) || (export && actual.len() == expected.len()) {
+        return Err(changed());
+    }
+    let mut buffer = [0; 64 * 1024];
+    let mut retry_on_growth = !export;
+    loop {
+        file.seek(SeekFrom::Start(span.start)).map_err(|_| changed())?;
+        let mut remaining = span.end - span.start;
+        let mut observed = before.clone();
+        while remaining > 0 {
+            let length = remaining.min(buffer.len() as u64) as usize;
+            crate::record_reader::account_work(length)?;
+            file.read_exact(&mut buffer[..length]).map_err(|_| changed())?;
+            observed.write(&buffer[..length]);
+            remaining -= length as u64;
+        }
+        if observed.finish() != *after {
+            return Err(changed());
+        }
+        if export {
+            verify_export_read(&file, &actual)?;
+            return Ok((file, actual));
+        }
+        let reopened = open()?;
+        let latest = reopened.metadata().map_err(|_| changed())?;
+        if same_export_version(&actual, &latest) {
+            return Ok((reopened, latest));
+        }
+        // A writer can edit already verified bytes and append at the same time.
+        if !retry_on_growth
+            || latest.len() <= actual.len()
+            || !crate::session_files::contains_snapshot(&actual, &latest)
+        {
+            return Err(changed());
+        }
+        retry_on_growth = false;
+        (file, actual) = (reopened, latest);
+    }
+}
+
+fn allow_export_append(params: &SearchParams) -> bool {
+    params.output.is_some() && params.until.is_some() && params.export_snapshot.is_none()
+}
+
+fn validate_export_source(
+    result: &SearchResult,
+    params: &SearchParams,
+) -> Result<(std::fs::File, std::fs::Metadata, SourceSpan), ErrorResponse> {
+    let locator = result
         .locator
         .as_ref()
         .ok_or_else(|| reader_error("source_changed", "导出缺少来源定位"))?;
@@ -1983,7 +2129,14 @@ fn validate_export_source(result: &SearchResult) -> Result<std::fs::File, ErrorR
         .source
         .as_deref()
         .ok_or_else(|| reader_error("source_changed", "导出缺少来源"))?;
-    open_export_snapshot(Path::new(path), expected)
+    let proof = allow_export_append(params).then_some(ReadProof {
+        span: locator.span,
+        before: ReadDigest::new(true),
+        after: locator.fingerprint,
+        required: false,
+    });
+    let (file, version) = open_search_snapshot(Path::new(path), &locator.metadata, proof.as_ref(), true)?;
+    Ok((file, version, locator.span))
 }
 
 fn indexed_tool_view(
@@ -2010,8 +2163,7 @@ fn indexed_tool_view(
 
 fn render_export_row(result: &mut SearchResult, params: &SearchParams) -> Result<(), ErrorResponse> {
     crate::record_reader::check_work()?;
-    let mut file = validate_export_source(result)?;
-    let span = result.locator.as_ref().expect("validated locator").0;
+    let (mut file, version, span) = validate_export_source(result, params)?;
     let length = span.end - span.start;
     if length <= MAX_JSONL_LINE_BYTES as u64 {
         let mut bytes = vec![0; length as usize];
@@ -2052,6 +2204,7 @@ fn render_export_row(result: &mut SearchResult, params: &SearchParams) -> Result
         let projection = indexed.projection(open()?, span, "content", None)?;
         render_indexed_search_result(result, projection, &indexed, open, span, params)?;
     }
+    verify_export_read(&file, &version)?;
     if params.output_content == "full" {
         result.content.clear();
         result.truncated = false;
@@ -2096,7 +2249,10 @@ fn export_fingerprint(
         .hash(&mut hash);
     for (identity, snapshot) in files.iter().zip(&collection.snapshots) {
         crate::record_reader::check_work()?;
-        let Some(ExportSourceSnapshot { metadata, fingerprint }) = snapshot else {
+        let Some(ExportSourceSnapshot {
+            metadata, fingerprint, ..
+        }) = snapshot
+        else {
             return Ok(None);
         };
         let Ok(modified) = metadata.modified() else {
@@ -2120,7 +2276,10 @@ fn export_fingerprint(
     collection.results.len().hash(&mut hash);
     for result in &collection.results {
         crate::record_reader::check_work()?;
-        let span = result.locator.as_ref().map(|(span, _)| (span.start, span.end));
+        let span = result
+            .locator
+            .as_ref()
+            .map(|locator| (locator.span.start, locator.span.end));
         (&result.source, result.line, &result.uuid, result.block, span).hash(&mut hash);
     }
     Ok(Some(hash.finish()))
@@ -2196,8 +2355,7 @@ fn write_full_result(
     };
     let mut blocked_view = "content";
     let exported = (|| {
-        let file = validate_export_source(result)?;
-        let span = result.locator.as_ref().expect("validated locator").0;
+        let (file, version, span) = validate_export_source(result, params)?;
         let open = || {
             file.try_clone()
                 .map_err(|error| reader_error("io_error", error.to_string()))
@@ -2306,7 +2464,7 @@ fn write_full_result(
         writer
             .write_all(b"}\n")
             .map_err(|error| reader_error("io_error", error.to_string()))?;
-        validate_export_source(result)?;
+        verify_export_read(&file, &version)?;
         Ok((writer.bytes, redactions))
     })();
     if writer.exceeded
@@ -2504,7 +2662,17 @@ fn search_to_output_bounded(
     for ((_, _, path), snapshot) in files.iter().zip(&collection.snapshots) {
         crate::record_reader::check_work()?;
         if let Some(snapshot) = snapshot {
-            open_export_snapshot(path, &snapshot.metadata)?;
+            let proof =
+                (allow_export_append(params) && snapshot.bytes_read == snapshot.metadata.len()).then_some(ReadProof {
+                    span: SourceSpan {
+                        start: 0,
+                        end: snapshot.bytes_read,
+                    },
+                    before: ReadDigest::new(true),
+                    after: snapshot.fingerprint,
+                    required: false,
+                });
+            open_search_snapshot(path, &snapshot.metadata, proof.as_ref(), true)?;
         }
     }
     transaction.publish()?;
@@ -2627,7 +2795,7 @@ pub(crate) fn build_search_result(
     }
     let render = ctx.params.output.is_none() && !ctx.params.aggregate;
     let body = (render || !ctx.params.pattern.is_empty()).then(|| extract_and_replace_images(record));
-    let raw_content = body.as_ref().map_or("", |(content, _)| content.as_str());
+    let raw_content = body.as_ref().map_or("", |(content, _)| content.as_ref());
     crate::record_reader::check_work()?;
     let (matches, match_pos) = if ctx.params.pattern.is_empty() {
         (true, None)
@@ -3120,28 +3288,21 @@ fn visit_search_file(
             .metadata()
             .map_err(|error| reader_error("io_error", error.to_string()))?,
     );
-    let open = || {
-        if ctx.params.output.is_some() {
-            return open_export_snapshot(ctx.source, &metadata);
-        }
-        let file = crate::session_files::open_session_file(ctx.source)
-            .map_err(|error| reader_error("source_changed", error.to_string()))?;
-        if !crate::session_files::matches_snapshot(
-            &metadata,
-            &file
-                .metadata()
-                .map_err(|error| reader_error("io_error", error.to_string()))?,
-        ) {
-            return Err(reader_error(
-                "source_changed",
-                format!("{} 来源发生变化", ctx.source.display()),
-            ));
-        }
-        Ok(file)
-    };
+    let export = ctx.params.output.is_some();
+    let allow_append = allow_export_append(ctx.params);
+    // A live write within the filesystem's timestamp resolution can leave metadata unchanged.
+    let verify_recent_writes = !export
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|stamp| std::time::SystemTime::now().duration_since(stamp).ok())
+            .is_none_or(|age| age <= std::time::Duration::from_secs(2));
     let mut lines = RecordLines::new(input, metadata.len());
     let mut tracker = ToolAssociationTracker::default();
-    let mut fingerprint = ctx.params.output.is_some().then_some(0xcbf29ce484222325u64);
+    let mut fingerprint = ReadDigest::new(export);
+    let mut before_record = fingerprint.clone();
+    let mut line_fingerprint = EXPORT_FINGERPRINT_START;
+    let tool_results_only = ctx.params.subtypes == ["tool_result"];
     let last_line = if ctx.params.bounded_lines {
         last_search_line(&ctx.params.lines)
     } else {
@@ -3151,10 +3312,9 @@ fn visit_search_file(
         let mut remaining = u64::MAX;
         let deadline = Instant::now() + std::time::Duration::from_secs(120);
         let mut located = match lines.step_with_bytes(&mut remaining, deadline, |chunk| {
-            if let Some(fingerprint) = &mut fingerprint {
-                for byte in chunk {
-                    *fingerprint = (*fingerprint ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-                }
+            fingerprint.write(chunk);
+            if allow_append {
+                line_fingerprint = fingerprint_bytes(line_fingerprint, chunk);
             }
         }) {
             Ok(LineStep::Record(located)) => located,
@@ -3167,18 +3327,21 @@ fn visit_search_file(
             Err(error) => return Err(error),
         };
         stats.lines_scanned += 1;
+        let record_fingerprint = std::mem::replace(&mut line_fingerprint, EXPORT_FINGERPRINT_START);
+        let inline_start = std::mem::replace(&mut before_record, fingerprint.clone());
         let in_range = line_in_ranges(located.line, &ctx.params.lines);
         let parsed = (|| {
             if let Some(raw) = &located.small {
                 let raw = std::str::from_utf8(raw).map_err(|_| reader_error("invalid_utf8", "JSONL UTF-8 无效"))?;
                 let time_match = std::cell::Cell::new(None);
-                let retain_message = |timestamp: &str| {
+                let retain_message = |kind: &str, timestamp: &str| {
                     let matched = time_in_range(timestamp, ctx.params.since.as_ref(), ctx.params.until.as_ref());
                     time_match.set(Some(matched));
-                    in_range && matched == TimeRangeMatch::Matches
+                    in_range && matched == TimeRangeMatch::Matches && (!tool_results_only || kind == "user")
                 };
-                let message_filter = (ctx.params.since.is_some() || ctx.params.until.is_some() || !in_range)
-                    .then_some(&retain_message as &dyn Fn(&str) -> bool);
+                let message_filter =
+                    (ctx.params.since.is_some() || ctx.params.until.is_some() || !in_range || tool_results_only)
+                        .then_some(&retain_message as RecordRetention<'_>);
                 let Some(record) = parse_message_record(raw, message_filter)
                     .map_err(|_| reader_error("parse_error", "JSONL 格式或消息字段无效"))?
                 else {
@@ -3206,15 +3369,38 @@ fn visit_search_file(
                     &mut stats.attribution_issues,
                 )
             } else {
-                build_indexed_search_result(
+                let proof = (!export || allow_append).then(|| ReadProof {
+                    span: located.span,
+                    before: if export { ReadDigest::new(true) } else { inline_start },
+                    after: if export {
+                        record_fingerprint
+                    } else {
+                        fingerprint.finish()
+                    },
+                    required: verify_recent_writes,
+                });
+                let (file, version) = open_search_snapshot(ctx.source, &metadata, proof.as_ref(), export)?;
+                let result = build_indexed_search_result(
                     ctx,
                     located.span,
                     located.line,
-                    open,
+                    || {
+                        file.try_clone()
+                            .map_err(|error| reader_error("io_error", error.to_string()))
+                    },
                     &mut tracker,
                     &mut stats.attribution_issues,
                     &mut stats.scope,
-                )
+                );
+                if export {
+                    verify_export_read(&file, &version)?;
+                } else if !file
+                    .metadata()
+                    .is_ok_and(|actual| same_export_version(&version, &actual))
+                {
+                    open_search_snapshot(ctx.source, &metadata, proof.as_ref(), false)?;
+                }
+                result
             }
         })();
         lines.recycle(&mut located);
@@ -3266,15 +3452,35 @@ fn visit_search_file(
         if let Some(mut result) = result {
             result.r#ref = format!("{}:{}", ctx.prefix, located.line);
             if ctx.params.output.is_some() {
-                result.locator = Some((located.span, metadata.clone()));
+                result.locator = Some(SearchSourceLocator {
+                    span: located.span,
+                    metadata: metadata.clone(),
+                    fingerprint: record_fingerprint,
+                });
             }
             if !consume(result)? {
                 break;
             }
         }
     }
-    open()?;
-    stats.snapshot = fingerprint.map(|fingerprint| ExportSourceSnapshot { metadata, fingerprint });
+    // 完整初始导出的字节在发布前校验，未读完的导出来源仍要求原始版本
+    if !allow_append || lines.offset != metadata.len() {
+        let proof = (!export).then_some(ReadProof {
+            span: SourceSpan {
+                start: 0,
+                end: lines.offset,
+            },
+            before: ReadDigest::new(false),
+            after: fingerprint.finish(),
+            required: verify_recent_writes,
+        });
+        open_search_snapshot(ctx.source, &metadata, proof.as_ref(), export)?;
+    }
+    stats.snapshot = export.then(|| ExportSourceSnapshot {
+        metadata,
+        fingerprint: fingerprint.finish(),
+        bytes_read: lines.offset,
+    });
     Ok(stats)
 }
 
@@ -4081,8 +4287,8 @@ mod tests {
             let mut association = std::time::Duration::ZERO;
             let mut matching = std::time::Duration::ZERO;
             let excluded = kind.ends_with("_excluded");
-            let retain_message = |_: &str| false;
-            let message_filter = excluded.then_some(&retain_message as &dyn Fn(&str) -> bool);
+            let retain_message = |_: &str, _: &str| false;
+            let message_filter = excluded.then_some(&retain_message as RecordRetention<'_>);
             for _ in 0..count {
                 let start = Instant::now();
                 let record = parse_message_record(&raw, message_filter).unwrap();
@@ -5962,6 +6168,227 @@ mod tests {
         assert_eq!(manifest["schema"], "mcp-claude-history.search-results.v2");
         assert_eq!(manifest["summary"]["by_day"][0]["key"], "2026-01-01");
         fs::remove_dir_all(info.results.parent().unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn normal_search_freezes_live_sources_and_rejects_changed_prefixes() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = env::temp_dir().join(format!("history-live-normal-{}", process::id()));
+        let main = root.join("project-main/session.jsonl");
+        let nested = root.join("project-workflow/session/subagents/workflows/run/agent-fixture123456789.jsonl");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        let row = |uuid, timestamp, content| {
+            format!(
+                "{}\n",
+                json!({"uuid":uuid,"type":"user","timestamp":timestamp,"message":{"content":content}})
+            )
+        };
+        fs::write(&nested, row("workflow", "2026-01-01T00:00:00Z", "needle in workflow")).unwrap();
+        let first = row("old", "2026-01-01T00:00:01Z", "needle old");
+        let edited = row("old", "2026-01-01T00:00:01Z", "needle bad");
+        let appended = row("append", "2026-01-01T00:00:02Z", "needle appended");
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        for action in [
+            "touch",
+            "append",
+            "indexed",
+            "edit",
+            "edit-and-append",
+            "edit-while-proving",
+            "continuous-append",
+            "replace",
+            "truncate",
+        ] {
+            let original = match action {
+                "indexed" | "edit-while-proving" => {
+                    let mut record: serde_json::Value = serde_json::from_str(&first).unwrap();
+                    let padding = if action == "indexed" {
+                        MAX_JSONL_LINE_BYTES + 16
+                    } else {
+                        2 * 64 * 1024
+                    };
+                    record["padding"] = json!("x".repeat(padding));
+                    format!("{record}\n")
+                }
+                _ => first.clone(),
+            };
+            let prefix = row("prefix", "2026-01-01T00:00:00Z", "excluded");
+            let original = if action == "indexed" {
+                format!("{prefix}{original}")
+            } else {
+                original
+            };
+            fs::write(&main, &original).unwrap();
+            if action == "replace" {
+                fs::write(main.with_extension("replace"), &edited).unwrap();
+            }
+            let checkpoint = Arc::new(AtomicUsize::new(0));
+            let fired = checkpoint.clone();
+            let path = main.clone();
+            let edited = edited.clone();
+            let appended = appended.clone();
+            let control = crate::record_reader::WorkControl::from_checkpoint(move |bytes| {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                let change = fired.fetch_add(1, Ordering::Relaxed);
+                if change == 0 {
+                    // RecordLines has already read the first buffer before accounting its bytes.
+                    match action {
+                        "touch" | "append" | "indexed" | "edit-while-proving" | "continuous-append" => File::options()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_times(
+                                FileTimes::new()
+                                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400)),
+                            )
+                            .unwrap(),
+                        "edit" => fs::write(&path, &edited).unwrap(),
+                        "edit-and-append" => fs::write(&path, format!("{edited}{appended}")).unwrap(),
+                        "replace" => {
+                            fs::rename(&path, path.with_extension("original")).unwrap();
+                            fs::rename(path.with_extension("replace"), &path).unwrap();
+                        }
+                        "truncate" => fs::write(&path, b"").unwrap(),
+                        _ => unreachable!(),
+                    }
+                }
+                if action == "edit-while-proving" && change == 4 {
+                    fs::write(&path, original.replacen("needle old", "needle bad", 1) + &appended).unwrap();
+                }
+                if (action == "append" && change == 1)
+                    || (action == "indexed" && change == 2)
+                    || (action == "continuous-append" && (1..=2).contains(&change))
+                {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(appended.as_bytes())
+                        .unwrap();
+                }
+                Ok(())
+            });
+            let result = control.run(|| {
+                search(
+                    &config,
+                    SearchParams {
+                        all_projects: true,
+                        subagents: true,
+                        pattern: "needle".into(),
+                        ..SearchParams::default()
+                    },
+                )
+            });
+            assert_ne!(checkpoint.load(Ordering::Relaxed), 0);
+            if ["touch", "append", "indexed"].contains(&action) {
+                let response = result.unwrap_or_else(|error| panic!("{action}: {}", error.message));
+                assert_eq!(response.stats.files_scanned, 2);
+                assert!(response.stats.total_matches_exact);
+                assert_eq!(
+                    response.results.iter().map(|row| row.uuid.as_str()).collect::<Vec<_>>(),
+                    ["workflow", "old"]
+                );
+            } else {
+                assert_eq!(result.expect_err(action).error, "source_changed", "{action}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_export_freezes_the_initial_range_and_rejects_edits_before_append() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("history-export-append-{}", process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let source = project.join("session.jsonl");
+        let row = |uuid, text| {
+            format!(
+                "{}\n",
+                json!({"uuid": uuid, "type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": text}})
+            )
+        };
+        let first = row("frozen", "needle before the append");
+        let unselected = row("unselected", "outside the pattern");
+        let appended = row("new", "needle appended after opening the source");
+        let config = Config {
+            projects_dir: root.clone(),
+        };
+        let (_, until) = parse_time_bounds(None, Some("2026-01-01T00:00:01Z")).unwrap();
+        for (name, changed) in [
+            ("allowed", None),
+            ("indexed", None),
+            ("changed", Some(row("unselected", "edited after opening"))),
+        ] {
+            let first = if name == "indexed" {
+                let mut oversized: serde_json::Value = serde_json::from_str(&first).unwrap();
+                oversized["unused_cache"] = json!("a".repeat(MAX_JSONL_LINE_BYTES + 1));
+                format!("{oversized}\n")
+            } else {
+                first.clone()
+            };
+            fs::write(&source, format!("{first}{unselected}")).unwrap();
+            let fired = Arc::new(AtomicBool::new(false));
+            let changed_once = fired.clone();
+            let source = source.clone();
+            let appended = appended.clone();
+            let control = crate::record_reader::WorkControl::from_checkpoint(move |bytes| {
+                if bytes > 0 && !changed_once.swap(true, Ordering::Relaxed) {
+                    if let Some(changed) = &changed {
+                        fs::write(&source, format!("{first}{changed}{appended}")).unwrap();
+                    } else {
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&source)
+                            .unwrap()
+                            .write_all(appended.as_bytes())
+                            .unwrap();
+                    }
+                }
+                Ok(())
+            });
+            let output = root.join(format!("export-{name}"));
+            let result = control.run(|| {
+                search(
+                    &config,
+                    SearchParams {
+                        projects: vec!["project".into()],
+                        pattern: "needle".into(),
+                        until,
+                        output: Some(output.to_str().unwrap().into()),
+                        output_content: "full".into(),
+                        ..SearchParams::default()
+                    },
+                )
+            });
+            assert!(fired.load(Ordering::Relaxed));
+            if name != "changed" {
+                let info = result.unwrap().output.unwrap();
+                let content = fs::read_to_string(info.results).unwrap();
+                let rows: Vec<serde_json::Value> = content
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["uuid"], "frozen");
+                assert_eq!(rows[0]["content"], "needle before the append");
+            } else {
+                assert_eq!(result.unwrap_err().error, "source_changed");
+                assert!(!output.exists());
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
