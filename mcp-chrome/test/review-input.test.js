@@ -82,6 +82,67 @@ async function withInput(overrides, action) {
     }
 }
 
+test('Extension hover can choose synthetic input without changing the next event', async () => {
+    const calls = [];
+    await withInput(
+        {
+            inputMode: 'precise',
+            isExtensionConnected: () => true,
+            getDriver: async () => ({
+                stealthMouse: async (type, x, y) => calls.push([type, x, y]),
+                inputMouse: async (type, x, y) => calls.push([type, x, y]),
+            }),
+        },
+        async (handle) => {
+            const response = await handle({
+                events: [
+                    { type: 'mousemove', target: { x: 11, y: 12 }, inputMode: 'stealth' },
+                    { type: 'mousemove', target: { x: 13, y: 14 } },
+                ],
+            });
+            assert.notEqual(response.isError, true);
+            assert.deepEqual(calls, [
+                ['mousemove', 11, 12],
+                ['mouseMoved', 13, 14],
+            ]);
+            const invalid = await handle({ events: [{ type: 'click', inputMode: 'stealth' }] });
+            assert.equal(JSON.parse(invalid.content[0].text).error.code, 'INVALID_ARGUMENT');
+            assert.equal(calls.length, 2);
+        }
+    );
+});
+
+test('Extension checks a transient cover again before dispatching one click', async () => {
+    let checks = 0;
+    let clicks = 0;
+    await withInput(
+        {
+            inputMode: 'precise',
+            isExtensionConnected: () => true,
+            getDriver: async () => ({
+                checkActionability: async () =>
+                    ++checks === 1
+                        ? { success: false, reason: 'covered' }
+                        : { success: true, clickPoint: { x: 23, y: 24 } },
+            }),
+            mouseClick: async () => {
+                ++clicks;
+            },
+        },
+        async (_handle, session) => {
+            const result = await session.actionableClick('owned-target', false, 'left', 1, undefined, 1000);
+            assert.equal(result.success, true);
+            assert.equal(checks, 2);
+            assert.equal(clicks, 1);
+            checks = 0;
+            const covered = await session.actionableClick('owned-target', false, 'left', 1, undefined, 10);
+            assert.equal(covered.reason, 'covered');
+            assert.equal(checks, 1);
+            assert.equal(clicks, 1);
+        }
+    );
+});
+
 test('CDP background element clicks keep actionability and report synthetic dispatch', async (t) => {
     for (const scenario of [
         { name: 'hidden', synthetic: true },
@@ -889,6 +950,7 @@ test('selection consumers acknowledge only confirmed input and range results', a
                             server.clientSocket = { readyState: 1 };
                             server.sendMessage = (_socket, message) =>
                                 globalThis.queueMicrotask(() => {
+                                    // noinspection JSAccessibilityCheck -- exercise the real transport response parser
                                     server.handleMessage(
                                         JSON.stringify({ id: message.id, success: true, data: result })
                                     );

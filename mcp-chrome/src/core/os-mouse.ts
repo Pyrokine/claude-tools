@@ -456,7 +456,7 @@ async function moveLinuxPath(
 ): Promise<void> {
     try {
         for (const point of path) {
-            await execFile('xdotool', ['mousemove', String(point.x), String(point.y)], {
+            await execFile('xdotool', ['mousemove', '--', String(point.x), String(point.y)], {
                 timeout: EXEC_TIMEOUT_MS,
             })
             await sleep(getMouseMoveDelay())

@@ -10,8 +10,10 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 test('C31F11 navigation settlement distinguishes request expiry from shorter waits', async () => {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-c31f11-navigation-'));
     const load = (p) => import(pathToFileURL(path.join(root, p)));
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { Client } = await import('@modelcontextprotocol/sdk/client');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
     const { getUnifiedSession, getSession } = await load('dist/core/index.js');
     const { CDPClient } = await load('dist/cdp/client.js');

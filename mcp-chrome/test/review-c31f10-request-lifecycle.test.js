@@ -5,14 +5,16 @@ import path from 'node:path';
 import test from 'node:test';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
 test('C31F10 SDK metadata isolates pending conditions across requests', { timeout: 20_000 }, async () => {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-c31f10-sdk-'));
     const load = (relative) => import(pathToFileURL(path.join(root, relative)));
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
     const { getUnifiedSession } = await load('dist/core/index.js');
     const { ExtensionBridge } = await load('dist/extension/bridge.js');
@@ -460,8 +462,9 @@ test('C31F10 SDK metadata isolates pending conditions across requests', { timeou
 test('C31F10 SDK settled budgets stop later reads and retain bounded key cleanup', async () => {
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-c31f10-sdk-'));
     const load = (relative) => import(pathToFileURL(path.join(root, relative)));
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { McpServer } = await import('@modelcontextprotocol/sdk/server/mcp.js');
+    // noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
     const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
     const { getUnifiedSession } = await load('dist/core/index.js');
     const { ExtensionBridge } = await load('dist/extension/bridge.js');

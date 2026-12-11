@@ -63,6 +63,7 @@ const PAGE_MUTATIONS = new Set([
     'evaluate',
     'evaluate_in_frame',
     'debugger_send',
+    'upload_native',
     'input_key',
     'input_mouse',
     'input_touch',
@@ -96,6 +97,7 @@ const MANAGED_PAGE_ONLY = new Set([
     'debugger_attach',
     'debugger_detach',
     'debugger_send',
+    'upload_native',
     'keyboard_focus',
     'input_key',
     'input_mouse',
@@ -275,6 +277,18 @@ export class ActionHandler {
                 expectedRevision?: string
                 deadline?: number
             } | null
+            if (action === 'upload_native' && !Number.isSafeInteger(request?.tabId)) {
+                throw new ExpectedOperationError(
+                    JSON.stringify({
+                        error: {
+                            code: 'INVALID_ARGUMENT',
+                            message: '原生选文件需要明确的受控页',
+                            context: { actionExecuted: false, actionStatus: 'not_started' },
+                        },
+                    }),
+                    false
+                )
+            }
             const tabId = await waitForAction(getTargetTabId(request?.tabId), context)
             return this.withActionLocks(
                 action.startsWith('tabs_') ? [-1, tabId] : [tabId],
@@ -323,7 +337,32 @@ export class ActionHandler {
                         await assertActionPage(context, tabId)
                     }
                     if (MANAGED_PAGE_ONLY.has(action)) {
-                        await waitForAction(assertManagedTab(tabId, context, action), context)
+                        await waitForAction(assertManagedTab(tabId, context, action), context).catch(
+                            (error: unknown) => {
+                                if (
+                                    action === 'upload_native' &&
+                                    error instanceof ExpectedOperationError &&
+                                    error.message.startsWith('upload_native 拒绝操作非托管 tab')
+                                ) {
+                                    throw new ExpectedOperationError(
+                                        JSON.stringify({
+                                            error: {
+                                                code: 'PAGE_NOT_MANAGED',
+                                                message: '当前页面没有写入权限，未执行文件选择',
+                                                suggestion: '使用已授权的受控页面',
+                                                context: {
+                                                    actionExecuted: false,
+                                                    actionStatus: 'not_started',
+                                                    retryable: false,
+                                                },
+                                            },
+                                        }),
+                                        false
+                                    )
+                                }
+                                throw error
+                            }
+                        )
                     }
                     const frameId = request?.frameId ?? 0
                     if (action.startsWith('stealth_') && Number.isSafeInteger(frameId) && frameId >= 0) {
@@ -340,9 +379,10 @@ export class ActionHandler {
                     if (request?.deadline !== undefined) {
                         remainingNavigationTimeout(request.deadline)
                     }
+                    // 原生关闭会终止页面观察，保留页面的动作仍需等待清理
                     if (
                         (mutating && !action.startsWith('tabs_')) ||
-                        ['tabs_release', 'tabs_close', 'debugger_detach'].includes(action)
+                        ['tabs_release', 'debugger_detach'].includes(action)
                     ) {
                         await this.browserEventHandler.waitForOwner(context, tabId)
                     }
@@ -614,6 +654,9 @@ export class ActionHandler {
         this.actions.set('debugger_attach', this.debuggerHandler.debuggerAttach.bind(this.debuggerHandler))
         this.actions.set('debugger_detach', this.debuggerHandler.debuggerDetach.bind(this.debuggerHandler))
         this.actions.set('debugger_send', this.debuggerHandler.debuggerSend.bind(this.debuggerHandler))
+        this.actions.set('upload_native', (params, context) =>
+            this.debuggerHandler.uploadNativeFiles(params, context, this.frameResolver)
+        )
         this.actions.set('keyboard_focus', this.debuggerHandler.keyboardFocus.bind(this.debuggerHandler))
 
         // 输入事件（通过 CDP）- precise 模式

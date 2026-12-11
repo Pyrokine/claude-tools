@@ -63,22 +63,29 @@ test('CH-08 full page capture preserves device metrics on success and failure', 
     }
 });
 
-test('CH-11 materialization preserves sparse length and own special keys within budget', async () => {
+test('CH-11 materialization preserves sparse arrays and reports the exceeded budget', async () => {
     const session = getUnifiedSession();
+    const released = [];
     const restore = patch(session, {
         extensionBridge: {
             async debuggerSend(method, params) {
-                if (method !== 'Runtime.getProperties') {
+                const { objectId } = params;
+                if (method === 'Runtime.releaseObject') {
+                    released.push(objectId);
                     return {};
                 }
+                assert.equal(method, 'Runtime.getProperties');
+                if (objectId === 'object') {
+                    return {
+                        result: [{ name: '__proto__', enumerable: true, value: { type: 'string', value: 'data' } }],
+                    };
+                }
                 return {
-                    result:
-                        params.objectId === 'array'
-                            ? [
-                                  { name: '0', value: { type: 'string', value: 'x' }, enumerable: true },
-                                  { name: 'length', value: { type: 'number', value: 3 } },
-                              ]
-                            : [{ name: '__proto__', enumerable: true, value: { type: 'string', value: 'data' } }],
+                    result: [
+                        { name: '0', value: { type: 'string', value: 'x' }, enumerable: true },
+                        { name: '01', value: { type: 'string', value: 'named property' }, enumerable: true },
+                        { name: 'length', value: { type: 'number', value: objectId === 'array' ? 3 : 2001 } },
+                    ],
                 };
             },
         },
@@ -88,6 +95,11 @@ test('CH-11 materialization preserves sparse length and own special keys within 
         assert.equal(JSON.stringify(array), '["x",null,null]');
         const object = await session.materializeCdpResult({ type: 'object', objectId: 'object' });
         assert.equal(JSON.stringify(object), '{"__proto__":"data"}');
+        await assert.rejects(
+            session.materializeCdpResult({ type: 'object', subtype: 'array', objectId: 'oversized-array' }),
+            (error) => error.code === 'EVALUATE_RESULT_TOO_LARGE' && error.context.exceeded === 'nodes'
+        );
+        assert.deepEqual(released, ['array', 'object', 'oversized-array']);
     } finally {
         restore();
     }
@@ -173,22 +185,66 @@ test('CH-04 public wait callback rejects a pre-cancelled request', async () => {
     assert.match(response.content[0].text, /cancel|abort|取消/i);
 });
 
-test('CH-05 sent RPC disconnect preserves unknown status without replay', async () => {
-    const server = new ExtensionHttpServer();
-    let sends = 0;
-    server.clientSocket = {
-        readyState: 1,
-        send() {
-            ++sends;
-            globalThis.queueMicrotask(() => server.rejectPendingHandlers('Extension disconnected'));
-        },
-    };
-    await assert.rejects(server.sendCommand('evaluate', {}), (error) => {
-        assert.equal(error.context?.actionStatus, 'unknown');
-        assert.equal(error.context?.retryable, false);
-        return true;
-    });
-    assert.equal(sends, 1);
+test('CH-05 RPC failures distinguish read replies from unconfirmed writes without replay', async (t) => {
+    for (const [action, read] of [
+        ['find', true],
+        ['network_challenge_state', true],
+        ['evaluate', false],
+        ['debugger_send', false],
+        ['tabs_read_access', false],
+        ['network_get', false],
+    ]) {
+        for (const stop of ['disconnect', 'cancel', 'timeout', 'extension-timeout']) {
+            if (stop === 'extension-timeout' && !read) {
+                continue;
+            }
+            await t.test(`${action}/${stop}`, async () => {
+                const controller = new AbortController();
+                const server = new ExtensionHttpServer({ requestContext: () => ({ signal: controller.signal }) });
+                const sent = [];
+                server.clientSocket = { readyState: 1, send: (text) => sent.push(JSON.parse(text)) };
+                const params = { debugger_send: { method: 'Runtime.evaluate' }, network_get: { clear: true } }[action];
+                const request = server.sendCommand(action, params, stop === 'timeout' ? 20 : 1000);
+                const [command] = sent;
+                assert.equal(command.action, action);
+                const respond = (reply) => server.handleMessage(JSON.stringify({ id: command.id, ...reply }));
+                if (stop === 'disconnect') {
+                    server.rejectPendingHandlers('Extension disconnected');
+                } else if (stop === 'cancel') {
+                    controller.abort();
+                } else if (stop === 'extension-timeout') {
+                    const error = {
+                        code: 'TIMEOUT',
+                        message: 'Request timeout before dispatch',
+                        context: { actionExecuted: false, actionStatus: 'not_started' },
+                    };
+                    respond({ success: false, error: JSON.stringify({ error }) });
+                }
+                const readCode = { disconnect: 'READ_INTERRUPTED', cancel: 'REQUEST_CANCELLED' }[stop] ?? 'TIMEOUT';
+                await assert.rejects(request, (error) => {
+                    assert.equal(error.code, read ? readCode : 'EXECUTION_RESULT_UNKNOWN');
+                    assert.equal(error.context.actionExecuted, read ? false : 'unknown');
+                    assert.equal(error.context.actionStatus, read ? 'failed' : 'unknown');
+                    assert.equal(error.context.retryable, false);
+                    assert.equal(error.context.failureStage, 'rpc');
+                    assert.deepEqual(
+                        error.context.readRpc,
+                        read
+                            ? {
+                                  action,
+                                  responseReceived: stop === 'extension-timeout',
+                              }
+                            : undefined
+                    );
+                    return true;
+                });
+                respond({ success: true, data: [] });
+                const cancelSent = stop === 'cancel' || stop === 'timeout';
+                assert.deepEqual(sent, cancelSent ? [command, { type: 'cancel', id: command.id }] : [command]);
+                assert.equal(server.messageHandlers.size, 0);
+            });
+        }
+    }
 });
 
 test('CH-16 native strict websocket requires v2 hello and authenticates commands responses and sequence', async () => {

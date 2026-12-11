@@ -8,8 +8,10 @@ import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client } from '@modelcontextprotocol/sdk/client';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { getSession, getUnifiedSession } from '../dist/core/index.js';
 import { resolveScopedOutputPath } from '../dist/core/utils.js';
@@ -28,6 +30,7 @@ import { sanitizeUrlRecord } from '../dist/tools/network-sanitizer.js';
 import { assertScreenshotBudget } from '../dist/tools/png.js';
 import { registerManageTool } from '../dist/tools/manage.js';
 import { registerExtractTool } from '../dist/tools/extract.js';
+import { registerWaitTool } from '../dist/tools/wait.js';
 import { waitForPostCondition } from '../dist/tools/post-condition.js';
 import {
     CHALLENGE_INSPECT_SCRIPT,
@@ -415,8 +418,8 @@ test(
                     );
                 } else {
                     response.end(
-                        '<body style="margin:0"><button>Delete<img ' +
-                            'alt="delete"></button><button aria-label="Save">' +
+                        '<body style="margin:0"><script type="application/json">{"text":"Network status"}</script>' +
+                            '<p>Network status</p><button>Delete<img alt="delete"></button><button aria-label="Save">' +
                             'Save<img alt="save"></button><iframe id="owned" ' +
                             'src="/frame" style="position:absolute;left:500px;' +
                             'top:200px;width:300px;height:150px;border:0">' +
@@ -482,6 +485,7 @@ test(
             const base = `http://127.0.0.1:${http.address().port}`;
             await session.navigate(base);
             const initial = session.getCurrentTargetId();
+            await nativeEvaluateResult(session);
             let manage;
             registerManageTool({
                 registerTool: (_name, _schema, callback) => {
@@ -493,6 +497,19 @@ test(
             assert.equal(await session.evaluate('navigator.userAgent'), 'Owned synthetic UA');
             assert.equal((await manage({ action: 'userAgent', userAgent: '' })).isError, undefined);
             assert.equal(await session.evaluate('navigator.userAgent'), originalUserAgent);
+            let wait;
+            registerWaitTool({
+                registerTool: (_name, _schema, handler) => {
+                    wait = handler;
+                },
+            });
+            const visibleText = await wait({
+                for: 'element',
+                state: 'visible',
+                target: { text: 'Network status' },
+                timeout: 1500,
+            });
+            assert.equal(JSON.parse(visibleText.content[0].text).success, true, JSON.stringify(visibleText));
             let extract;
             registerExtractTool({
                 registerTool: (_name, _schema, handler) => {
@@ -524,6 +541,42 @@ test(
             );
             assert.equal(endPage.content, '');
             assert.equal(endPage.nextOffset, null);
+            await session.evaluate(`(() => {
+                const text = document.createElement('p');
+                text.id = 'unicode-window';
+                text.textContent = 'A😃B';
+                document.body.append(text);
+            })()`);
+            const readWindow = async (offset, maxChars, output) => {
+                const result = await extract({
+                    type: 'text',
+                    target: { css: '#unicode-window' },
+                    offset,
+                    maxChars,
+                    output,
+                });
+                return JSON.parse(result.content[0].text);
+            };
+            const prefix = await readWindow(0, 2);
+            assert.equal(prefix.content, 'A');
+            assert.equal(prefix.nextOffset, 1);
+            const savedWindow = await readWindow(0, 2, textOutput);
+            assert.equal(await readFile(savedWindow.output, 'utf8'), prefix.content);
+            assert.equal(savedWindow.nextOffset, prefix.nextOffset);
+            const emoji = await readWindow(prefix.nextOffset, 2);
+            assert.equal(emoji.content, '😃');
+            assert.equal(emoji.nextOffset, 3);
+            assert.equal(emoji.totalLength, 4);
+            const inside = await readWindow(2, 2);
+            assert.equal(inside.offset, 1);
+            assert.equal(inside.content, emoji.content);
+            const tooSmall = await readWindow(prefix.nextOffset, 1);
+            assert.equal(tooSmall.error.code, 'INVALID_ARGUMENT');
+            assert.equal(tooSmall.error.context.minimumMaxChars, 2);
+            const suffix = await readWindow(emoji.nextOffset, 1);
+            assert.equal(suffix.nextOffset, null);
+            assert.equal(prefix.content + emoji.content + suffix.content, 'A😃B');
+            await session.evaluate(`document.querySelector('#unicode-window').remove()`);
             await session.evaluate(
                 '(() => {\n                ' +
                     "document.body.style.height='2000px';\n         " +
@@ -685,6 +738,7 @@ test(
                     2
                 )
             );
+            await nativeCookieScope(session, base, other.targetId);
         } finally {
             slowResponse?.end();
             probeResponse?.end();
@@ -703,6 +757,115 @@ test(
         }
     }
 );
+
+async function nativeEvaluateResult(session) {
+    let evaluate;
+    registerEvaluateTool({
+        registerTool: (_name, _schema, handler) => {
+            evaluate = handler;
+        },
+    });
+    const call = async (args) => {
+        const response = await evaluate({ mode: 'precise', timeout: 3000, ...args });
+        return JSON.parse(response.content[0].text);
+    };
+    const native = session.cdp;
+    const original = native.send;
+    const groups = new Map();
+    native.send = async function (method, params, sessionId, ...rest) {
+        const reply = await original.call(this, method, params, sessionId, ...rest);
+        if (params?.objectGroup?.startsWith('mcp-evaluate-')) {
+            const steps = groups.get(params.objectGroup) ?? [];
+            steps.push({ method, sessionId });
+            groups.set(params.objectGroup, steps);
+        }
+        return reply;
+    };
+    try {
+        for (const frame of [undefined, '#owned']) {
+            const dom = await call({
+                frame,
+                script: '(globalThis.fixtureEvaluateRuns = (globalThis.fixtureEvaluateRuns ?? 0) + 1, document.body)',
+            });
+            assert.equal(dom.error?.code, 'NON_SERIALIZABLE_EVALUATE_RESULT', JSON.stringify(dom));
+            assert.equal(dom.failureStage, 'output');
+            assert.equal(dom.actionExecuted, true);
+            assert.equal(dom.actionStatus, 'completed');
+            assert.equal(dom.retryable, false);
+            const json = await call({
+                frame,
+                script: '(input) => ({ input, runs: fixtureEvaluateRuns })',
+                args: [[1, null]],
+            });
+            assert.deepEqual(json.result, { input: [1, null], runs: 1 }, JSON.stringify(json));
+        }
+        const thrown = await call({ script: '(() => { throw new Error("fixture evaluation error"); })()' });
+        assert.match(thrown.error?.message, /fixture evaluation error/);
+        assert.equal(thrown.failureStage, 'action');
+        await until(
+            () =>
+                groups.size === 5 &&
+                [...groups.values()].every((steps) => steps.at(-1).method === 'Runtime.releaseObjectGroup')
+        );
+        assert.deepEqual(
+            [...groups.values()].map((steps) => steps.map(({ method }) => method)),
+            [
+                ['Runtime.evaluate', 'Runtime.releaseObjectGroup'],
+                ['Runtime.callFunctionOn', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup'],
+                ['Runtime.evaluate', 'Runtime.releaseObjectGroup'],
+                ['Runtime.callFunctionOn', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup'],
+                ['Runtime.evaluate', 'Runtime.releaseObjectGroup'],
+            ]
+        );
+        for (const steps of groups.values()) {
+            assert.equal(new Set(steps.map(({ sessionId }) => sessionId)).size, 1);
+        }
+    } finally {
+        native.send = original;
+    }
+}
+
+async function nativeCookieScope(session, base, survivingTarget) {
+    let cookies;
+    registerCookiesTool({
+        registerTool: (_name, _schema, handler) => {
+            cookies = handler;
+        },
+    });
+    const call = async (action, scope, value) => {
+        const response = await cookies({ action, url: base, name: 'scoped-fixture', ...scope, value });
+        return JSON.parse(response.content[0].text);
+    };
+    const native = session.cdp;
+    const { browserContextId } = await native.send('Target.createBrowserContext');
+    try {
+        const { targetId } = await native.send('Target.createTarget', { url: base, browserContextId });
+        await session.closePage(session.getCurrentTargetId());
+        assert.equal(session.getCurrentTargetId(), null);
+        const outside = { targetId: survivingTarget };
+        assert.equal((await call('set', outside, 'outside')).success, true);
+        for (const scope of [{ targetId }, { browserContextId }]) {
+            assert.equal((await call('get', {})).error.code, 'SESSION_NOT_FOUND');
+            assert.equal((await call('set', scope, 'inside')).success, true);
+            assert.deepEqual(
+                (await call('get', scope)).cookies.map(({ value }) => value),
+                ['inside']
+            );
+            assert.equal((await call('delete', scope)).success, true);
+            assert.equal((await call('get', scope)).count, 0);
+            assert.equal((await call('set', scope, 'again')).success, true);
+            assert.equal((await call('clear', scope)).count, 1);
+            assert.equal((await call('get', scope)).count, 0);
+            assert.deepEqual(
+                (await call('get', outside)).cookies.map(({ value }) => value),
+                ['outside']
+            );
+            assert.equal(session.getCurrentTargetId(), null);
+        }
+    } finally {
+        await native.send('Target.disposeBrowserContext', { browserContextId });
+    }
+}
 
 test('F257/258 and I-01 redact sensitive URL parameters in logs and formatted errors', () => {
     const url = 'https://example.invalid/api?token=sample-marker&%4aWT=sample-jwt-marker&safe=1';

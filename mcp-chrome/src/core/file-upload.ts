@@ -38,8 +38,8 @@ export async function prepareUploadFiles(
         if (size >= UPLOAD_BYTE_LIMIT) {
             throw new StructuredToolError(
                 'UPLOAD_TOO_LARGE',
-                '上传文件的总大小必须小于 50 MiB',
-                '请减少文件数量或大小',
+                'input upload 中转的文件总大小必须小于 50 MiB',
+                'Chrome 可读取已授权文件时，在同一受控页使用 uploadMethod="native" 和 Chrome 主机绝对路径；仅 Server 可读时，将中转总大小降到 50 MiB 以下',
                 { actionExecuted: false, actionStatus: 'not_started', limitBytes: UPLOAD_BYTE_LIMIT }
             )
         }

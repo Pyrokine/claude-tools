@@ -155,6 +155,7 @@ export class Locator {
      *
      * @param fn 要执行的函数字符串，元素作为第一个参数
      * @param retry 是否在定位失败时按当前预算重试
+     * @param action 可选的动作类型及成功回执，用于记录派发结果
      * @returns 函数返回值
      */
     async evaluateOn<T>(

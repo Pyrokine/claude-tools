@@ -117,7 +117,9 @@ const manageSchema = z
                 'httpAuth',
                 'download',
             ])
-            .describe('管理操作'),
+            .describe(
+                '管理操作；dialog、networkCapture、route、httpAuth、download 使用目标页或事件引用，请省略 expectedUrl 和 expectedRevision'
+            ),
         inputMode: z
             .enum(['stealth', 'precise'])
             .optional()
@@ -129,7 +131,13 @@ const manageSchema = z
         route: routeCommandSchema.optional(),
         auth: authCommandSchema.optional(),
         download: downloadCommandSchema.optional(),
-        cdpMethod: z.string().optional().describe('CDP 方法名（cdp），如 Runtime.evaluate、Page.captureScreenshot'),
+        cdpMethod: z
+            .string()
+            .optional()
+            .describe(
+                'CDP 方法名（cdp），如 Runtime.evaluate、Page.captureScreenshot。原生选文件时，' +
+                    '用 Runtime.evaluate（returnByValue=false）取得受控页文件控件的 objectId，再用 DOM.setFileInputFiles 传该 ID 和 Chrome 主机上的已授权文件绝对路径'
+            ),
         cdpParams: z.record(z.string(), z.unknown()).optional().describe('CDP 方法参数（cdp）'),
         targetId: z.string().optional().describe('目标页面 ID；newWindow 时将此受控页面移入新窗口'),
         targetIds: z.array(z.string().min(1)).min(1).optional().describe('groupPages/ungroupPages 的受控页面 ID 列表'),
@@ -906,9 +914,26 @@ async function handleCdp({ unifiedSession, mode }: ManageContext, args: ManageAr
         } catch (error) {
             const response = formatErrorResponse(error)
             if (isNativeExecutionResultUnknown(error)) {
-                const payload = JSON.parse(response.content[0]!.text) as Record<string, unknown>
-                Object.assign(payload, { actionExecuted: true, actionStatus: 'unknown', retryable: false })
-                response.content[0]!.text = JSON.stringify(payload, null, 2)
+                const text = response.content[0]!
+                const payload = JSON.parse(text.text) as {
+                    error: { context?: Record<string, unknown>; suggestion?: string }
+                }
+                const context = payload.error.context
+                if (context?.actionExecuted !== false) {
+                    const serializationFailed =
+                        context?.phase === 'command' && context.reason === 'result_not_serializable'
+                    const receipt = {
+                        actionExecuted: context?.actionExecuted === true || serializationFailed ? true : 'unknown',
+                        actionStatus: 'unknown',
+                        retryable: false,
+                    }
+                    Object.assign(payload, receipt)
+                    payload.error.context = { ...context, ...receipt }
+                    if (!serializationFailed || !payload.error.suggestion) {
+                        payload.error.suggestion = '请回读实际页面和操作结果，勿自动重放操作'
+                    }
+                    text.text = JSON.stringify(payload, null, 2)
+                }
             }
             return response
         }

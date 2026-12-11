@@ -761,7 +761,7 @@ export async function getDomFrameSnapshot(
                         const hidden = { x: left, y: top, width: 0, height: 0 }
                         const clips = (overflow: string) => /^(?:hidden|clip|scroll|auto)$/.test(overflow)
                         const positioned = (position: string) => position === 'absolute' || position === 'fixed'
-                        const transformHint = /^(transform|translate|rotate|scale|perspective|contain|offset-path)$/
+                        const transformHint = /^(?:transform|translate|rotate|scale|perspective|contain|offset-path)$/
                         const isSet = (value: string) => !!value && value !== 'none'
                         const style = getComputedStyle(frame)
                         if (style.visibility !== 'visible' || frame.getClientRects().length === 0) {
@@ -781,10 +781,13 @@ export async function getDomFrameSnapshot(
                             if (current.opacity === '0' || current.contentVisibility === 'hidden') {
                                 return hidden
                             }
+                            // 旧页面仍可用 CSS clip 裁剪定位元素。
+                            // noinspection JSDeprecatedSymbols
+                            const legacyClip = current.clip
                             if (
                                 isSet(current.clipPath) ||
                                 isSet(current.maskImage) ||
-                                (positioned(current.position) && current.clip && current.clip !== 'auto') ||
+                                (positioned(current.position) && isSet(legacyClip) && legacyClip !== 'auto') ||
                                 isSet(current.perspective) ||
                                 current.transformStyle === 'preserve-3d'
                             ) {
@@ -1168,7 +1171,7 @@ export async function getFrameOffset(
         return null
     }
 
-    const tab = await getExistingTab(tabId)
+    const tab = await waitForAction(getExistingTab(tabId), context)
     if (isRestrictedUrl(tab.url)) {
         return null
     }

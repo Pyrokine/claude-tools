@@ -16,7 +16,7 @@ import { readFile, stat } from 'fs/promises'
 import { basename, extname, join } from 'path'
 import { z } from 'zod'
 import { installDomHelpers } from '../core/dom-helpers.js'
-import { ElementNotFoundError } from '../core/errors.js'
+import { ElementNotFoundError, ExtensionReadError } from '../core/errors.js'
 import {
     formatErrorResponse,
     formatResponse,
@@ -94,7 +94,12 @@ const extractSchema = z
                 '目标元素（attribute 必填；text/html 可选，省略则提取整个页面；text 对 HTML 使用 innerText，SVG/XML 使用 textContent；' +
                     'screenshot 可选，用于截取元素在容器和 frame 内的可见区域；state 可选用于返回目标子树；metadata 不需要）'
             ),
-        maxChars: z.number().int().positive().optional().describe('text：最多返回的 UTF-16 字符数，省略时保留完整文本'),
+        maxChars: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe('text：最多返回的 UTF-16 代码单元数，保留完整字符；省略时读至末尾'),
         offset: z
             .number()
             .int()
@@ -242,7 +247,7 @@ async function handleExtract(args: ExtractArgs, signal?: AbortSignal): Promise<E
                             await waitForTarget(
                                 unifiedSession,
                                 args.target,
-                                remainingNavigationTimeout(deadline),
+                                remainingNavigationTimeout(deadline, 'read'),
                                 args.frame
                             )
                         }
@@ -257,11 +262,12 @@ async function handleExtract(args: ExtractArgs, signal?: AbortSignal): Promise<E
                                 scopedArgs
                             )
                         } catch (error) {
-                            if (!useExtension && args.target && error instanceof ElementNotFoundError) {
+                            if (args.target && error instanceof ElementNotFoundError) {
                                 await enrichTargetError(error, unifiedSession, args.target, {
                                     timeout,
                                     deadline,
                                     frame: args.frame,
+                                    extensionReadActions: useExtension,
                                 })
                             }
                             throw error
@@ -328,6 +334,12 @@ async function handleExtractInFrame(context: ExtractContext, args: ExtractArgs):
     }
 }
 
+function splitsSurrogatePair(text: string, position: number): boolean {
+    const high = text.charCodeAt(position - 1)
+    const low = text.charCodeAt(position)
+    return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff
+}
+
 async function handleTextExtract(
     { unifiedSession, session, useExtension }: ExtractContext,
     args: ExtractArgs
@@ -335,15 +347,26 @@ async function handleTextExtract(
     const text = useExtension
         ? await extractTextExtension(unifiedSession, args.target, args.timeout)
         : await extractText(session, args.target, args.timeout)
-    const offset = args.offset ?? 0
-    const content = text.slice(offset, args.maxChars === undefined ? undefined : offset + args.maxChars)
+    const requestedOffset = args.offset ?? 0
+    const offset = requestedOffset - Number(splitsSurrogatePair(text, requestedOffset))
+    const limit = Math.min(text.length, offset + (args.maxChars ?? text.length))
+    const end = limit - Number(splitsSurrogatePair(text, limit))
+    if (end === offset && offset < text.length) {
+        throw new StructuredToolError(
+            'INVALID_ARGUMENT',
+            '首个字符需要两个 UTF-16 代码单元，当前 maxChars 无法容纳',
+            '将 maxChars 设为 2 或更大后继续读取',
+            { offset, minimumMaxChars: 2 }
+        )
+    }
+    const content = text.slice(offset, end)
     const pagination =
         args.maxChars === undefined && args.offset === undefined
             ? {}
             : {
                   offset,
                   totalLength: text.length,
-                  nextOffset: offset + content.length < text.length ? offset + content.length : null,
+                  nextOffset: end < text.length ? end : null,
                   truncated: offset > 0 || content.length < text.length,
               }
     if (args.output) {
@@ -1618,6 +1641,20 @@ async function findTargetRefExtension(
     return matches[0]?.refId
 }
 
+async function requireTargetRefExtension(
+    unifiedSession: ReturnType<typeof getUnifiedSession>,
+    target: Target,
+    timeout?: number
+): Promise<string> {
+    const refId = await findTargetRefExtension(unifiedSession, target, timeout)
+    if (!refId) {
+        throw new ElementNotFoundError(target, timeout ?? DEFAULT_TIMEOUT, [], undefined, {
+            lastLocatorState: 'not-found',
+        })
+    }
+    return refId
+}
+
 /**
  * Extension 模式：提取文本
  * 支持所有 Target 形式（css/xpath/text/role/label 等）
@@ -1630,8 +1667,8 @@ async function extractTextExtension(
     if (!target) {
         return unifiedSession.getText()
     }
-    const refId = await findTargetRefExtension(unifiedSession, target, timeout)
-    return refId ? unifiedSession.getTextByRef(refId) : ''
+    const refId = await requireTargetRefExtension(unifiedSession, target, timeout)
+    return unifiedSession.getTextByRef(refId)
 }
 
 /**
@@ -1647,8 +1684,8 @@ async function extractHtmlExtension(
     if (!target) {
         return unifiedSession.getHtml(undefined, outer)
     }
-    const refId = await findTargetRefExtension(unifiedSession, target, timeout)
-    return refId ? unifiedSession.getHtmlByRef(refId, outer) : ''
+    const refId = await requireTargetRefExtension(unifiedSession, target, timeout)
+    return unifiedSession.getHtmlByRef(refId, outer)
 }
 
 /**
@@ -1660,10 +1697,7 @@ async function extractAttributeExtension(
     attribute: string,
     timeout?: number
 ): Promise<string | null> {
-    const refId = await findTargetRefExtension(unifiedSession, target, timeout)
-    if (!refId) {
-        return null
-    }
+    const refId = await requireTargetRefExtension(unifiedSession, target, timeout)
     if (attribute.startsWith('computed:')) {
         return unifiedSession.getComputedStyleByRef(refId, attribute.slice('computed:'.length))
     }
@@ -1742,7 +1776,10 @@ async function waitForTarget(
                 return
             }
         } catch (err) {
-            if (err instanceof StructuredToolError && err.context.actionStatus === 'unknown') {
+            if (
+                err instanceof ExtensionReadError ||
+                (err instanceof StructuredToolError && err.context.actionStatus === 'unknown')
+            ) {
                 throw err
             }
             // 仅重试尚未派发成功的暂时性错误

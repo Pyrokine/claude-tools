@@ -5,13 +5,14 @@
 Chrome 浏览器自动化 MCP Server，双模式架构： **Extension 模式**（推荐）操控现有浏览器， **CDP 模式**（回退）启动独立实例
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20.19-green.svg)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%2B-green.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ## 功能特性
 
 - **双模式**：Extension 模式共享登录状态；CDP 模式用于无头/隔离场景
-- **8 个统一工具**：基于 action 的设计，覆盖浏览、输入、提取、等待、执行、管理、Cookie、日志
+- **浏览器自动化**：8 个工具覆盖浏览、输入、提取、等待、执行、管理、Cookie 和日志
+- **DevTools**：通过 `devtools` 在独立浏览器中使用 Chrome DevTools MCP 工具组
 - **多页面定位**：`targetId` 在两种 backend 中指定操作页面，无需切换浏览器焦点；`tabId` 保留为兼容别名
 - **frame 与 Shadow DOM**：两种后端的 `frame` 均支持子 frame 及逐层选择器／索引路径，CSS、文本和语义查询可进入 open
   shadowRoot
@@ -36,7 +37,7 @@ Chrome 浏览器自动化 MCP Server，双模式架构： **Extension 模式**�
 
 ## 安装
 
-需要 Node.js 20.19 或更新版本
+支持 Node.js 22（22.22.2 及以上）、24（24.15.0 及以上）、26 及更新主版本
 
 ### npm
 
@@ -114,6 +115,9 @@ manage(action="closePage", targetId="CREATED_TARGET_ID")
 ### 模式二：CDP 模式（回退）
 
 CDP 模式启动或连接独立的 Chrome 实例，适用于未安装 Extension 或需要无头/隔离的场景
+
+在 Linux 上，`browse(action="launch")` 优先使用能容纳 Chrome 启动套接字的 `TMPDIR`。路径过长时，新启动的 Chrome 使用短路径私有目录，
+Server 先关闭时，该目录仍会在 Chrome 退出后清理；Server 的 `TMPDIR` 和所选 Chrome profile 保持不变
 
 ```bash
 # 启动带远程调试的 Chrome
@@ -202,8 +206,10 @@ CDP 查找失败保留 `ELEMENT_NOT_FOUND`，元素等待保留
 
 页面类工具在两种 backend 中都接受 `targetId`，旧版 `tabId`
 仍可用；同时提供时两者必须一致，显式目标只作用于当前操作，结束后恢复原默认目标，`browse.close` 和 `manage.closePage`
-必须显式指定 ID，页面动作成功或失败时，响应中的 `pageContext`
-包含实际目标及来源（`explicit`、`default`、`created`、`reused`、`unconfirmed`）、前后 URL/revision、默认目标前后状态，以及
+必须显式指定 ID；Extension 模式下，Chrome 确认关闭后即返回结果，页面元数据随后清理
+浏览器事件仍在清理时，获准的关闭可以执行，页面移除后原生观察结束
+
+页面动作成功或失败时，响应中的 `pageContext` 包含实际目标及来源（`explicit`、`default`、`created`、`reused`、`unconfirmed`）、前后 URL/revision、默认目标前后状态，以及
 Extension 报告的浏览器活动目标；
 创建页面失败且未返回创建 ID 时标为
 `unconfirmed`，CDP 的活动状态标为不可用，不把操作目标当作前台页面
@@ -253,7 +259,8 @@ iframe 重排后仍保持所选身份
 
 input 与 evaluate 的排队、页面选择、准备、派发和验证共用请求预算；MCP 取消或预算结算后，停止排队脚本、剩余事件及后续页面状态和诊断读取，使用独立有界的清理预算释放本次请求新按下的键；最终事件已确认时，
 后续响应处理超期仍保留
-`actionStatus="completed"`；已派发但未收到确认的动作保留 `unknown` 与 `retryable=false`，再次操作前独立读取当前页面
+`actionStatus="completed"`；已派发但未收到确认的动作保留 `unknown` 与 `retryable=false`，再次操作前独立读取当前页面。排队中的 `evaluate` 请求取消时返回
+`actionExecuted=false`、`actionStatus="not_started"` 和 `retryable=false`
 
 坐标输入等待同步滚动级联，包括准备期间出现的 open Shadow
 roots，结束后读取当前 frame-local 矩形，目标稳定时不受无关 requestAnimationFrame 滚动阻挡；持续同步自滚动由请求期限终止，目标保持静止时也适用
@@ -310,10 +317,14 @@ Extension 的 stealth 输入带 `expectedUrl` 时会在实际执行时再次检�
 
 ### 原生失败与诊断
 
-原生脚本终止，以及 CDP `Runtime` 脚本命令返回 `Internal error`、`Object couldn't be returned by value` 或
-`Object reference chain is too long` 时，evaluate 和 `manage cdp` 保留原错误码，返回
-`actionExecuted=true`、`actionStatus="unknown"`、`retryable=false`，不重放命令；evaluate 的执行中 RPC 超时或过期 execution
-context 导致结果未知时也不可直接重试；派发前失败按返回的 retryable 字段处理；页面主动抛出的同名异常按动作失败处理，重试标记为 false
+Chrome 无法序列化 `Runtime` 脚本结果，返回 `Object couldn't be returned by value` 或
+`Object reference chain is too long` 时，`evaluate` 和 `manage cdp` 保留原错误码，并返回 `actionExecuted=true`
+
+原生脚本终止或返回 `Internal error` 时，`manage cdp` 保留原错误码，执行情况未确认则返回 `actionExecuted="unknown"`
+这两类回执都表示结果未知，返回 `actionStatus="unknown"`、`retryable=false`，先回读页面实际状态，再决定下一步
+
+`evaluate` 遇到原生终止、执行中的 RPC 超时或执行上下文失效，导致结果未知时返回 `retryable=false`；派发前失败按回执中的
+`retryable` 处理，页面主动抛出的同文案异常仍按动作失败处理，重试标记为 `false`
 
 Extension 中已识别的原生 CDP 拒绝返回
 `CDP_ERROR`，保留 method、目标、原生消息和可用的协议 code，context 区分 Debugger 域未启用、scriptId 失效、浏览器级命令限制、方法不存在、
@@ -323,7 +334,7 @@ Extension 中已识别的原生 CDP 拒绝返回
 Extension 将已识别的受限页诊断拒绝、已关闭弹窗、过期或类型不匹配的事件 ref、冲突的 Cookie 分区和已移除的 frame 按 warning
 记录，调用保留原失败响应；页面脚本异常和未知故障继续按 error 记录
 
-## 可用工具（8 个）
+## 可用工具（9 个）
 
 ### browse - 浏览器管理与导航
 
@@ -459,11 +470,10 @@ ms；观测缺失或中断时返回错误，默认 `load` 路径不为网络空�
 
 ### 访问验证
 
-只读检查尚未完成时，保留
-`challengeState="unverified"`，普通标题与普通 headers 继续等待可见内容检查，在原请求期限内重新读取；检查预算耗尽且未取得验证证据时，返回
-`TIMEOUT`、`verificationStatus="unavailable"` 和 `autoRetry=false`；原生读取回执未知时，`verificationActionExecuted` 与
-`verificationActionStatus` 保留 unknown；已观察到的验证继续返回 `CHALLENGE_TIMEOUT`
-与实际类型；导航或脚本已完成时，检查到期仍保留 `actionStatus="completed"`，只读重试不重放原动作
+页面尚无访问验证证据且只读检查未完成时，保留 `challengeState="unverified"`
+读取响应头、标题或文档失败并返回 `TIMEOUT` 或 `READ_INTERRUPTED` 时，同时返回 `verificationStatus="unavailable"` 和 `autoRetry=false`
+响应含 `error.context.readRpc` 时，可查看哪项读取失败、Extension 是否已回执
+主动作尚未派发时保留 `not_started`，已完成时保留 `completed`；已观察到的验证持续到等待期限结束时，返回 `CHALLENGE_TIMEOUT` 和实际类型
 
 `open`、`back`、`forward`、`refresh`、`input` 和 `evaluate` 之后，MCP Chrome 会等待 Cloudflare JS Challenge 或 Turnstile
 checkbox，Extension 模式下，导航先不启用 debugger 日志采集；Challenge 标题持续期间，前八秒只被动读取真实 tab 标题，interstitial
@@ -544,7 +554,9 @@ Mode 和 IP 声誉检查无法靠等待或点击 checkbox 完成，之后的正�
 
 Extension 和 CDP 后台页的默认无修饰键元素左键单击使用经过可操作性检查的合成事件，返回 `warnings` 并说明
 `isTrusted=false`，保持标签页在后台；活动且可渲染的页使用原生 precise 输入，humanize 单击保留鼠标移动，Extension
-后台坐标点击、移动或带修饰键／多击的鼠标动作可显式使用 `manage(action="inputMode",inputMode="stealth")`，鼠标按键清理保持可用
+后台坐标点击或带修饰键／多击的鼠标动作可显式使用 `manage(action="inputMode",inputMode="stealth")`，鼠标按键清理保持可用
+Extension 的 `mousemove` 事件可单独指定 `inputMode:"stealth"`，会话设置保持原值
+定位到元素后，若点击点被临时遮挡，工具会在输入期限内重新检查，目标通过检查后才发送点击
 Extension 的合成输入确认 URL 不匹配时停止输入，`mismatchedConditions` 包含 `url`；无法读取 URL 时也停止输入，响应省略该字段
 
 `events` 至少需要一个事件，参数：`humanize` 启用贝塞尔曲线移动和随机延迟，`diagnostics=true` 返回动作后新增 console
@@ -706,17 +718,40 @@ password value 不进入失败 context 或 text post-condition 观测，失败�
 
 #### 上传本地文件
 
-网页浏览、页面交互和文件上传优先使用 mcp-chrome，上传沿用当前页面与 Extension/CDP 连接
-Chrome
-DevTools 用于浏览器或扩展诊断，以及 mcp-chrome 未覆盖的明确任务
+沿用受控页已有的 Extension 或 CDP 连接；Chrome 可读取已授权文件时，优先原生选文件，原生选文件不可用时，Server 可读取且总大小符合预算的文件可用中转
+上传结果未知时，先核对页面和站点收件状态，再决定是否改用其他方式
 
-通过 `input` 的 `upload` 事件，从原路径选择文件，包括 Downloads 中的文件：
+##### Chrome 原生选文件
+
+在受控页调用 `input`，指定 `uploadMethod: "native"`，文件路径使用 Chrome 所在机器上可读取的绝对路径：
 
 ```json
 {
   "events": [
     {
       "type": "upload",
+      "uploadMethod": "native",
+      "target": { "css": "input[type=file]" },
+      "files": ["/path/to/review.zip"]
+    }
+  ]
+}
+```
+
+单选控件传一个路径，带 `multiple` 的控件可传多个路径，`files: []` 清空选择
+Chrome 直接读取原生选取的文件，文件大小不计入 Server 中转预算
+选文件后核对站点收件状态，文件大小、类型及是否需要另行提交由站点决定
+
+##### 通过 MCP Server 中转文件
+
+原生选文件不可用且确认未选文件时，指定 `uploadMethod: "relay"` 并填写原文件路径；省略 `uploadMethod` 时沿用中转方式：
+
+```json
+{
+  "events": [
+    {
+      "type": "upload",
+      "uploadMethod": "relay",
       "target": { "css": "input[type=file]" },
       "files": ["./review.zip"]
     }
@@ -724,9 +759,8 @@ DevTools 用于浏览器或扩展诊断，以及 mcp-chrome 未覆盖的明确�
 }
 ```
 
-`files` 必填，路径指向 MCP Server 所在机器上可读的普通文件；相对路径按 Server 工作目录解析，支持绝对路径和 `~/`
-路径；Server 传输文件字节，浏览器可位于另一台机器；本次选择的文件总大小须低于 50
-MiB，达到或超过预算时，在修改文件控件前返回错误
+`files` 必填，路径指向 MCP Server 所在机器上可读的普通文件，支持绝对路径、相对于 Server 工作目录的路径和 `~/` 路径
+Server 用 Base64 中转文件字节，Chrome 可位于另一台机器；文件总大小达到或超过 50 MiB 时，在修改控件前返回 `UPLOAD_TOO_LARGE`
 
 带 `multiple` 属性的控件可传多个路径，`files:[]` 清空选择：
 
@@ -734,17 +768,22 @@ MiB，达到或超过预算时，在修改文件控件前返回错误
 {"events":[{"type":"upload","target":{"css":"#attachments"},"files":[]}]}
 ```
 
-目标须为 `input[type=file]`，隐藏的文件控件也可使用，无需点击或打开系统文件选择框；现有元素定位器和 `target.nth`
-选择控件，两种后端的 `frame`
-均可选择子 iframe 或嵌套路径；上传复用当前 Extension 或 CDP 连接和所选 inputMode，默认 precise 模式支持严格 CSP 页面，stealth 遵守页面 CSP 限制；
-Extension 上传需要受控页权限，在读取本地文件前完成检查
+目标使用 `input[type=file]` 或关联的 label，隐藏的文件控件无需打开文件选择框。`target.nth` 选择第几个匹配项，`frame` 选择 iframe
+两种方式复用当前浏览器连接，Extension 模式需要受控页权限；中转沿用所选输入模式，precise 支持严格 CSP 页面，stealth 遵守页面 CSP
 
-结果返回赋值时的文件名、大小、MIME 和事件摘要，控件依次收到合成的 `input`、`change` 事件；要求 trusted
-event 的站点需按实际行为验证；页面在 `change` handler 中自动清空控件时，结果仍描述 handler 执行前的文件赋值
+中转返回赋值时的文件名、大小和 MIME 类型，并派发合成的 `input`、`change` 事件
+原生方式在选取或清空后回读控件；`selectionStatus: "observed"` 附文件列表，回读确认清空时列表为空
+页面替换控件、改动文件列表或离开，导致回读未取得预期结果时，动作保持完成，返回 `selectionStatus: "unavailable"`，重试前核对控件或站点收件状态
 
-使用 `postCondition`
-等待站点的附件就绪或上传完成状态，站点要求提交时另行执行提交；postCondition 失败时保留输入动作已完成的状态；文件读取、传输和赋值共用 input 超时与取消，赋值前失败时保留原选择；赋值结果未收到确认时返回
-`actionStatus="unknown"`、`retryable=false`，独立读取页面后再决定下一步
+使用 `postCondition` 等待站点的附件就绪或上传完成状态，站点要求提交时另行执行提交；验证失败时保留输入动作已完成的状态
+文件读取、传输和赋值共用 input 超时与取消，赋值前失败时保留原选择
+中转上传在赋值前发现原目标已失效时，返回 `UPLOAD_FAILED` 和 `actionStatus="not_started"`；赋值结果未确认时，返回
+`actionStatus="unknown"` 和 `retryable=false`
+
+##### 两种路径均不适用时
+
+文件总大小达到 50 MiB 且仅 Server 可读取时，通过已授权的传输方式把文件放到 Chrome 可读的位置，再用原生方式选择
+只能通过按钮打开文件选择框时，使用获准的工具操作选择框，或手动选文件
 
 ### extract - 内容提取
 
@@ -762,12 +801,16 @@ event 的站点需按实际行为验证；页面在 `change` handler 中自动�
 源码或隐藏后代文本；显式选择不可渲染的 HTML 元素时遵循浏览器 `innerText` 规则，SVG/XML 节点使用
 `textContent`，没有 HTML body 的文档默认读取根元素，源码请使用 `html`
 
+读取文本、普通 HTML、`frameHtml` 或属性时，显式目标未匹配或 `nth` 越界会返回 `ELEMENT_NOT_FOUND` 和定位诊断
+元素存在时，空文本仍返回 `""`，缺失的属性仍返回 `null`
+
 #### 文本窗口
 
 `extract(type="text", maxChars=12000, offset=0)` 返回指定的 UTF-16 文本窗口，包含 `totalLength`、`nextOffset` 和
-`truncated`，使用 `nextOffset` 继续读取
-每次请求读取当前页面，页面文本变化会改变后续偏移，指定 `output`
-时文件保存本次窗口，省略两个参数时保留完整文本响应与完整文件行为
+`truncated`，使用 `nextOffset` 继续读取；`offset` 位于一个占两个 UTF-16 代码单元的字符中间时，返回的 `offset` 指向该字符开头
+下一个字符放不下时，当前页在该字符前结束；首个字符需要两个代码单元且 `maxChars=1` 时，请将 `maxChars` 设为 2 或更大
+
+每次读取当前页面，页面文本变化会改变后续偏移；指定 `output` 时，文件与直接返回的文本窗口一致，省略两个参数时读取全文
 
 #### HTML 与图片
 
@@ -840,8 +883,11 @@ CDP 备注属于当前 Server 进程，新 CDP Server 的来源为未知，任�
 
 `extract.timeout`
 是浏览器操作总预算，单位毫秒，默认 30000，包含排队、页面/frame 准备、目标等待、内容读取和页面上下文元信息读取
-每个 RPC 使用剩余预算，`state`
-不另外开始 30 秒等待；已派发但未确认的请求保留 unknown，不自动重放
+每个 RPC 使用剩余预算，`state` 沿用同一时限
+
+Extension 模式下，元素查找等页面查询未取得结果时，返回 `TIMEOUT`、`REQUEST_CANCELLED` 或 `READ_INTERRUPTED`
+`readRpc.responseReceived` 区分未收到回执与 Extension 已报告失败；Extension 停止等待读取后，同页后续请求可以继续
+写入请求已派发但未收到回执时，仍返回 `EXECUTION_RESULT_UNKNOWN`，工具不会重放该动作；脚本或调试命令仍在等待 Chrome 的写入回执时，同页后续动作继续排队
 
 **`state` 专属参数**：`depth` 控制无障碍树遍历深度，默认 15，减小后可限制大页面的返回量
 `mode` 选择
@@ -907,6 +953,9 @@ CDP idle 包含调用前已在途的页面请求，独立 idle 与同文档 `net
 `cwd:relative/path` 以 MCP 服务进程的工作目录（`process.cwd()`）为基准，调用会话改用其他 worktree 时，该基准保持不变
 查找输出时使用响应返回的绝对路径 `output` 或 `path`；相对路径会拒绝 `..`，Windows 下也会拒绝 `:`，避免访问 NTFS alternate data stream
 文件原样保存字符串；JSON 文件以 LF 结尾，自动保存采用同一约定；precise 路径识别到函数返回值时标明 `resultType="function"`，省略 `args` 的成功响应会提示函数表达式的调用方式
+
+Extension 的 precise 求值按 JSON 数组下标返回，空槽显示为 `null`；数组长度超过节点上限时返回
+`EVALUATE_RESULT_TOO_LARGE`，其中 `error.context.exceeded="nodes"`
 
 结果超过 100KB 时自动写入文件到受控的系统临时目录，返回文件路径和大小，返回 DOM 节点、`NodeList` 或 `HTMLCollection`
 时返回 `NON_SERIALIZABLE_EVALUATE_RESULT`，并提示改为返回 `textContent`、`outerHTML`
@@ -1140,6 +1189,8 @@ UI 配置明确报错；`newWindow` 的 `url` 与 `urls` 互斥，在 normal 窗
 - `httpAuth`：为明确的 Server/Proxy 挑战范围设置凭证
 - `download`：标识下载，等待原生状态，保存可取得的原始字节
 
+这五类操作使用 `targetId` 指定页面，处理已观察到的事件时使用返回的 `ref`，调用时省略 `expectedUrl` 和 `expectedRevision`
+
 #### 处理对话框
 
 ```text
@@ -1285,12 +1336,15 @@ CDP 网络日志在响应体传输失败时保留 HTTP 状态，每个请求只�
 Extension 将目标页映射到原生 CookieStore，显式 store 与目标冲突时拒绝，不适用当前后端的范围字段返回错误；省略这些字段时沿用原 URL/domain 行为，`get`
 至少需要一个非空白 name、domain 或 url，存储上下文和其他条件只进一步限定这个读取范围，导出文件遵守相同校验
 
+CDP 没有默认页时，可指定 `targetId` 或 `browserContextId` 操作 Cookie
+按 `browserContextId` 删除时，该上下文需要有一个打开的页面；两个字段均省略时使用默认页
+
 URL 过滤在 target 与 browser context 作用域下同样遵守 Cookie 路径边界，Path 为 `/app` 的 Cookie 匹配
 `/app/info`，`/apple/info` 会将其排除
 
 `clear`
-必须指定 url 或 domain，name 仅进一步缩小范围，CDP 删除保留所选 Cookie 的完整 name、原始 domain、path、partition 与 browser
-context，省略 target 时在清除开始固定当前页的存储上下文，分区身份无法序列化时在删除前拒绝
+必须指定 url 或 domain，name 仅进一步缩小范围；CDP 删除保留所选 Cookie 的完整 name、原始 domain、path、partition 与 browser context
+省略 `targetId` 和 `browserContextId` 时，清除开始即固定默认页的存储上下文；分区身份无法序列化时，删除前返回错误
 
 CDP
 clear 的 count 统计紧邻删除前检查为存在、请求收到 ACK 后检查为消失的 Cookie 身份，`countSemantics="observed_present_then_absent"`
@@ -1308,6 +1362,29 @@ MCP 取消会停止排队的 Cookie 请求、连接等待及两个后端的后�
 迟到成功获得的 session 使用独立 1000
 ms 预算分离，清理失败时日志保留命令及 session 身份，归属记录保持到连接关闭，删除不重放，Extension
 RPC 在回包前取消时返回该 RPC 结果未知，Extension 在当前原生调用结算后停止剩余移除
+
+### devtools - 隔离的 Chrome 诊断
+
+用 `devtools` 在独立测试 Chrome 中使用 Chrome DevTools MCP 工具组，覆盖页面与输入操作、控制台与网络、CSS 规则、源码映射 logpoint、截图与录屏、堆快照、性能 Trace 与洞察、Lighthouse、解包扩展与 Service Worker 调试
+
+| Action  | 用法                                                                 |
+| ------- | -------------------------------------------------------------------- |
+| `list`  | 列出上游工具名和参数说明，有 `nextCursor` 时以 `cursor` 继续取下一页 |
+| `call`  | 传上游工具 `name` 和 `arguments`，返回原工具内容                     |
+| `close` | 关闭独立诊断浏览器及其连接                                           |
+
+```json
+{"action":"call","name":"list_pages","arguments":{}}
+```
+
+用 `list` 加 `name` 读取单个工具的参数，返回的 `workspace` 用于诊断文件，`artifacts` 用于生成的产物
+要读取指定测试目录中的文件，在 Server 环境中把 `MCP_CHROME_DEVTOOLS_WORKSPACE` 设为该目录的绝对路径，目录中只保留获准诊断的文件
+
+为录屏或堆快照指定输出文件时，使用 `workspace` 或 `artifacts` 内已存在的父目录；路径中有符号链接时，以解析后的父目录为准
+`close` 清理浏览器运行所用的临时文件，已生成的产物仍可读取
+Server 退出后，下次启动诊断会话时会回收超过 24 小时的默认产物；需长期保留的文件请放入工作目录使用可选依赖 `chrome-devtools-mcp` 1.16.0 和本机无头 Chrome，诊断浏览器使用独立的页面 ID、配置目录和登录状态
+该浏览器禁用 DevTools 窗口和评论功能，省略该可选依赖安装时，其余浏览器工具仍可使用
+已有 `browse` 或 `input` 受控页要上传时，在该页用 [Chrome 原生选文件](#chrome-原生选文件)
 
 ## 使用示例
 
@@ -1458,7 +1535,7 @@ wait(for="element", target={ text: "加载完成" }, state="visible")
           ▼
 ┌───────────────────┐
 │    MCP-Chrome     │
-│   (8 个工具)      │
+│   (9 个工具)      │
 │  ├─ core/         │  UnifiedSession, Locator, AutoWait
 │  ├─ cdp/          │  原生 CDP 客户端
 │  ├─ extension/    │  Extension 桥接（HTTP + WebSocket）
@@ -1497,7 +1574,7 @@ open 前失败记录为 debug，已识别 MCP Server 的认证或协议拒绝在
 mcp-chrome/
 ├── src/
 │   ├── index.ts              # MCP Server 入口
-│   ├── tools/                # 8 个 MCP 工具
+│   ├── tools/                # 9 个 MCP 工具
 │   │   ├── browse.ts
 │   │   ├── input.ts
 │   │   ├── extract.ts
@@ -1506,6 +1583,7 @@ mcp-chrome/
 │   │   ├── logs.ts
 │   │   ├── cookies.ts
 │   │   ├── evaluate.ts
+│   │   ├── devtools.ts
 │   │   └── schema.ts         # 公共 JSON Schema（Target oneOf）
 │   ├── core/                 # 核心抽象
 │   │   ├── unified-session.ts # 双模式会话（Extension + CDP）

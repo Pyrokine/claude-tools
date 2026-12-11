@@ -240,6 +240,25 @@ export function installDomHelpers(): void {
     }
     const accessibleName = (element: Element, includeHidden = false): string =>
         textAlternative(element, false, new Set(), false, includeHidden)
+    const nonContent = 'head, script, style, template, noscript'
+    const pageText = (element: Element): string => {
+        if (!element.querySelector(nonContent)) {
+            return element.textContent ?? ''
+        }
+        const parts: string[] = []
+        const pending = Array.from(element.childNodes).reverse()
+        while (pending.length) {
+            const node = pending.pop()!
+            if (node.nodeType === 3) {
+                parts.push(node.textContent ?? '')
+            } else if (node.nodeType === 1 && !(node as Element).matches(nonContent)) {
+                for (let index = node.childNodes.length - 1; index >= 0; --index) {
+                    pending.push(node.childNodes[index])
+                }
+            }
+        }
+        return parts.join('')
+    }
     const query = (options: DomQuery, root: Document | ShadowRoot | Element = document): Element[] => {
         if (options.xpath) {
             const owner = root.nodeType === 9 ? (root as Document) : root.ownerDocument!
@@ -289,7 +308,8 @@ export function installDomHelpers(): void {
             }
             return (
                 options.text == null ||
-                matchesText(element.textContent ?? '', options.text, options.exact ?? semantic?.exact ?? false)
+                (!element.closest(nonContent) &&
+                    matchesText(pageText(element), options.text, options.exact ?? semantic?.exact ?? false))
             )
         })
         if (

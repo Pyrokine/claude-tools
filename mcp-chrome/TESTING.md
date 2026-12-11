@@ -101,6 +101,16 @@ FAIL 时只需报 ID + 失败断言即可
 
 本地 Linux 和 Windows 隔离环境设置独立 `CHROME_PATH`，执行 `test/global-feedback.test.js` 的原生 CDP 用例；浏览器使用本次自建 profile 和 loopback 页面
 测试为 Chrome 启动单独预留 30 s，取得 `DevToolsActivePort` 后才执行页面和截图断言，各项行为检查继续使用原有期限
+
+Linux 启动路径回归使用同一候选的 stdio 入口，在仅开放回环网络的环境中执行：
+
+```bash
+CHROME_PATH=/absolute/path/to/chrome node --test test/browser-launch-native.test.js test/review-c31-cancellation.test.js
+```
+
+真实 Chrome 用例分别传入短路径、62 字节路径和含多字节字符的长路径作为 `TMPDIR`，调用 `browse launch` 后读取合成页，
+核对套接字所在路径、Chrome 实际退出、短路径私有目录的权限和清理；合成进程用例覆盖启动失败、启动后取消以及父进程先退出，验证原 `TMPDIR` 和 profile 保留
+
 自动入口完成后，继续按本清单执行 agent 驱动的 MCP 回归，并核对实际加载的 Server 与 Extension 构建身份
 
 无需连接真实浏览器的行为回归在独立候选目录中构建并执行：
@@ -118,7 +128,7 @@ npm run test:extension
 
 - `C30-01`
     - 条件与入口：将源码包解压到独立目录，干净安装、构建并启动实际 stdio 入口
-    - 验收：initialize 与 tools/list 成功，精确列出八个工具，Cookie 源码与其测试可加载
+    - 验收：initialize 与 tools/list 成功，列出原有八个工具和 `devtools`，Cookie 源码与其测试可加载；列出服务工具时不启动诊断浏览器
 
 - `C30-02`
     - 条件与入口：四种 CDP 导航已由生产等待器确认完成，驱动第一次状态读取发生超时、目标消失或预算耗尽
@@ -166,9 +176,9 @@ npm run test:extension
     - 验收：元素错误提示与页面隐藏区分；文本只取渲染文字和可见非密码值，actual 包含命中文字且有界
 
 - `C31-01`
-    - 条件与入口：同名 Cookie 的不同 path、原始 host-only/domain、partition 与 BrowserContext；枚举后消失、空 ACK 和不可序列化分区
-    - 验收：删除使用精确身份并保留其他集合；CDP
-      count 仅统计删除前存在且 ACK 后检查为消失的身份，acknowledged 与 alreadyAbsent 分别计数；不可精确表达的分区在删除前拒绝
+    - 条件与入口：同名 Cookie 的不同 path、原始 host-only/domain、partition 与 BrowserContext；枚举后消失、空 ACK 和不可序列化分区；关闭 CDP 默认页后分别指定 `targetId` 和 `browserContextId`
+    - 验收：删除使用精确身份并保留其他集合；CDP `count` 仅统计删除前存在且 ACK 后检查为消失的身份，`acknowledged` 与 `alreadyAbsent` 分别计数；不可精确表达的分区在删除前拒绝
+    - CDP 无默认页时，两种显式范围均可执行 `set`、`get`、`delete` 和 `clear`，其他上下文的同名 Cookie 保持；省略范围返回 `SESSION_NOT_FOUND`
 
 - `C31-02`
     - 条件与入口：Challenge 只读窗口查询、移动与按下后取消；launch 两次 HTTP、端口复用、spawn 前与握手阶段取消
@@ -376,8 +386,7 @@ npm run test:extension
 - `C31F7-03`
     - 条件与入口：自然 200 ms 总预算，仅保持已成功完成的第一份 page_snapshot
       ACK，evaluate/input 用户动作零派发；迟到 ACK、真正 unknown、completed 和队列控制
-    - 验收：顶层 false/not_started/context，pageContext.contextPhase=before，原 RPC
-      unknown 保留在 error 详情，原 Error 对象和类型保持，后继动作不重放
+    - 验收：顶层 false/not_started/context，`pageContext.contextPhase=before`；Extension 保留 `readRpc` 的 `page_snapshot`、`responseReceived=false` 与读取错误，CDP 保留原 RPC 的 unknown；原 Error 对象和类型保持，后继动作不重放
 
 - `C31F7-04`
     - 条件与入口：foreignObject 自身 overflow:auto，以及 hidden+contain/none，两轴正负；普通 SVG、foreignObject 内 HTML 盒控制
@@ -410,8 +419,7 @@ npm run test:extension
 - `C31F8-03`
     - 条件与入口：初始 before 快照成功后，保持已成功完成的第二份条件快照 ACK，自然 300
       ms 总预算到期；evaluate 使用真实 expectedUrl，input 使用真实 expectedRevision；Extension／CDP、复用 Error 与迟到 ACK 控制
-    - 验收：主脚本／输入零派发，顶层 false/not_started/precondition，pageContext.contextPhase=precondition，原 Error 身份及辅助 RPC
-      unknown 保留；真实动作 unknown、completed 后元信息失败和后继请求保持原语义
+    - 验收：主脚本／输入零派发，顶层 false/not_started/precondition，`pageContext.contextPhase=precondition`；Extension 保留 `page_snapshot` 无应答的读取错误，CDP 保留原 RPC 的 unknown；原 Error 身份、真实动作 unknown、completed 后元信息失败和后继请求保持原语义
 
 - `C31F8-BG`
     - 条件与入口：自有后台主文档／iframe，precise／stealth 的 mousemove 与 down-up，另有独立原生参照；后台滚动回调的限制见附录 A
@@ -729,12 +737,14 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 
 验收标准：
 
-- server smoke 必须通过 SDK stdio transport 完成 initialize 和 tools/list，并精确返回
-  `browse`、`input`、`extract`、`wait`、`cookies`、`logs`、`evaluate`、`manage` 八个工具
+- Server smoke 通过 SDK stdio transport 完成 `initialize` 和 `tools/list`，精确返回
+  `browse`、`input`、`extract`、`wait`、`cookies`、`logs`、`evaluate`、`manage` 和 `devtools`，列出工具时保持诊断浏览器未启动
 - `F032`：默认页被外部关闭后，完整 tabs 与 topology 入口均清除失效默认 ID，不选择其他页；`targetIds` 和 `managedOnly`
   过滤子集保留仍存在的默认页
 - `F038`：在 depth 边界读取嵌套 span 的确认、取消按钮，名称完整；ARIA/label 优先级、隐藏内容及 password 值保护保持有效
-- `F041`：extract 的页面准备、frame、目标等待、read_page 和上下文元信息共用总预算，已派发超时保留 unknown 且不重放，零预算不派发读取
+- `F041`：extract 的页面准备、frame、目标等待、`read_page` 和上下文元信息共用总预算，零预算不派发读取；Extension 的
+  `read_page` 无回执超时返回 `TIMEOUT`、`actionStatus=failed`、`readRpc.responseReceived=false`，定位错误已标记为
+  `actionStatus=unknown` 时保留该状态，两种情况均不重复派发
 - `F072`：在隔离编辑器中确认默认 precise 换行派发 Enter；controlled 完整替换和 editorInsert 选区插入不派发
   Enter，末尾空选区用于追加，业务页面的提交与草稿须单独验收
 - `F074`：dispatch_input 的空结果或缺少布尔 success 返回结构化 unknown，单次派发不重放；合法 null/void 辅助读取及 CH-13 的
@@ -833,7 +843,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 ### 请求、身份与资源反例
 
 - `CH-03/04`：通过注册的 input/evaluate/wait callback 传入 SDK
-  signal，覆盖预取消、排队取消、异步 attach/权限校验期间取消；释放原队列后页面计数器保持不变，输入后续事件不执行，本次按下的修饰键释放，正常请求仍可执行
+  signal，覆盖预取消、排队取消、异步 attach/权限校验期间取消；释放原队列后页面计数器保持不变，输入后续事件不执行，本次按下的修饰键释放，正常请求仍可执行。取消理由以 `Error:` 开头时，未派发的 `evaluate` 仍返回
+  `actionExecuted=false`、`actionStatus="not_started"` 和 `retryable=false`
 - `CH-05/10/17`：发送一次副作用后断连，结果为 unknown、retryable=false、执行次数为 1；裸 return 在派发前包装，运行时主动抛出的同名
   SyntaxError 不重放；最终回执在
   deadline 前完成、本地恢复跨过期限时仍为 completed，真正迟到回执仍为 unknown
@@ -851,8 +862,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
     - 使用普通页面 Fetch 和外部 Script，分别在独立 idle 等待前和等待期间发起请求；请求仍在传输时，对同一 `targetId` 调用 `logs` 的
       `view: "summary", clear: true`，清除对应的旧记录。独立释放 HTTP 响应后，等待经过静默期才成功，原 `ref` 恰好返回一条终态；超时、取消和断连清理等待器
     - 空 `loaderId` 标识 Worker 请求，其缺失终态不阻止页面静默；普通页面 Script 仍参与等待，判定保持网络静默合同
-- `CH-11/18`：展开 length=3、仅索引 0 有值的数组和自有 **proto**
-  数据键，分别保留尾部空槽与自有键；超预算 length 拒绝；定位、双采样、滚动和异常路径的句柄在最后消费者之后释放
+- `CH-11/18`：展开 length=3、仅下标 0 有值且含名为 `01` 的普通属性的数组，保留尾部空槽；对象保留自有 `__proto__`
+  数据键。数组长度超过节点上限时返回 `EVALUATE_RESULT_TOO_LARGE`、`exceeded=nodes`；定位、双采样、滚动和异常路径的句柄在最后消费者之后释放
 - `CH-12/13`：连续读取四批各 1000 条 fallback console，后台只保留最近 1000 条、sequence 递增，clear 后为空；controlled
   contenteditable 替换完整文本并派发 input/change，input/textarea/select 的 value 行为保持原样
 - `CH-14`：手动暂停后 keepalive 与普通 Worker 恢复均保持断开，Connect 恢复；完整 Extension
@@ -1335,9 +1346,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - 前置：自有无凭证页面、全新输出文件、独立计数器；不要重复失败脚本
 - 操作：分别用表达式和 `args=[]` 返回 `{ fixture: '字😀'.repeat(400000), count: ++fixtureCounter }`，显式指定 `output`
 - 断言：文件 JSON 和自有数据完全一致，UTF-8 字节数正确、私有权限有效，MCP 响应只返回路径与状态，不内联大对象，每次调用计数器只增加一次
-- 对照：新计数器、不指定 `output` 的 Extension precise 主 frame 调用返回
-  `EVALUATE_RESULT_TOO_LARGE`，当前字符上限为 1000000；显式文件输出超过 16
-  Mi 字符预算时拒绝，上限为 16777216，深度 8、节点 2000 与循环对象拒绝保留
+- 对照：Extension precise 主 frame 内联输出上限为 1000000 字符、深度 8、节点 2000，文件输出上限为 16777216 字符、深度 64、节点 100000
+  超限返回 `EVALUATE_RESULT_TOO_LARGE`，两条路径均拒绝循环对象
 - 断言：拒绝后
   `actionExecuted=true`、`actionStatus=completed`、`failureStage=output`、`retryable=false`，已有文件不变，无自动重放
 - 回归：现有 finding-regressions 覆盖协议 fallback 的参数传播及远端对象释放；CDP、stealth 和 iframe 的既有文件输出分别验证，不用
@@ -1425,10 +1435,9 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 
 ### evaluate-non-serializable-01-dom-node
 
-- 操作：`evaluate { script: "document.body" }`
-- 断言：返回 `isError=true`，`error.code === "NON_SERIALIZABLE_EVALUATE_RESULT"`，`error.suggestion` 含 `outerHTML` 或
-  `textContent`，并返回 `actionExecuted === true`、`actionStatus === "completed"`、`failureStage === "output"`、
-  `retryable === false`
+- 操作：分别通过 Extension 和 CDP 在主文档及 iframe 返回 `document.body`，再用带 `args` 的脚本读取普通对象
+- 断言：DOM 结果返回 `isError=true`、`error.code === "NON_SERIALIZABLE_EVALUATE_RESULT"`，建议读取 `outerHTML` 或 `textContent`；动作保持 `actionExecuted=true`、`actionStatus="completed"`、`failureStage="output"`、`retryable=false`
+- CDP 对照：脚本执行一次；普通对象保留原字段和值；在原生会话释放返回值对应的对象组
 - 载体：test-page
 
 ---
@@ -1774,7 +1783,10 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 
 这些正例使用 0.1 节要求的独立测试浏览器，自有测试页为 active 且可渲染；按原断言核对事件、按键和点击计数，缺少独立环境时记录具体前置条件并标为 SKIP
 
-后台对照继续必跑：precise 坐标、非左键、多击、mousedown 与 mousemove 返回 `NATIVE_INPUT_UNAVAILABLE`、`actionExecuted=false`、`actionStatus=not_started`、`eventsExecuted=0`、`retryable=false`，业务计数不变；普通元素左键单击、force 与 stealth 分别按既有合同验收，见 capability-click-01 与 C31F8-BG
+Extension 的后台对照继续必跑：precise 坐标、非左键、多击、mousedown 与 mousemove 返回
+`NATIVE_INPUT_UNAVAILABLE`、`actionExecuted=false`、`actionStatus=not_started`、`eventsExecuted=0`、`retryable=false`，业务计数不变；普通元素左键单击、force 与 stealth 分别按既有合同验收，见 capability-click-01 与 C31F8-BG
+
+CDP 的后台坐标输入按原生命令回执验收；命令已派发且 Chrome 在期限内未回复时，断言 `CDP_ERROR`、`actionExecuted="unknown"`、`actionStatus="unknown"`、`retryable=false`，并独立读取测试页计数
 
 ### 5.1 click / mousedown / mouseup
 
@@ -2340,7 +2352,7 @@ bundle 身份，确认响应中的实际 backend
 
 - 前置：准备接近 50 MiB 预算的合成文件，以及总大小恰好达到 50 MiB 和超过预算的列表
 - 操作：Extension 和 CDP 各自通过真实公开入口上传预算内文件，并提交至本机接收端；另执行两个超限列表
-- 断言：预算内完整字节可接收，超限在修改控件前失败，保留原选择；读取中增长至预算的文件同样在赋值前拒绝
+- 断言：预算内完整字节可接收；超限返回 `UPLOAD_TOO_LARGE`、`actionExecuted=false`、`retryable=false`，控件保留原选择，提示 Chrome 可读时通过同一连接原生选文件；读取中增长至预算的文件同样在赋值前拒绝
 - 计量：记录真实传输耗时和大小；协议 mock 结果不替代浏览器大载荷验收
 
 ### input-upload-08-cancel-timeout
@@ -2356,6 +2368,8 @@ bundle 身份，确认响应中的实际 backend
 - 前置：测试夹具使读取暂停，已定位原文件控件
 - 操作：读取期间导航或替换原控件，再恢复读取；分别覆盖同号 refId 的新文档和同 selector 的新元素
 - 断言：原目标失效时明确失败，新文档或新元素保持不变；请求临时引用一次消费并按 deadline 清理，CDP 远程对象释放
+- CDP 在赋值前确认原上下文或对象失效时，返回 `UPLOAD_FAILED`、`actionStatus="not_started"`、`retryable=false`
+  对照 `change` 监听器导致 iframe 消失、页面同文案异常或派发后失去回执，返回 `UPLOAD_RESULT_UNKNOWN`；用独立计数器确认赋值次数，两类请求均不重放
 
 ### input-upload-10-verification-unknown
 
@@ -2369,6 +2383,13 @@ bundle 身份，确认响应中的实际 backend
 - 前置：只用本任务合成页演示 read grant，另准备可统计本地读取次数的测试夹具
 - 操作：仅授予读取权限后执行 upload，再按明确授权 adopt 同一测试页并重试
 - 断言：只读页在本地文件读取前拒绝，读取计数和页面赋值计数均为零；adopt 后正常上传，权限检查沿现有受控页机制执行
+
+### input-upload-12-native
+
+- 前置：构建 Server 并安装 Extension 构建依赖，执行 `node test/upload-native.mjs /path/to/chrome`，测试启动独立 Chrome 与回环接收页，生成超过 50 MiB 的合成文件及包含 iframe 和隐藏文件控件的页面
+- 操作：在对应受控页通过 `input` 指定 `uploadMethod: "native"` 和 Chrome 主机绝对路径；验证 `postCondition`，随后用 `files: []` 清空选择
+- 断言：接收端取得完整文件字节，非空选取的 `input`、`change` 事件来自 Chrome，当前 backend 不变；已有权限、页面条件及 frame 文档条件继续生效，清空操作只作用于指定控件
+- 失败对照：无原生支持时检查 `UPLOAD_NATIVE_UNAVAILABLE` 和 `not_started`；派发后未获回执时检查 `unknown`、`retryable=false`，核对回环收件与动作次数，确认工具未转为中转或重放
 
 ---
 
@@ -2795,6 +2816,17 @@ bundle 身份，确认响应中的实际 backend
 
 ---
 
+### 7.1 devtools 隔离 Chrome 验收
+
+前置：使用独立测试 Chrome、可丢弃的诊断配置目录和自有 loopback 页面，准备合成解包扩展、待上传文件和可写的测试目录，执行时保留日常 Extension 与 CDP 的现有状态
+
+- `devtools-list-01`：通过实际 `devtools` 的 `list` 逐页读取，比较当前支持的上游工具名、参数和分页行为；再使用一个返回的工具执行 `call`，核对成功及上游 `isError`、文本或图片内容的保留
+- `devtools-browser-01`：在隔离浏览器新建本机页面，操作导航、定位、输入、上传、弹窗、视口和设备模拟；读取 DOM、控制台、网络、CSS、源码 logpoint 和截图。用回环收件和页面状态验证效果，日常工具仍只能看到自己的浏览器
+- `devtools-extension-01`：安装、列出、重载和卸载隔离测试扩展，触发其默认操作，通过返回的 Service Worker ID 执行脚本并读取日志，确认这些操作只影响本次独立 Chrome
+- `devtools-artifact-01`：执行 Lighthouse、性能 Trace 和洞察、堆快照和录屏的采集和结束流程；使用授权测试路径，分别检查报告、Trace、快照和视频文件的打开或解析结果；显式输出的父目录须已存在，真实父目录在授权范围内
+- `devtools-lifecycle-01`：显式关闭后原诊断页面失效；再次调用只创建新的诊断浏览器。检查超时、取消和服务退出时原连接及工作结果，确认同一未知写入不被自动派发第二次，日常浏览器和已有产物保持不变；Linux 检查短套接字目录已清理，同时仍能读取默认产物
+- Windows 的目录只读检查在 stdio 初始化完成后、首次 `devtools list` 前记录合成 HOME，比较诊断关闭后的目录内容
+
 ## 8. wait
 
 计时用例在同一调用进程内用单调时钟记录 MCP 请求发送与响应接收时间；保留实际测量值和传输开销，参数回显不作为耗时证据，两个手工工具调用之间的间隔不计入工具执行时间
@@ -2887,6 +2919,7 @@ bundle 身份，确认响应中的实际 backend
       再点一次；两种文案分别验证，不只修改原 input 的 value，无关或隐藏 button 不作为验证控件
     - test-page 假按钮走页面点击；真实 Cloudflare iframe 只在已聚焦窗口的活动受控 tab 上用系统鼠标
     - 系统鼠标沿路径移动、悬停后再按下抬起；widget 点击 compact Turnstile 卡片左侧 checkbox
+    - Linux 的远指针原生对照覆盖靠近屏幕左缘的目标，保持各阶段一次 trusted 点击及业务一次执行；定向回归分别覆盖左缘、上缘和左上角产生的负路径坐标，坐标值完整传给 xdotool
     - 宿主 wrapper 比卡片宽时也只点左侧卡片；Linux 使用当前 X11 活动窗口原点加窗口边距，并校验窗口标题
     - Linux 不使用 Chrome `screenX`，也不把 `outerHeight - innerHeight` 当作顶栏高度
     - Extension inspect 走 isolated world，检查前卸掉 debugger；点击前再次卸掉 debugger 并读取视口
@@ -3023,8 +3056,11 @@ bundle 身份，确认响应中的实际 backend
 
 ### err-invalid-tabId-01
 
-- 操作：`evaluate { script:"1+1", tabId:"99999999" }`
-- 断言：返回 `TARGET_NOT_FOUND`，`actionExecuted=false`、`retryable=false`，消息标明目标页面不存在；控制页计数不变
+- 前置：在两个自有测试页将 `globalThis.invalidScopeCount` 初始化为 0，确认 `99999999` 不在页面列表中
+- 操作：`evaluate { script:"++globalThis.invalidScopeCount", tabId:"99999999" }`
+- Extension：返回 `TARGET_NOT_FOUND`，`error.context` 保留目标 ID 和 Chrome 的缺页错误
+- 直连 CDP：返回 `CDP_ERROR`，保留 `Target.getTargetInfo` 的原生错误 `-32602`，消息标明目标页面不存在
+- 两种后端均返回 `actionExecuted=false`、`retryable=false`，独立读取两个测试页的计数均为 0
 
 ### err-evaluate-throw-01
 
@@ -3150,7 +3186,7 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 
 - `capability-click-01`
     - 操作：监听 pointerdown、mousedown、mouseup、click，在 precise 默认左键、stealth 和 force 下点击
-    - 验收结果：活动且可渲染的页使用原生输入；后台默认元素单击使用合成事件并返回 warnings；后台坐标或其他原生动作在派发前拒绝；stealth／force 保留明确的合成语义和遮挡处理
+    - 验收结果：活动且可渲染的页使用原生输入；后台默认元素单击使用合成事件并返回 warnings；Extension 的后台坐标和其他不支持的原生动作在派发前拒绝，CDP 按第 5 节核对原生回执；stealth／force 保留合成事件和遮挡处理
 
 - `capability-name-01`
     - 操作：多个 aria-labelledby 引用、隐藏标签、Shadow 内重名 ID、6000 层 span 和隐藏文件控件 label
@@ -3223,8 +3259,8 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 
 - `ch-input-01`: 对 `#edit-number` 执行 replace，确认不调用 selection API，返回 `requestedValue`、`actualValue`，并派发
   `input` 与 `change`
-- `ch-input-02`: 对 `#edit-date` 执行 select，确认返回 `UNSUPPORTED_SELECTION` 及 tag、input type、current
-  value、requested find、推荐模式
+- `ch-input-02`: 确认 `#edit-date` 在视口内后执行 select，返回 `UNSUPPORTED_SELECTION` 并保留控件标签、`inputType` 和推荐模式；
+  `currentValue` 和 `requestedFind` 按失败响应的规则脱敏，独立读取控件确认原值未改
 - `ch-postcondition-01`: 已完成动作后的 false selector 返回 `actionStatus=completed`、`verificationStatus=not_matched`、
   `failureStage=verification`
 - `ch-postcondition-02`: 两种 backend 的原生 frame/context/debugger 不可用返回
@@ -3233,16 +3269,14 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
   文案时仍返回
   `error`，同步 throw 与异步 reject 都验证；已完成动作保留 `actionStatus=completed` 和
   `failureStage=verification`，独立读取业务计数为 1，不重放主动作
-- `ch-timeout-01`: 在自有页初始化 started/completed 计数，通过两种 backend 的 `manage cdp Runtime.evaluate`
-  设置 1 ms 协议 timeout，脚本先增加 started，再执行有界计算并增加 completed；独立读取实际计数，原生
-  `Execution was terminated`（含实际 CDP 方法前缀）返回
-  `actionExecuted=true`、`actionStatus=unknown`、`retryable=false`，保留原错误码且不重放；两种 backend 的 evaluate
-  分别使用有界执行超时，记录真实原生终止、
-  `Runtime` 脚本命令的 `Internal error` 或执行中 RPC timeout；这些结果未知的错误均不可直接重试，不把 RPC
-  timeout 改称原生终止。脚本派发前超时保留 `actionExecuted=false` 和原错误的重试标志；排队阶段到期返回
-  `actionStatus=failed`、`failureStage=queue`、`retryable=false`，脚本计数为零。页面主动抛出的同名异常仍为动作失败；本地注册
-  callback 回归须用 CDPClient 实际消息转换覆盖
-  `Runtime.evaluate`、`Runtime.callFunctionOn`、`Runtime.runScript`，同时保留普通参数错误和非脚本命令的负例
+- `ch-timeout-01`: 在自有页初始化 started/completed 计数，通过两种后端的 `manage cdp Runtime.evaluate`
+  设置 1 ms 协议超时，分别验证脚本在首条计数语句前终止，以及在增加 started 后、增加 completed 前终止，独立读取两种计数；
+  两种原生 `Execution was terminated` 回执均保留方法和协议错误码，返回 `actionExecuted=unknown`、`actionStatus=unknown`、
+  `retryable=false`，命令不重放；两种后端的 `evaluate` 使用有界执行超时，分别记录实际收到的原生终止、`Runtime` 命令的
+  `Internal error` 或执行中 RPC 超时，结果未知时返回 `retryable=false`；脚本派发前超时保留 `actionExecuted=false`
+  和原错误的重试标志；排队阶段到期返回 `actionStatus=failed`、`failureStage=queue`、`retryable=false`，脚本计数为零；
+  页面主动抛出的同文案异常仍为动作失败；CDPClient 回包转换覆盖 `Runtime.evaluate`、`Runtime.callFunctionOn`、
+  `Runtime.runScript`，另测普通参数错误和非脚本命令
 - `ch-target-01`: 两种 backend 的 input、extract、wait 定位失败返回 locator、targetType、nth、currentUrl、tabId、managed、frame、
   matchCount、最多 10 个候选和 lastLocatorState；15 个匹配元素、`nth=30`、`timeout=500ms`
   返回真实 `matchCount=15`，不把候选上限或 nth 越界当作总匹配数；CDP input/extract 保留 `ELEMENT_NOT_FOUND`
@@ -3251,6 +3285,11 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
   managed 为 null，诊断失败有
   diagnosticError，不覆盖主错误或探测恢复后的默认页；受控时间覆盖两种 backend 在轮询条件检查与请求有效性检查之间到达 deadline，保留已取得的匹配数、nth、frame 和候选摘要，期限后不新增读取；提前预算错误与取消保留原错误，并恢复原目标；沿用
   `ch-password-01` 的完整响应脱敏断言
+  普通 `extract` 省略 `timeout`，在两种后端验证 15 个匹配元素时 `nth=30` 返回 `ELEMENT_NOT_FOUND` 和总匹配数；
+  文本、HTML、属性和计算样式无匹配时返回相同错误，Extension 的 `frameHtml` 同样覆盖，并检查诊断中的 frame
+  单独验证已匹配的空文本返回 `""`、缺失属性返回 `null`，以及诊断读取失败时保留定位错误
+  Extension 只读授权页的诊断使用 `find`，验证 `managed=false`、可取得的匹配数和零任意脚本派发；显式等待读取均完成但未找到目标时返回
+  `TARGET_TIMEOUT`，最后一次读取 RPC 本身超时时保留 `TIMEOUT`，用 `readRpc.responseReceived` 区分是否收到失败回执
 - `ch-port-01`: 无 server 时 Extension 的聚合扫描摘要与重连消息均为 debug，不为每个候选端口输出 warning/error
 - `ch-port-02`: 已识别 MCP
   server 的 token/proof 不匹配或认证协议不完整时，输出一条限量 warning；同一摘要自动重连时不重复，拒绝消失后再出现须重新告警；显式
@@ -3260,17 +3299,16 @@ Extension 原生用例要求可加载测试 Extension 的浏览器；条件不�
 - `ch-pause-restore-01`：在同一 Worker 中使暂停状态首次读取失败，再恢复存储，分别通过 CONNECT、GET_STATUS
   和既有自动连接入口重试；受控页权限恢复失败时继续拒绝连接，恢复成功后再连
 - `ch-pause-restore-02`：阻塞旧暂停读取后执行 DISCONNECT，另使暂停状态写入失败；断开立即停止本地连接，写入失败明确返回错误，迟到读取不能覆盖新选择，不增加用户点击步骤
-- `ch-cdp-01`: 在自有页禁用 Debugger 域，再调用 `Debugger.getScriptSource`，返回 `CDP_ERROR` 与
-  `domain_not_enabled`；显式启用后使用无效 scriptId，返回
-  `resource_not_found`，保留 method、targetId、原生 message 及可用的 code，两次调用均失败且不自动重试
-- `ch-cdp-02`: 在 Extension 模式请求浏览器级命令及不存在的方法，保留能力拒绝、`Not allowed` 权限拒绝和
-  `method_not_found`；资源查询中的 not found 不升级为整个域不支持；未知原生异常保持错误，不伪装为成功
-- `ch-cdp-03`: 通过 `manage cdp Runtime.evaluate` 设置
-  `returnByValue=true`，脚本增加自有计数后返回自引用对象，验证 Chrome 实际产生的原生序列化拒绝；注册 callback 和 Extension
-  边界反例分别覆盖
-  `Object couldn't be returned by value` 与 `Object reference chain is too long`，错误保留
-  `CDP_ERROR`、`actionExecuted=true`、`actionStatus=unknown`、`retryable=false`，独立读取计数只增加一次；iframe
-  precise 使用相同断言，`readOnly` 策略也不重放序列化失败
+- `ch-cdp-01`: 在自有页禁用 Debugger 域后调用 `Debugger.getScriptSource`，再启用该域并查询无效 scriptId，两次调用均返回
+  `CDP_ERROR`，保留 method、targetId、原生消息及可用的协议错误码，且不自动重试；Extension 分别返回 `domain_not_enabled`
+  和 `resource_not_found`，直连 CDP 检查各自的原生消息
+- `ch-cdp-02`: 在 Extension 模式请求浏览器级命令及不存在的方法，按实际收到的原生拒绝分别检查能力限制、`Not allowed` 权限拒绝和
+  `method_not_found`；Chrome 将某个浏览器级命令报告为方法不存在时，保留 `method_not_found`，另用受控协议验证浏览器级能力拒绝；
+  资源查询失败保留资源错误，未知原生异常继续报告错误
+- `ch-cdp-03`: 在两种后端通过 `manage cdp Runtime.evaluate` 设置 `returnByValue=true`，脚本增加自有计数后返回自引用对象，
+  验证 Chrome 原生序列化拒绝；CDPClient 回包和 Extension 单测分别覆盖 `Object couldn't be returned by value` 和
+  `Object reference chain is too long`，保留 `CDP_ERROR`、协议错误码（Chrome 提供时）、`actionExecuted=true`、
+  `actionStatus=unknown`、`retryable=false`，独立回读计数只增加一次；iframe precise 使用相同断言，`readOnly` 策略也不重放
 - `ch-cdp-04`: 页面脚本主动抛出的文本匹配原生序列化、关闭 tab 或调试错误的文案，仍是脚本异常并保留
   `retryable=false`；原生页面快照及权限检查遇到实际关闭目标时返回失败和 warning，其他查询错误保持原身份
 - `ch-frame-01`: iframe 导航销毁 context 后，默认 `staleContextRetry=never` 不重放有副作用脚本；显式 `readOnly`
@@ -3598,8 +3636,8 @@ profile 的原生用例
 ### 文本、诊断与新页观测定向用例
 
 - `F445`
-    - 操作：分别省略预算、指定 maxChars/offset、指定 output、读取末尾空窗口
-    - 断言：默认内容完整；窗口和文件内容一致；nextOffset 可继续，末尾为 null
+    - 操作：分别省略预算、指定 `maxChars`／`offset`、指定 `output`、读取末尾空窗口；用包含 emoji 的文本覆盖分页边界和字符中间的偏移
+    - 断言：默认内容完整；内联窗口与 UTF-8 文件内容一致；按 `nextOffset` 续读可还原全文，末尾为 null；首字符需要两单元但请求预算为 1 时返回可增大预算的错误
 
 - `F078`
     - 操作：设置合成 UA，再传空字符串

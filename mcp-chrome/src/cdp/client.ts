@@ -456,6 +456,12 @@ export class CDPClient extends EventEmitter {
                                 'No frame with given id found|Inspected target navigated or closed|' +
                                 String.raw`Session with given id not found)\.?$`
                         ).test(message.error.message)
+                    const resultNotSerializable =
+                        message.error.code === -32000 &&
+                        /^Runtime\.(?:evaluate|callFunctionOn|runScript)$/.test(callback.method) &&
+                        /^(?:Object couldn't be returned by value|Object reference chain is too long)\.?$/.test(
+                            message.error.message
+                        )
                     callback.reject(
                         new CDPError(`${callback.method}: ${message.error.message}`, {
                             method: callback.method,
@@ -464,6 +470,9 @@ export class CDPClient extends EventEmitter {
                             nativeCode: message.error.code,
                             ...([-32601, -32602].includes(message.error.code ?? 0)
                                 ? { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+                                : {}),
+                            ...(resultNotSerializable
+                                ? { actionExecuted: true, actionStatus: 'unknown', retryable: false }
                                 : {}),
                         })
                     )

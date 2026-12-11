@@ -563,6 +563,27 @@ test('HTTP and WebSocket URLs use the same display policy in error and console t
     }
 });
 
+test('network capture documents its page condition limits and rejects them before observation', async (t) => {
+    const registerTool = t.mock.fn();
+    registerManageTool({ registerTool });
+    const [name, { inputSchema }, handle] = registerTool.mock.calls[0].arguments;
+    assert.equal(name, 'manage');
+    assert.match(inputSchema.shape.action.description, /networkCapture.*expectedUrl.*expectedRevision/u);
+    const capture = { action: 'networkCapture', targetId: 'page', capture: { op: 'start' } };
+    /** @type {ReturnType<typeof import('../src/core/index.ts').getUnifiedSession>} */
+    const unified = getUnifiedSession();
+    const observe = t.mock.method(unified, 'browserEvents', async () => ({ success: true }));
+    for (const condition of [{ expectedUrl: 'https://example.test/owned' }, { expectedRevision: 'revision' }]) {
+        const response = await handle(inputSchema.parse({ ...capture, ...condition }));
+        assert.equal(response.isError, true);
+        assert.equal(JSON.parse(response.content[0].text).error.code, 'INVALID_ARGUMENT');
+    }
+    assert.equal(observe.mock.callCount(), 0);
+    const response = await handle(inputSchema.parse(capture));
+    assert.equal(JSON.parse(response.content[0].text).success, true);
+    assert.equal(observe.mock.callCount(), 1);
+});
+
 test('network summary retains pre-redaction lengths and keeps explicit bodies separate', async (t) => {
     const url = `wss://fixture-user:fixture-pass@example.test/${'a'.repeat(2200)}?ticket=sample-value&name=keep`;
     const displayUrl = `wss://[REDACTED]@example.test/${'a'.repeat(2200)}?ticket=[REDACTED]&name=keep`;

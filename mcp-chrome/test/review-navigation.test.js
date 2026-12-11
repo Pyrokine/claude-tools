@@ -7,6 +7,9 @@ import { formatErrorResponse } from '../dist/core/errors.js';
 import { ExtensionBridge } from '../dist/extension/bridge.js';
 import { registerBrowseTool } from '../dist/tools/browse.js';
 import { registerCookiesTool } from '../dist/tools/cookies.js';
+import { registerExtractTool } from '../dist/tools/extract.js';
+import { registerLogsTool } from '../dist/tools/logs.js';
+import { registerManageTool } from '../dist/tools/manage.js';
 import { resolveChallenge } from '../dist/tools/challenge.js';
 
 function patch(object, values) {
@@ -158,6 +161,15 @@ async function fixture(mode, run) {
                 case 'tabs_get':
                     data = tab;
                     break;
+                case 'browser_events':
+                    if (message.params.command.view === 'requestBody') {
+                        bridge.httpServer.handleMessage(
+                            JSON.stringify({ id: message.id, success: false, error: state.requestBodyError })
+                        );
+                        return;
+                    }
+                    data = { ref: message.params.command.ref, payload: { encoding: 'utf8', data: 'Owned response' } };
+                    break;
                 case 'navigate':
                 case 'reload':
                     state.completed = true;
@@ -220,6 +232,96 @@ const mutations = (requests) =>
             ['navigate', 'reload'].includes(action)
     );
 const detail = (error) => JSON.parse(formatErrorResponse(error).content[0].text).error;
+
+for (const mode of ['extension', 'cdp']) {
+    for (const method of ['Page.captureScreenshot', 'DOM.setFileInputFiles']) {
+        test(`manage CDP ${mode}: lost ${method} acknowledgement stays unknown without replay`, async () => {
+            await fixture(mode, async ({ unified, bridge, client, requests, state }) => {
+                const manage = registered(registerManageTool);
+                state.hold = mode === 'extension' ? 'debugger_send' : method;
+                const pending = unified.withTabLock(
+                    () =>
+                        manage({
+                            action: 'cdp',
+                            targetId: '101',
+                            cdpMethod: method,
+                            ...(method === 'DOM.setFileInputFiles'
+                                ? { cdpParams: { files: ['/fixture/example.txt'], objectId: 'local-control' } }
+                                : {}),
+                        }),
+                    Date.now() + 300
+                );
+                const { response, body } = await pending;
+                assert.equal(response.isError, true);
+                assert.match(body.error.message, /timeout|超时/);
+                for (const receipt of [body, body.error.context]) {
+                    assert.equal(receipt.actionExecuted, 'unknown');
+                    assert.equal(receipt.actionStatus, 'unknown');
+                    assert.equal(receipt.retryable, false);
+                }
+                assert.match(body.error.suggestion, /勿自动重放/);
+                const nativeCalls = () => requests.filter((call) => (call.method ?? call.params?.method) === method);
+                const [call] = nativeCalls();
+                assert.equal(nativeCalls().length, 1);
+                if (mode === 'extension') {
+                    assert.ok(requests.some(({ type, id }) => type === 'cancel' && id === call.id));
+                    bridge.httpServer.handleMessage(JSON.stringify({ id: call.id, success: true, data: {} }));
+                    assert.equal(bridge.httpServer.messageHandlers.size, 0);
+                } else {
+                    client.handleMessage(JSON.stringify({ id: call.id, result: {} }));
+                    assert.equal(client.callbacks.size, 0);
+                }
+                assert.equal(nativeCalls().length, 1);
+            });
+        });
+    }
+}
+
+test('extract reports that the before snapshot never replied and makes no later browser reads', async () => {
+    await fixture('extension', async ({ bridge, requests, state }) => {
+        state.hold = 'page_snapshot';
+        const extract = registered(registerExtractTool);
+        const { response, body } = await extract({ type: 'text', targetId: '101', timeout: 150 });
+        assert.equal(response.isError, true);
+        assert.equal(body.error.code, 'TIMEOUT');
+        assert.equal(body.error.context.actionExecuted, false);
+        assert.equal(body.error.context.actionStatus, 'failed');
+        assert.deepEqual(body.error.context.readRpc, { action: 'page_snapshot', responseReceived: false });
+        assert.equal(body.pageContext.contextPhase, 'before');
+        assert.deepEqual(
+            requests.map(({ action, type }) => action ?? type),
+            ['page_snapshot', 'cancel']
+        );
+        assert.equal(bridge.httpServer.messageHandlers.size, 0);
+    });
+});
+
+test('logs labels the Extension native missing-body error without suppressing unrelated read errors', async () => {
+    await fixture('extension', async ({ requests, state }) => {
+        const logs = registered(registerLogsTool);
+        const ref = 'be:extension:101:owner:request:1:generation';
+        state.requestBodyError = JSON.stringify({ code: -32000, message: 'No resource with given id was found' });
+        const unavailable = await logs({ type: 'network', view: 'requestBody', ref });
+        assert.equal(unavailable.response.isError, true);
+        assert.equal(unavailable.body.error.code, 'NETWORK_BODY_UNAVAILABLE');
+        assert.equal(unavailable.body.error.context.view, 'requestBody');
+        const response = await logs({ type: 'network', view: 'responseBody', ref });
+        assert.equal(response.body.view, 'responseBody');
+        assert.equal(response.body.payload.data, 'Owned response');
+        state.requestBodyError = 'Browser event ref expired, evicted, or belongs to another owner/page/session';
+        const expired = await logs({ type: 'network', view: 'requestBody', ref });
+        assert.equal(expired.response.isError, true);
+        assert.equal(expired.body.error.message, state.requestBodyError);
+        assert.deepEqual(
+            requests.map(({ action, params }) => [action, params.command.view]),
+            [
+                ['browser_events', 'requestBody'],
+                ['browser_events', 'responseBody'],
+                ['browser_events', 'requestBody'],
+            ]
+        );
+    });
+});
 
 for (const [action, invoke] of Object.entries(navigation)) {
     for (const failure of ['missing', 'timeout', 'budget']) {

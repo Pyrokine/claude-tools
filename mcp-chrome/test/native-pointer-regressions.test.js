@@ -14,7 +14,7 @@ test('native pointer recalibration samples real motion before its single press',
         execFile: async (_file, args) => {
             commands.push([...args]);
             if (args[0] === 'mousemove') {
-                pointer = { x: Number(args[1]), y: Number(args[2]) };
+                pointer = { x: Number(args.at(-2)), y: Number(args.at(-1)) };
             }
             if (args[0] === 'mousemove_relative') {
                 pointer.x += Number(args[2]);
@@ -58,4 +58,36 @@ test('missing trustworthy native pointer sample dispatches no press', async () =
         /trusted sample unavailable/
     );
     assert.equal(commands.filter((args) => args[0] === 'mousedown').length, 0);
+});
+
+test('native pointer preserves signed path coordinates near screen edges', async (t) => {
+    for (const target of [
+        { x: 60, y: 383 },
+        { x: 200, y: 10 },
+        { x: 5, y: 6 },
+    ]) {
+        await t.test(`${target.x},${target.y}`, async () => {
+            const commands = [];
+            await osLeftClick(target.x, target.y, {
+                platform: 'linux',
+                from: { x: 1200, y: 900 },
+                sleep: async () => {},
+                execFile: async (file, args) => {
+                    assert.equal(file, 'xdotool');
+                    commands.push([...args]);
+                    if (args[0] === 'mousemove') {
+                        assert.equal(args[1], '--');
+                    }
+                    return { stdout: '', stderr: '' };
+                },
+            });
+            const moves = commands.filter(([command]) => command === 'mousemove');
+            assert.deepEqual(moves[0], ['mousemove', '--', String(target.x - 72), String(target.y - 36)]);
+            assert.deepEqual(moves.at(-1), ['mousemove', '--', String(target.x), String(target.y)]);
+            assert.deepEqual(
+                commands.filter(([command]) => command === 'click'),
+                [['click', '--delay', '80', '1']]
+            );
+        });
+    }
 });

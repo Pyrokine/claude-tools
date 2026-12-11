@@ -412,6 +412,7 @@ export class NavigationHandler {
         assertNavigationActive(context, actionExecuted)
         remainingNavigationTimeout(deadline, actionExecuted)
         if (waitUntil === 'networkidle') {
+            // noinspection ES6MissingAwait -- waitForOperation 按当前期限等待传入的 Promise
             await this.waitForOperation(
                 this.enableNetworkObservation?.(tabId, {
                     ...context,
@@ -479,6 +480,10 @@ export class NavigationHandler {
                 chrome.webNavigation.onCompleted.removeListener(onCompleted)
                 chrome.webNavigation.onHistoryStateUpdated.removeListener(onSameDocumentNavigation)
                 chrome.webNavigation.onReferenceFragmentUpdated.removeListener(onSameDocumentNavigation)
+                if (normalizedSameDocumentUrl !== undefined) {
+                    chrome.webNavigation.onBeforeNavigate?.removeListener(onBeforeNavigate)
+                    chrome.webNavigation.onErrorOccurred?.removeListener(onErrorOccurred)
+                }
                 context?.signal?.removeEventListener('abort', onAbort)
             }
             const done = () => {
@@ -560,6 +565,59 @@ export class NavigationHandler {
                     done()
                 }
             }
+            let navigationStartedAt: number | undefined
+            const onBeforeNavigate = (details: chrome.webNavigation.WebNavigationBaseCallbackDetails) => {
+                if (actionStarted && details.tabId === tabId && details.frameId === 0) {
+                    navigationStartedAt =
+                        normalizeNavigationUrl(details.url) === normalizedSameDocumentUrl
+                            ? details.timeStamp
+                            : undefined
+                }
+            }
+            const onErrorOccurred = (details: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => {
+                const startedAt = navigationStartedAt
+                if (
+                    startedAt === undefined ||
+                    details.timeStamp < startedAt ||
+                    details.tabId !== tabId ||
+                    details.frameId !== 0 ||
+                    details.error === 'net::ERR_ABORTED'
+                ) {
+                    return
+                }
+                // 重定向后的错误 URL 可以不同，使用当前主文档身份对应原生错误事件
+                void chrome.webNavigation.getFrame({ tabId, frameId: 0 }).then(
+                    (frame) => {
+                        if (
+                            startedAt !== navigationStartedAt ||
+                            !frame?.errorOccurred ||
+                            frame.documentId !== details.documentId
+                        ) {
+                            return
+                        }
+                        fail(
+                            new ExpectedOperationError(
+                                JSON.stringify({
+                                    error: {
+                                        code: 'NAVIGATION_ERROR',
+                                        message: `Chrome 导航失败: ${details.error}`,
+                                        suggestion: '请检查网络和目标地址，回读当前页面状态后决定是否重新导航',
+                                        context: {
+                                            url: details.url,
+                                            errorText: details.error,
+                                            actionExecuted: true,
+                                            actionStatus: 'failed',
+                                            failureStage: 'load',
+                                            retryable: false,
+                                        },
+                                    },
+                                })
+                            )
+                        )
+                    },
+                    (error) => console.warn('[MCP] 确认导航错误文档失败:', error)
+                )
+            }
             const onSameDocumentNavigation = (details: {
                 tabId: number
                 frameId: number
@@ -593,6 +651,10 @@ export class NavigationHandler {
             chrome.webNavigation.onCompleted.addListener(onCompleted)
             chrome.webNavigation.onHistoryStateUpdated.addListener(onSameDocumentNavigation)
             chrome.webNavigation.onReferenceFragmentUpdated.addListener(onSameDocumentNavigation)
+            if (normalizedSameDocumentUrl !== undefined) {
+                chrome.webNavigation.onBeforeNavigate?.addListener(onBeforeNavigate)
+                chrome.webNavigation.onErrorOccurred?.addListener(onErrorOccurred)
+            }
             context?.signal?.addEventListener('abort', onAbort, { once: true })
             if (context?.signal?.aborted) {
                 onAbort()
@@ -670,7 +732,7 @@ export class NavigationHandler {
                                 if (
                                     history.length <= 1 ||
                                     (navigation?.entries?.().length === history.length &&
-                                        navigation[step === 'back' ? 'canGoBack' : 'canGoForward'] === false)
+                                        !navigation[step === 'back' ? 'canGoBack' : 'canGoForward'])
                                 ) {
                                     return false
                                 }

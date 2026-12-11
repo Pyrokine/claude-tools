@@ -1621,7 +1621,11 @@ export function installActionabilityHelpers(): void {
 
         const style = window.getComputedStyle(element)
         const rect = element.getBoundingClientRect()
-        const clickPoint = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+        const left = Math.max(0, rect.x)
+        const top = Math.max(0, rect.y)
+        const right = Math.min(window.innerWidth, rect.x + rect.width)
+        const bottom = Math.min(window.innerHeight, rect.y + rect.height)
+        const clickPoint = { x: (left + right) / 2, y: (top + bottom) / 2 }
         const failure = (
             reason: NonNullable<ActionabilityResult['reason']>,
             extra: Partial<ActionabilityResult> = {}
@@ -1661,13 +1665,14 @@ export function installActionabilityHelpers(): void {
         if (style.pointerEvents === 'none') {
             return failure('pointer-events-none')
         }
-        const vw = window.innerWidth
-        const vh = window.innerHeight
-        if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) {
+        if (left > right || top > bottom || clickPoint.x >= window.innerWidth || clickPoint.y >= window.innerHeight) {
             return failure('not-in-viewport')
         }
         const hitEl = globalThis.__mcpDomHelpers!.deepElementFromPoint(clickPoint.x, clickPoint.y)
-        if (hitEl && !globalThis.__mcpDomHelpers!.containsComposed(element, hitEl)) {
+        if (!hitEl) {
+            return failure('not-in-viewport')
+        }
+        if (!globalThis.__mcpDomHelpers!.containsComposed(element, hitEl)) {
             return failure('covered', {
                 coveringElement: describeElement(hitEl),
                 coveringRect: plainRect(hitEl.getBoundingClientRect()),
@@ -1745,10 +1750,10 @@ export function performActionableClick(
         }
     }
 
-    function dispatchClickSequence(el: HTMLElement): void {
+    function dispatchClickSequence(el: HTMLElement, point?: { x: number; y: number }): void {
         const rect = el.getBoundingClientRect()
-        const cx = Math.round(rect.x + rect.width / 2)
-        const cy = Math.round(rect.y + rect.height / 2)
+        const cx = point?.x ?? Math.round(rect.x + rect.width / 2)
+        const cy = point?.y ?? Math.round(rect.y + rect.height / 2)
         const opts = {
             bubbles: true,
             composed: true,
@@ -1819,7 +1824,7 @@ export function performActionableClick(
 
     const el = element as HTMLElement
     el.focus()
-    dispatchClickSequence(el)
+    dispatchClickSequence(el, result.clickPoint)
 
     return { success: true }
 }

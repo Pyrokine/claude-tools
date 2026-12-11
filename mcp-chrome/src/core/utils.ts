@@ -4,18 +4,22 @@ import { chmod, lstat, mkdir, open, opendir, readFile, realpath, rename, rm } fr
 import { tmpdir } from 'os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path'
 import { promisify } from 'util'
-import { formatErrorResponse, setErrorSource, StructuredToolError, TimeoutError } from './errors.js'
+import { formatErrorResponse, StructuredToolError, TimeoutError } from './errors.js'
 
-function navigationBudgetExpired(): TimeoutError {
-    const error = new TimeoutError('navigation timeout: request budget exhausted')
-    Object.assign(error.context, { actionExecuted: 'unknown', actionStatus: 'unknown', retryable: false })
-    return setErrorSource(error, 'budget')
+type BudgetKind = 'navigation' | 'read'
+
+function navigationBudgetExpired(kind: BudgetKind): TimeoutError {
+    return new TimeoutError(`${kind} timeout: request budget exhausted`, {
+        actionExecuted: kind === 'read' ? false : 'unknown',
+        actionStatus: kind === 'read' ? 'failed' : 'unknown',
+        retryable: false,
+    })
 }
 
-export function remainingNavigationTimeout(deadline: number): number {
+export function remainingNavigationTimeout(deadline: number, kind: BudgetKind = 'navigation'): number {
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
-        throw navigationBudgetExpired()
+        throw navigationBudgetExpired(kind)
     }
     return remaining
 }
@@ -23,20 +27,21 @@ export function remainingNavigationTimeout(deadline: number): number {
 export async function withNavigationBudget<T>(
     operation: () => Promise<T>,
     deadline?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    kind: BudgetKind = 'navigation'
 ): Promise<T> {
     signal?.throwIfAborted()
     if (deadline === undefined && signal === undefined) {
         return operation()
     }
-    const remaining = deadline === undefined ? undefined : remainingNavigationTimeout(deadline)
+    const remaining = deadline === undefined ? undefined : remainingNavigationTimeout(deadline, kind)
     let timer: ReturnType<typeof setTimeout> | undefined
     let onAbort: (() => void) | undefined
     try {
         const result = await Promise.race([
             new Promise<never>((_resolve, reject) => {
                 if (remaining !== undefined) {
-                    timer = setTimeout(() => reject(navigationBudgetExpired()), remaining)
+                    timer = setTimeout(() => reject(navigationBudgetExpired(kind)), remaining)
                 }
                 onAbort = () => reject(signal?.reason ?? new Error('Request cancelled'))
                 signal?.addEventListener('abort', onAbort, { once: true })
@@ -48,7 +53,7 @@ export async function withNavigationBudget<T>(
         ])
         signal?.throwIfAborted()
         if (deadline !== undefined) {
-            remainingNavigationTimeout(deadline)
+            remainingNavigationTimeout(deadline, kind)
         }
         return result
     } finally {
@@ -606,6 +611,7 @@ export async function writePrivateFiles(
             return write()
         }
         const root = roots[index]!
+        // noinspection ES6MissingAwait -- 登记后续写入前需要保留队列中的 Promise
         const previous = writeLocks.get(root) ?? Promise.resolve()
         const next = previous.catch(() => undefined).then(() => lock(index + 1))
         writeLocks.set(root, next)

@@ -45,6 +45,7 @@ async function update(
     assertActive?: () => void,
     waitForRead: WaitForRead = waitWithoutDeadline
 ): Promise<void> {
+    // noinspection ES6MissingAwait -- 前一次更新同时用于顺序执行和等待更新结束
     const previous = locks.get(instanceId) ?? Promise.resolve()
     const next = waitForRead(previous).then(() => {
         assertActive?.()

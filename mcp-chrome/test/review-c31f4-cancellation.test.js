@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client } from '@modelcontextprotocol/sdk/client';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { getUnifiedSession } from '../dist/core/index.js';
 import { ExtensionBridge } from '../dist/extension/bridge.js';
@@ -72,7 +74,9 @@ async function enterGate(blocked, record) {
 
 async function fixture(run, { managed = true, grant = false } = {}) {
     const unified = getUnifiedSession();
-    const directory = await fs.mkdtemp(join(process.cwd(), '.c31f4-'));
+    const outputRoot = join(process.cwd(), 'test-output');
+    await fs.mkdir(outputRoot, { recursive: true });
+    const directory = await fs.mkdtemp(join(outputRoot, 'c31f4-'));
     const previousChrome = globalThis.chrome;
     const previousWebSocket = globalThis.WebSocket;
     const values = { local: {}, session: {} };

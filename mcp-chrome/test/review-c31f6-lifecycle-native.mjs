@@ -9,8 +9,10 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { finished } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Client } from '@modelcontextprotocol/sdk/client'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { CDPClient } from '../dist/cdp/client.js'
 import { getSession, getUnifiedSession } from '../dist/core/index.js'
@@ -192,7 +194,7 @@ async function check(name, run) {
             timersRemaining: [...timerOwners.values()].filter((owner) => owner === record).length,
             abortListeners: getEventListeners(record.signal, 'abort').length,
         }))
-        if (/^input\/(cancel-|cleanup-)/.test(name)) {
+        if (/^input\/(?:cancel-|cleanup-)/.test(name)) {
             try {
                 assert.ok(entry.requestResources.some((resource) => resource.timersCreated > 0))
                 for (const resource of entry.requestResources) {
@@ -326,7 +328,11 @@ try {
     observerSession = (
         await observer.send('Target.attachToTarget', { targetId: session.currentTargetId, flatten: true })
     ).sessionId
-    await until(async () => await read('document.readyState === "complete"'))
+    await until(
+        async () =>
+            await read(`location.href === ${JSON.stringify(url)} && document.readyState === 'complete' &&
+        document.querySelector('#ready') !== null && Array.isArray(globalThis.events) && globalThis.held instanceof Set`)
+    )
     server = new McpServer({ name: 'c31f6-lifecycle', version: '1.0.0' })
     const register = server.registerTool.bind(server)
     server.registerTool = (name, config, handler) =>

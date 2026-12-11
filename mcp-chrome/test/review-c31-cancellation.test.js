@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import childProcess from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -274,7 +275,7 @@ test(
                             return { stdout: '_GTK_FRAME_EXTENTS:  not found.\n', stderr: '' };
                         }
                         if (args[0] === 'mousemove') {
-                            pointer = { x: Number(args[1]), y: Number(args[2]) };
+                            pointer = { x: Number(args.at(-2)), y: Number(args.at(-1)) };
                         }
                         if (args[0] === 'mousemove_relative') {
                             pointer.x += Number(args[2]);
@@ -366,7 +367,7 @@ test(
                                     return { stdout: '_GTK_FRAME_EXTENTS:  not found.\n', stderr: '' };
                                 }
                                 if (args[0] === 'mousemove') {
-                                    pointer = { x: Number(args[1]), y: Number(args[2]) };
+                                    pointer = { x: Number(args.at(-2)), y: Number(args.at(-1)) };
                                 }
                                 if (args[0] === 'mousemove_relative') {
                                     pointer.x += Number(args[2]);
@@ -531,7 +532,7 @@ test('C31-02A cancelled coordinate read and movement waits have no later native 
             },
         })
     );
-    assert.deepEqual(calls, [['mousemove', '1', '2']]);
+    assert.deepEqual(calls, [['mousemove', '--', '1', '2']]);
 });
 
 for (const platform of ['linux', 'darwin', 'win32']) {
@@ -574,7 +575,7 @@ test('C31-02A normal native path clicks once and focus/permission rejection rema
         },
     });
     assert.deepEqual(calls, [
-        ['mousemove', '12', '34'],
+        ['mousemove', '--', '12', '34'],
         ['click', '--delay', '80', '1'],
     ]);
     await assert.rejects(
@@ -815,12 +816,13 @@ test('C31-02B cancellation immediately before startup prevents launcher dispatch
     });
 });
 
-async function markerFixture(run) {
+async function markerFixture(run, longTempOnLinux = false) {
     const root = await mkdtemp(join(tmpdir(), 'mcp-chrome-c31-'));
     const executable = join(root, 'marker-browser');
     const marker = join(root, 'started');
     const profile = join(root, 'profile');
-    const writeMarker = async (endpointLine = '') => {
+    const inheritedTemp = longTempOnLinux && process.platform === 'linux' ? join(root, '路'.repeat(32)) : undefined;
+    const writeMarker = async (endpointLine = '', exitCode = undefined) => {
         await writeFile(
             executable,
             '#!' +
@@ -828,17 +830,24 @@ async function markerFixture(run) {
                 "\nimport('node:fs').then(({appendFileSync}) => " +
                 '{ appendFileSync(' +
                 `${JSON.stringify(marker)}` +
-                ", String(process.pid)+'\\n'); " +
+                ", JSON.stringify({ pid: process.pid, temp: process.env.TMPDIR }) + '\\n'); " +
                 (endpointLine
                     ? 'process.stderr.write(' + `${JSON.stringify(`DevTools listening on ${endpointLine}\n`)}` + ');'
                     : '') +
-                ' setInterval(() => {}, 1000); });\n'
+                (exitCode === undefined ? ' setInterval(() => {}, 1000);' : ` process.exit(${exitCode});`) +
+                ' });\n'
         );
         await chmod(executable, 0o700);
     };
+    let restoreTemp;
     try {
-        return await run({ root, executable, marker, profile, writeMarker });
+        if (inheritedTemp) {
+            await mkdir(inheritedTemp);
+            restoreTemp = patch(process.env, { TMPDIR: inheritedTemp });
+        }
+        return await run({ root, executable, marker, profile, writeMarker, inheritedTemp });
     } finally {
+        restoreTemp?.();
         await rm(root, { recursive: true, force: true });
     }
 }
@@ -861,10 +870,10 @@ test('C31-02B launcher rejects pre-cancelled requests before creating a profile 
 });
 
 test(
-    'C31-02B cancellation after spawn terminates only the marker process and removes startup listeners',
+    'C31-02B cancellation after spawn stops the marker process and preserves the inherited TMPDIR',
     posixOnly,
     async () => {
-        await markerFixture(async ({ executable, profile, marker, writeMarker }) => {
+        await markerFixture(async ({ executable, profile, marker, writeMarker, inheritedTemp }) => {
             await writeMarker();
             const abort = new AbortController();
             const launcher = new BrowserLauncher();
@@ -876,16 +885,20 @@ test(
             const child = launcher.process;
             const exited = once(child, 'exit');
             try {
+                let started;
                 for (let attempt = 0; ; ++attempt) {
                     try {
-                        await readFile(marker);
-                        break;
+                        started = await readFile(marker, 'utf8');
+                        if (started.endsWith('\n')) {
+                            break;
+                        }
                     } catch (error) {
-                        if (error.code !== 'ENOENT' || attempt > 100) {
+                        if (error.code !== 'ENOENT') {
                             throw error;
                         }
-                        await delay(5);
                     }
+                    assert.ok(attempt <= 100, 'Marker process did not report startup');
+                    await delay(5);
                 }
                 abort.abort(new Error('cancelled endpoint wait'));
                 await rejected;
@@ -893,11 +906,106 @@ test(
                 assert.equal(launcher.process, null);
                 assert.equal(child.listenerCount('error'), 0);
                 assert.equal(child.stderr.listenerCount('data'), 0);
-                assert.equal((await readFile(marker, { encoding: 'utf8' })).trim().split('\n').length, 1);
+                assert.equal((await readFile(marker, 'utf8')).trim().split('\n').length, 1);
+                if (inheritedTemp) {
+                    const { temp } = JSON.parse(started);
+                    assert.match(temp, /^\/tmp\/mcp-cdp-/);
+                    await assert.rejects(access(temp), { code: 'ENOENT' });
+                    assert.equal(process.env.TMPDIR, inheritedTemp);
+                    await access(inheritedTemp);
+                }
             } finally {
                 launcher.close();
             }
-        });
+        }, true);
+    }
+);
+
+test(
+    'Linux browser startup failure preserves the inherited TMPDIR and profile',
+    { skip: process.platform !== 'linux' },
+    async () => {
+        await markerFixture(async ({ executable, profile, marker, writeMarker, inheritedTemp }) => {
+            await writeMarker('', 25);
+            const launcher = new BrowserLauncher();
+            try {
+                await assert.rejects(
+                    launcher.launch({ executablePath: executable, userDataDir: profile }),
+                    /代码: 25\b/
+                );
+                const { temp } = JSON.parse(await readFile(marker, 'utf8'));
+                assert.match(temp, /^\/tmp\/mcp-cdp-/);
+                await assert.rejects(access(temp), { code: 'ENOENT' });
+                assert.equal(process.env.TMPDIR, inheritedTemp);
+                await access(inheritedTemp);
+                await access(profile);
+            } finally {
+                launcher.close();
+            }
+        }, true);
+    }
+);
+
+test(
+    'Linux private TMPDIR survives the launcher until Chrome exits',
+    { skip: process.platform !== 'linux' },
+    async () => {
+        await markerFixture(async ({ root, executable, profile, marker, inheritedTemp }) => {
+            const release = join(root, 'release');
+            await writeFile(
+                executable,
+                `#!${process.execPath}
+const { existsSync, writeFileSync } = require('node:fs');
+const release = ${JSON.stringify(release)};
+const timer = setTimeout(() => process.exit(2), 8000);
+process.on('SIGTERM', () => {
+    setInterval(() => {
+        if (existsSync(release)) {
+            clearTimeout(timer);
+            process.exit(0);
+        }
+    }, 20);
+});
+writeFileSync(${JSON.stringify(marker)}, process.env.TMPDIR);
+process.stderr.write('DevTools listening on ws://127.0.0.1:9222/devtools/browser/fixture\\n');
+`,
+                { mode: 0o700 }
+            );
+            const parent = childProcess.spawn(
+                process.execPath,
+                [
+                    '--input-type=module',
+                    '-e',
+                    `import { BrowserLauncher } from ${JSON.stringify(new URL('../dist/cdp/launcher.js', import.meta.url).href)};
+const launcher = new BrowserLauncher();
+await launcher.launch({ executablePath: process.argv[1], userDataDir: process.argv[2], timeout: 4000 });
+launcher.close();
+process.exit(0);`,
+                    executable,
+                    profile,
+                ],
+                { stdio: 'ignore' }
+            );
+            let temp;
+            try {
+                const [code] = await once(parent, 'exit');
+                assert.equal(code, 0);
+                temp = await readFile(marker, 'utf8');
+                assert.match(temp, /^\/tmp\/mcp-cdp-/);
+                await access(temp);
+            } finally {
+                await writeFile(release, '');
+                if (temp) {
+                    const deadline = Date.now() + 4000;
+                    while (existsSync(temp)) {
+                        assert.ok(Date.now() < deadline, `Chrome temp directory was not removed: ${temp}`);
+                        await delay(20);
+                    }
+                }
+            }
+            await access(inheritedTemp);
+            await access(profile);
+        }, true);
     }
 );
 

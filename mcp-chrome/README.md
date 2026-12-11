@@ -6,13 +6,14 @@ Chrome browser automation MCP Server with dual-mode architecture: **Extension mo
 existing browser, **CDP mode** (fallback) launches a dedicated instance.
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20.19-green.svg)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%2B-green.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ## Features
 
 - **Dual Mode**: Extension mode shares your login sessions; CDP mode for headless/isolated scenarios
-- **8 Unified Tools**: Action-based design covering browse, input, extract, wait, evaluate, manage, cookies, logs
+- **Browser automation**: Eight action-based tools for browsing, input, extraction, waits, scripts, management, cookies, and logs
+- **DevTools**: The Chrome DevTools MCP tool set runs in a separate browser through the `devtools` tool
 - **Multi-Page Targeting**: `targetId` selects a page in either backend without changing browser focus; `tabId` remains
   an alias
 - **Frames and Shadow DOM**: `frame` selects a child frame or a nested selector/index path in either backend; CSS, text
@@ -41,7 +42,7 @@ manual Connect click.
 
 ## Installation
 
-Requires Node.js 20.19 or newer.
+Supports Node.js 22 (22.22.2 or newer), 24 (24.15.0 or newer), and 26 or newer.
 
 ### npm
 
@@ -123,6 +124,10 @@ See [Connection status and recovery](#connection-status-and-recovery) for build 
 
 CDP mode launches or connects to a dedicated Chrome instance. Used when the Extension is not installed, or for
 headless/isolated scenarios.
+
+On Linux, `browse(action="launch")` uses the inherited `TMPDIR` when it fits Chrome's startup socket path. For longer paths,
+the new Chrome process uses a short, private temporary directory that is removed when Chrome exits, even if the server closes
+first. The server's `TMPDIR` and the selected Chrome profile stay unchanged.
 
 ```bash
 # Start Chrome with remote debugging
@@ -211,7 +216,9 @@ existing high-index element cannot satisfy `hidden` or `detached` merely because
 
 Page tools accept `targetId` in either backend; the older `tabId` alias is still accepted. If both are supplied, they
 must match. An explicit target changes only the operation scope and restores the previous default afterward.
-`browse.close` and `manage.closePage` require an explicit ID. Page responses, including action failures, include
+`browse.close` and `manage.closePage` require an explicit ID. In Extension mode, the close response follows Chrome's
+confirmation even if page metadata is still being cleared. An authorized close can also proceed while browser event
+cleanup is pending; confirmed page removal ends its native observation. Page responses, including action failures, include
 `pageContext` with the effective target and its source (`explicit`, `default`, `created`, `reused`, or `unconfirmed`),
 before/after URL and revision, default target before/after, and Chrome's active target when Extension reports it.
 `unconfirmed` means a page-creation action failed without returning a created target ID. CDP reports browser activity as
@@ -268,7 +275,8 @@ Input and evaluate share one budget across queueing, page selection, preparation
 Cancellation or budget settlement stops queued scripts, remaining events and later context or diagnostic reads. Keys
 newly held by that request are released with a separate bounded cleanup budget. Confirmed final events retain
 `actionStatus="completed"` if later response handling exceeds the deadline; dispatched actions without confirmation
-retain `unknown` and `retryable=false`. Read the current page before deciding on another action.
+retain `unknown` and `retryable=false`. Read the current page before deciding on another action. When `evaluate` is
+cancelled in the queue, its reply reports `actionExecuted=false`, `actionStatus="not_started"` and `retryable=false`.
 
 Coordinate input waits for synchronous scroll cascades, including open Shadow roots created during preparation, then
 reads the current frame-local rectangle. Unrelated requestAnimationFrame scrolling does not keep a stable target
@@ -334,12 +342,15 @@ If an iframe cannot read that URL under the browser's same-origin policy, the gu
 
 ### Native failures and diagnostics
 
-Native browser script termination, `Internal error`, `Object couldn't be returned by value`, and
-`Object reference chain is too long` responses from CDP `Runtime` script commands preserve the original error code.
-evaluate and `manage cdp` return `actionExecuted=true`, `actionStatus="unknown"`, and `retryable=false` without
-replaying the command. evaluate also returns `retryable=false` when an in-flight RPC timeout or stale execution context
-leaves the result unknown; failures before dispatch use their reported `retryable` field. Page-thrown exceptions with
-the same text remain non-retryable action failures.
+When Chrome rejects serialization of a `Runtime` script result (`Object couldn't be returned by value` or
+`Object reference chain is too long`), `evaluate` and `manage cdp` preserve the original error code and report
+`actionExecuted=true`. `manage cdp` reports `actionExecuted="unknown"` when a native script termination or `Internal error`
+leaves execution unconfirmed. These receipts keep the original error code and report `actionStatus="unknown"` and
+`retryable=false`. Read the page's actual state before deciding what to do next.
+
+`evaluate` also reports `retryable=false` when native termination, an in-flight RPC timeout, or a stale execution context
+leaves the result unknown. For failures before dispatch, use the reported `retryable` field. Page-thrown exceptions with
+matching text remain non-retryable action failures.
 
 Recognized Extension CDP rejections return `CDP_ERROR` with the method, target, native message and available protocol
 code. The context distinguishes a disabled Debugger domain, stale script ID, browser-level command restriction, missing
@@ -352,7 +363,7 @@ The Extension logs known refusals for restricted-page diagnostics, closed dialog
 conflicting Cookie partitions, and removed frames as warnings. Each call keeps its original failed response. Page-script
 exceptions and unknown failures stay at error level.
 
-## Available Tools (8 Tools)
+## Available Tools (9 Tools)
 
 ### browse - Browser Management & Navigation
 
@@ -516,12 +527,11 @@ path does not attach a debugger for network-idle tracking.
 
 ### Access challenges
 
-An incomplete read-only inspection keeps `challengeState="unverified"`. Ordinary titles and headers still wait for the
-visible-content check, with read-only retries within the original request deadline. Expiry without challenge evidence
-returns `TIMEOUT`, `verificationStatus="unavailable"` and `autoRetry=false`; an unknown native inspection
-acknowledgement remains unknown in `verificationActionExecuted` and `verificationActionStatus`. An observed challenge
-retains `CHALLENGE_TIMEOUT` and its observed kind. A completed navigation or script keeps `actionStatus="completed"`
-when inspection expires. Read-only retries never replay the original action.
+An incomplete read-only inspection keeps `challengeState="unverified"` until the page shows evidence of a challenge.
+If reading the header, title, or document fails with `TIMEOUT` or `READ_INTERRUPTED`, the response reports
+`verificationStatus="unavailable"` and `autoRetry=false`. `error.context.readRpc`, when present, identifies the read
+and says whether Extension replied. The action stays `not_started` if it was never sent, or `completed` if it already
+finished. A challenge that remains pending until the wait expires returns `CHALLENGE_TIMEOUT` with its observed kind.
 
 After `open`, `back`, `forward`, `refresh`, `input`, and `evaluate`, MCP Chrome waits for a Cloudflare JS Challenge or
 Turnstile checkbox. When Extension mode is active, navigation starts without debugger logging. While a Challenge title
@@ -605,8 +615,10 @@ Event sequence model supporting arbitrary combinations:
 On background Extension and CDP tabs, a default unmodified click with the left mouse button on an element uses checked
 synthetic events and returns a `warnings` entry with `isTrusted=false`, without selecting the tab. On a rendered active
 tab, precise mode uses native input. Humanized clicks retain their mouse movement. Background Extension coordinate
-clicks, movement, or modified/multiple clicks require explicit `manage(action="inputMode",inputMode="stealth")`;
-mouse-button cleanup remains available. If an Extension synthetic input stops on a confirmed URL mismatch,
+clicks and modified or multiple clicks require explicit `manage(action="inputMode",inputMode="stealth")`;
+mouse-button cleanup remains available. An Extension `mousemove` event can set `inputMode:"stealth"` for that event
+without changing the session setting. For an element click, a temporary cover is checked again within the available
+input budget; the click is sent only when the target passes the check. If an Extension synthetic input stops on a confirmed URL mismatch,
 `mismatchedConditions` includes `url`. If the URL cannot be read, input stops and the response omits that field.
 
 Special-case parameters:
@@ -808,16 +820,43 @@ input keeps its diagnostics, and password protection ends with the current input
 
 #### Upload local files
 
-Prefer mcp-chrome for browsing, page interaction, and file uploads. Uploads reuse the current page and Extension/CDP
-connection. Use Chrome DevTools for browser or extension diagnostics and specific tasks that mcp-chrome does not cover.
+Use the existing Extension or CDP connection to the controlled page. If Chrome can read the authorized files, select
+files natively first. When native selection is unavailable, use the MCP Server transfer if it can read the files and
+their total size fits the transfer budget. If an upload attempt has an unknown outcome, check the page and site status
+before choosing another way to send the files.
 
-Select a file at its original path, including files in Downloads, through the `input` tool's `upload` event:
+##### Native file selection
+
+On the controlled page, call `input` with `uploadMethod: "native"` and absolute paths that Chrome can read:
 
 ```json
 {
   "events": [
     {
       "type": "upload",
+      "uploadMethod": "native",
+      "target": { "css": "input[type=file]" },
+      "files": ["/path/to/review.zip"]
+    }
+  ]
+}
+```
+
+Pass one path for a single-file input, multiple paths for a `multiple` input, or `files: []` to clear the selection.
+Chrome reads native selections directly, outside the Server's Base64 transfer budget. Check the site's attachment or
+upload status after selection. The site sets its own size and type limits and may require a separate submission.
+
+##### Transfer files through the MCP Server
+
+If native selection is unavailable and no selection was made, use `uploadMethod: "relay"` with the file's original path.
+Omitting `uploadMethod` also uses relay for compatibility.
+
+```json
+{
+  "events": [
+    {
+      "type": "upload",
+      "uploadMethod": "relay",
       "target": { "css": "input[type=file]" },
       "files": ["./review.zip"]
     }
@@ -826,9 +865,9 @@ Select a file at its original path, including files in Downloads, through the `i
 ```
 
 `files` is required. Paths refer to readable regular files on the MCP Server machine. Relative paths use the Server's
-working directory; absolute paths and `~/` paths are supported. The Server transfers file bytes, so the browser may run
-on another machine. The selected files' combined size must be below 50 MiB; a total at or above that limit fails before
-changing the file input.
+working directory; absolute paths and `~/` paths are supported. The Server transfers file bytes as Base64, so Chrome can
+run on another machine. At a combined size of 50 MiB or more, `input` returns `UPLOAD_TOO_LARGE` before changing the
+file input.
 
 Use multiple paths for an input with the `multiple` attribute. Use `files:[]` to clear it:
 
@@ -836,21 +875,28 @@ Use multiple paths for an input with the `multiple` attribute. Use `files:[]` to
 {"events":[{"type":"upload","target":{"css":"#attachments"},"files":[]}]}
 ```
 
-The target must be an `input[type=file]`. Hidden file inputs work without clicking or opening a system file chooser.
-Existing element locators and `target.nth` select the input; `frame` selects a child or nested iframe in either backend.
-Uploads use the current Extension or CDP connection and the selected input mode. Default precise mode supports strict
-CSP pages; stealth keeps the page's CSP restrictions. Extension upload requires managed-page access, checked before any
-local file read.
+Target an `input[type=file]` or its label. Hidden inputs work without opening a file chooser. Use `target.nth` to select
+among matches and `frame` for an iframe. Both methods use the existing browser connection and require managed-page
+access in Extension mode. The relay method uses the selected input mode: precise mode supports strict CSP pages,
+and stealth mode follows the page's CSP.
 
-The result summarizes the selected file names, sizes, MIME types, and dispatched events. The input receives `input`
-followed by `change`, using synthetic events. Sites requiring trusted events need site-specific verification. A page
-that clears the input in its `change` handler still receives the file selection; the result describes the assignment
-before those handlers run.
+Relay reports file names, sizes, and MIME types at assignment and sends synthetic `input` and `change` events. Native
+upload reads back the control after selecting or clearing files. `selectionStatus: "observed"` includes the file list,
+which is empty after a confirmed clear. If the page replaces the control, changes the selection, or leaves before
+readback, the action remains complete with `selectionStatus: "unavailable"`. Check the control or the site's attachment
+status before retrying.
 
 Use `postCondition` for the site's attachment-ready or upload-complete state, and submit separately when the site
 requires it. A failed post-condition preserves the completed input action. File reads, transfer, and assignment share
-the input timeout and cancellation. A failure before assignment leaves the selection unchanged. An unconfirmed
-assignment returns `actionStatus="unknown"` and `retryable=false`; inspect the page before deciding what to do next.
+the input timeout and cancellation. A failure before assignment leaves the selection unchanged. If the pre-assignment
+check finds that the original relay target has been lost, the tool reports `UPLOAD_FAILED` and
+`actionStatus="not_started"`. An assignment without confirmation returns `actionStatus="unknown"` and `retryable=false`.
+
+##### When neither path fits
+
+If only the Server can read the files and they total 50 MiB or more, use an authorized transfer to make them available
+to Chrome and select them natively. If the site's file picker button is the only usable target, use an authorized tool
+that can operate the chooser, or select the files manually.
 
 ### extract - Content Extraction
 
@@ -869,12 +915,19 @@ Text extraction uses the browser's `innerText` for HTML pages and selected eleme
 rules. SVG/XML nodes use `textContent`; when the document has no HTML body, the untargeted read uses its root element.
 Use `html` for source markup.
 
+Text, plain HTML, `frameHtml`, and attribute reads return `ELEMENT_NOT_FOUND` with locator diagnostics when an explicit
+lookup finishes without a match, including an out-of-range `nth`. An element with no text still returns `""`; an element
+without the requested attribute returns `null`.
+
 #### Text windows
 
 `extract(type="text", maxChars=12000, offset=0)` returns that UTF-16 text window with `totalLength`, `nextOffset` and
-`truncated`. Use `nextOffset` for the next read. Each request reads the current page; changing page text can change
-subsequent offsets. With `output`, the file contains the requested window. Omitting both parameters retains the
-full-text response and full-text file behavior.
+`truncated`. Use `nextOffset` for the next read. If `offset` falls in the middle of a character that takes two UTF-16
+code units, the returned `offset` points to the start of that character. A page ends before a character that will not
+fit. If the first character needs two units and `maxChars=1`, use `maxChars=2` or more.
+
+Each request reads the current page; changing page text can change subsequent offsets. With `output`, the file contains
+the same window as an inline response. Omit both parameters to read the full text.
 
 #### HTML and images
 
@@ -962,7 +1015,13 @@ Page selection uses `targetId` or legacy `tabId`; `frame` selects a child or nes
 
 `extract.timeout` is the overall browser-operation budget in milliseconds (default 30000), including queueing,
 page/frame preparation, target waiting, content reads, and page-context metadata. Each RPC uses the remaining budget;
-`state` does not start a separate 30-second wait. An unconfirmed dispatched request returns unknown and is not replayed.
+`state` does not start a separate 30-second wait.
+
+In Extension mode, a page query such as element lookup returns `TIMEOUT`, `REQUEST_CANCELLED`, or `READ_INTERRUPTED`
+if it cannot return a result. `readRpc.responseReceived` distinguishes a missing reply from a reported failure. Once
+Extension stops waiting for the read, the next request on that page can proceed. A page action that may have changed
+state still reports `EXECUTION_RESULT_UNKNOWN` when its reply is missing. If a script or debugger write is waiting for
+Chrome's reply, later actions on that page remain queued until the write settles. The tool does not replay that action.
 
 **`state`-specific**: `depth` controls accessibility-tree traversal depth (default 15). Reduce it to limit response size
 on large pages. `mode` selects `accessibility` (default, derived from the a11y tree) or `domsnapshot` (raw
@@ -1032,6 +1091,9 @@ Relative paths reject `..`; on Windows they also reject `:` to avoid NTFS altern
 strings unchanged and ends JSON with an LF, including automatically saved JSON. When a precise result is recognized as
 a function, `resultType="function"` identifies it; the success response without `args` explains how to invoke the
 function expression.
+
+Extension precise evaluation keeps JSON array indices and sparse slots. An array length that exceeds the node budget
+returns `EVALUATE_RESULT_TOO_LARGE` with `error.context.exceeded="nodes"`.
 
 Results >100KB are auto-saved to the controlled OS temp directory with a structured hint returned. DOM nodes,
 `NodeList`, and `HTMLCollection` results return `NON_SERIALIZABLE_EVALUATE_RESULT` with a hint to return simple fields
@@ -1282,6 +1344,9 @@ Reconnecting the same server instance waits for its previous event resources to 
 - `httpAuth`: Configure credentials for an explicit Server/Proxy challenge scope
 - `download`: Identify a download, wait for its native state, and save available original bytes
 
+Use `targetId` to specify the page and the returned `ref` to handle an observed event. Omit `expectedUrl` and
+`expectedRevision` for these five actions.
+
 #### Handle a dialog
 
 ```text
@@ -1449,12 +1514,16 @@ and rejects a conflicting store. Unsupported backend scope fields return an erro
 URL/domain behavior remains unchanged. `get` requires at least one nonblank `name`, `domain`, or `url`; storage scopes
 and flags only narrow that explicit filter, including when exporting to a file.
 
+In CDP mode, use `targetId` or `browserContextId` to manage cookies even when no default page is attached. Deleting from a
+specific browser context requires an open page in that context. Without either field, cookies require a default page.
+
 URL path matching uses Cookie path boundaries in target and browser-context scopes too: a Cookie at `/app` matches
 `/app/info` and is excluded for `/apple/info`.
 
 `clear` requires `url` or `domain`, with optional `name` to narrow the range. CDP preserves each selected Cookie's exact
-name, raw domain, path, partition and browser context for deletion. An omitted target is fixed to the current page's
-storage context when clear starts. An unserializable partition identity is rejected before deletion.
+name, raw domain, path, partition and browser context for deletion. With neither `targetId` nor `browserContextId`,
+`clear` fixes the default page's storage context at the start. If the partition identity cannot be serialized, the tool
+rejects the request before deletion.
 
 For CDP clear, `count` records identities present at the immediate precheck and absent after an acknowledged deletion
 request; `countSemantics="observed_present_then_absent"` identifies this state comparison. `acknowledged` counts native
@@ -1480,6 +1549,36 @@ responsibility for its native response: a late successful session is detached wi
 Cleanup failure is logged with the command and session identity and remains tracked until the connection closes; no
 deletion is replayed. An Extension RPC canceled before its reply reports an unknown RPC result; the Extension stops its
 remaining native removals once the in-flight call settles.
+
+### devtools - Isolated Chrome diagnostics
+
+Use `devtools` for the Chrome DevTools MCP tool set in a separate Chrome test instance. It covers page and input tools,
+console and network inspection, CSS rules, source-mapped logpoints, screenshots and recordings, heap snapshots,
+performance tracing and insights, Lighthouse, and unpacked extension and Service Worker debugging.
+
+| Action  | Usage                                                                                      |
+| ------- | ------------------------------------------------------------------------------------------ |
+| `list`  | List upstream tool names and parameter schemas; pass `nextCursor` as `cursor` to continue  |
+| `call`  | Pass the upstream tool `name` and its `arguments`; the response preserves upstream content |
+| `close` | Close the isolated diagnostic browser and its connection                                   |
+
+```json
+{"action":"call","name":"list_pages","arguments":{}}
+```
+
+Use `list` with `name` to read one tool's parameters. `list` also returns `workspace` for diagnostic files and
+`artifacts` for generated files. To diagnose files in a specific test directory, set `MCP_CHROME_DEVTOOLS_WORKSPACE`
+to its absolute path in the Server environment. Keep only files authorized for the diagnosis in that directory.
+
+For a recording or heap snapshot with an explicit file path, use an existing parent directory inside `workspace` or
+`artifacts`. This also applies to the resolved parent when the path contains a symbolic link. `close` removes the
+browser's temporary runtime files and keeps generated artifacts readable. After the Server exits, a later diagnostic
+session can remove default artifacts that have expired after 24 hours. Save files you need to keep in your workspace.
+
+This tool uses the optional `chrome-devtools-mcp` 1.16.0 dependency and a local headless Chrome. The diagnostic browser
+keeps its own page IDs, profile, and login state. DevTools windows and comments are disabled in this browser. An install
+without the optional dependency still supports the other browser tools. Use [native file selection](#native-file-selection)
+for a managed page already open with `browse` and `input`.
 
 ## Usage Examples
 
@@ -1638,7 +1737,7 @@ wait(for="element", target={ text: "Loading complete" }, state="visible")
           ▼
 ┌───────────────────┐
 │    MCP-Chrome     │
-│    (8 tools)      │
+│    (9 tools)      │
 │  ├─ core/         │  UnifiedSession, Locator, AutoWait
 │  ├─ cdp/          │  Native CDP client
 │  ├─ extension/    │  Extension bridge (HTTP + WebSocket)
@@ -1683,7 +1782,7 @@ produce one bounded warning when their summary changes.
 mcp-chrome/
 ├── src/
 │   ├── index.ts              # MCP Server entry
-│   ├── tools/                # 8 MCP tools
+│   ├── tools/                # 9 MCP tools
 │   │   ├── browse.ts
 │   │   ├── input.ts
 │   │   ├── extract.ts
@@ -1692,6 +1791,7 @@ mcp-chrome/
 │   │   ├── logs.ts
 │   │   ├── cookies.ts
 │   │   ├── evaluate.ts
+│   │   ├── devtools.ts
 │   │   └── schema.ts         # Shared JSON Schema (Target oneOf)
 │   ├── core/                 # Core abstractions
 │   │   ├── unified-session.ts # Dual-mode session (Extension + CDP)

@@ -34,6 +34,8 @@ import {
     getFrameOffset,
     getTargetTabId,
     isRestrictedUrl,
+    readActionGrantDocumentId,
+    waitForAction,
 } from './action-utils'
 import { DebuggerBlockedError, DebuggerManager } from './debugger-manager'
 import { remainingNavigationTimeout } from './navigation-handler'
@@ -60,7 +62,6 @@ import {
     performScroll,
     performType,
 } from './page-scripts'
-import { readGrantDocumentId } from './read-grants'
 import {
     assertScreenshotBase64Budget,
     assertScreenshotBudget,
@@ -147,7 +148,7 @@ export class ContentHandler {
                 documentId ? (expectedUrl ?? null) : null,
             ],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(tabId, p.frameId, documentId, expectedUrl, context, 'read_page')
         if (p.frameId !== undefined && result.interactiveElements) {
@@ -322,7 +323,15 @@ export class ContentHandler {
             }
 
             assertActionActive(context)
-            await this.injectScript<void>(context, tabId, p.frameId, installActionabilityHelpers, [])
+            await this.injectScript<void>(
+                context,
+                tabId,
+                p.frameId,
+                installActionabilityHelpers,
+                [],
+                undefined,
+                'optional-read'
+            )
             assertActionActive(context)
             lastResult = await this.injectScript<Partial<ActionabilityResult> & { success: boolean; error?: string }>(
                 context,
@@ -373,8 +382,24 @@ export class ContentHandler {
     async checkActionabilityAction(params: unknown, context: ActionContext): Promise<ActionabilityResult> {
         const p = CheckActionabilitySchema.parse(params)
         const tabId = await this.getManagedScriptableTabId(p.tabId, context, 'check_actionability')
-        await this.injectScript<void>(context, tabId, p.frameId, installActionabilityHelpers, [])
-        return this.injectScript<ActionabilityResult>(context, tabId, p.frameId, checkActionability, [p.refId])
+        await this.injectScript<void>(
+            context,
+            tabId,
+            p.frameId,
+            installActionabilityHelpers,
+            [],
+            undefined,
+            'optional-read'
+        )
+        return this.injectScript<ActionabilityResult>(
+            context,
+            tabId,
+            p.frameId,
+            checkActionability,
+            [p.refId],
+            undefined,
+            'optional-read'
+        )
     }
 
     async dispatchInputAction(params: unknown, context: ActionContext): Promise<{ success: boolean; error?: string }> {
@@ -422,7 +447,8 @@ export class ContentHandler {
             p.frameId,
             getComputedStyleFromElement,
             [p.refId, p.prop ?? '', documentId ? (expectedUrl ?? null) : null],
-            documentId
+            documentId,
+            'optional-read'
         )
         await this.assertReadableDocumentUnchanged(
             tabId,
@@ -634,27 +660,31 @@ export class ContentHandler {
         if (p.deadline !== undefined) {
             remainingNavigationTimeout(p.deadline)
         }
-        const results = await chrome.scripting
-            .executeScript({
-                target: { tabId, frameIds: [p.frameId ?? 0] },
-                world: 'ISOLATED',
-                func: inspectChallengePage,
-                args: [
-                    {
-                        challengeSelectors: p.challengeSelectors,
-                        deniedSelectors: p.deniedSelectors,
-                        widgetSelectors: p.widgetSelectors,
-                        verifyButtonSelectors: p.verifyButtonSelectors,
-                        frameSelectors: p.frameSelectors,
-                        titleNeedles: p.titleNeedles,
-                        textMarkers: p.textMarkers,
-                        originResponsePendingTextMarkers: p.originResponsePendingTextMarkers,
-                    },
-                ],
-            })
-            .catch((error: unknown) => {
-                throw wrapInjectionError(error)
-            })
+        assertActionActive(context)
+        const results = await waitForAction(
+            chrome.scripting
+                .executeScript({
+                    target: { tabId, frameIds: [p.frameId ?? 0] },
+                    world: 'ISOLATED',
+                    func: inspectChallengePage,
+                    args: [
+                        {
+                            challengeSelectors: p.challengeSelectors,
+                            deniedSelectors: p.deniedSelectors,
+                            widgetSelectors: p.widgetSelectors,
+                            verifyButtonSelectors: p.verifyButtonSelectors,
+                            frameSelectors: p.frameSelectors,
+                            titleNeedles: p.titleNeedles,
+                            textMarkers: p.textMarkers,
+                            originResponsePendingTextMarkers: p.originResponsePendingTextMarkers,
+                        },
+                    ],
+                })
+                .catch((error: unknown) => {
+                    throw wrapInjectionError(error)
+                }),
+            context
+        )
         const injectionError = (results[0] as { error?: { message?: string } })?.error
         if (injectionError) {
             throw wrapInjectionError(injectionError.message || String(injectionError))
@@ -672,7 +702,7 @@ export class ContentHandler {
         const { tabId, documentId, expectedUrl } = await this.getReadableTabId(p.tabId, context, 'find', frameId)
 
         // 受限 URL 返回空数组（而非抛异常，避免 auto-wait 轮询时大量错误）
-        const tab = await getExistingTab(tabId)
+        const tab = await waitForAction(getExistingTab(tabId), context)
         if (isRestrictedUrl(tab.url)) {
             return []
         }
@@ -692,7 +722,7 @@ export class ContentHandler {
                 p.semantic ?? null,
             ],
             documentId,
-            true
+            'read'
         )
         let elements = data as ElementInfo[]
 
@@ -731,7 +761,7 @@ export class ContentHandler {
             extractText,
             [p.selector ?? null, documentId ? (expectedUrl ?? null) : null, p.refId ?? null],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(tabId, p.frameId, documentId, expectedUrl, context, 'get_text')
         return { text: data.text }
@@ -752,7 +782,7 @@ export class ContentHandler {
             extractHtml,
             [p.selector ?? null, p.outer ?? true, documentId ? (expectedUrl ?? null) : null, p.refId ?? null],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(tabId, p.frameId, documentId, expectedUrl, context, 'get_html')
         return { html: data.html }
@@ -800,7 +830,7 @@ export class ContentHandler {
             extractHtmlWithImages,
             [p.selector ?? null, p.outer ?? true, documentId ? (expectedUrl ?? null) : null, p.refId ?? null],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(
             tabId,
@@ -828,7 +858,7 @@ export class ContentHandler {
             extractAttribute,
             [p.selector ?? null, p.refId ?? null, p.attribute, documentId ? (expectedUrl ?? null) : null],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(tabId, p.frameId, documentId, expectedUrl, context, 'get_attribute')
         return data
@@ -849,7 +879,7 @@ export class ContentHandler {
             extractMetadata,
             [documentId ? (expectedUrl ?? null) : null],
             documentId,
-            true
+            'read'
         )
         await this.assertReadableDocumentUnchanged(tabId, p.frameId, documentId, expectedUrl, context, 'get_metadata')
         return data
@@ -861,10 +891,10 @@ export class ContentHandler {
         context: ActionContext
     ): Promise<ScreenshotDocument> {
         assertActionActive(context)
-        const root = (await chrome.webNavigation.getFrame({ tabId, frameId: 0 }))?.documentId
-        assertActionActive(context)
-        const frame = frameId ? (await chrome.webNavigation.getFrame({ tabId, frameId }))?.documentId : undefined
-        assertActionActive(context)
+        const root = (await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context))?.documentId
+        const frame = frameId
+            ? (await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId }), context))?.documentId
+            : undefined
         if (!root || (frameId && !frame)) {
             throw this.screenshotDocumentChanged(tabId)
         }
@@ -903,17 +933,13 @@ export class ContentHandler {
         operation: string,
         frameId = 0
     ): Promise<{ tabId: number; documentId?: string; expectedUrl?: string }> {
-        const resolvedTabId = await getTargetTabId(tabId)
+        const resolvedTabId = await waitForAction(getTargetTabId(tabId), context)
         const readable = await assertReadableTab(resolvedTabId, context, operation)
         if (!readable.documentId || frameId === 0) {
             return { tabId: resolvedTabId, documentId: readable.documentId, expectedUrl: readable.tab.url }
         }
-        const frame = await chrome.webNavigation.getFrame({ tabId: resolvedTabId, frameId })
-        if (
-            !frame?.documentId ||
-            (await readGrantDocumentId(context.serverInstanceId, resolvedTabId, () => assertActionActive(context))) !==
-                readable.documentId
-        ) {
+        const frame = await waitForAction(chrome.webNavigation.getFrame({ tabId: resolvedTabId, frameId }), context)
+        if (!frame?.documentId || (await readActionGrantDocumentId(resolvedTabId, context)) !== readable.documentId) {
             throw new ExpectedOperationError(`${operation} 页面或 iframe 已变化，未读取`)
         }
         return { tabId: resolvedTabId, documentId: frame.documentId, expectedUrl: frame.url }
@@ -926,7 +952,7 @@ export class ContentHandler {
         frameId = 0
     ): Promise<{ tabId: number; documentId?: string; expectedUrl?: string }> {
         const target = await this.getReadableTabId(tabId, context, operation, frameId)
-        await assertScriptable(target.tabId)
+        await waitForAction(assertScriptable(target.tabId), context)
         return target
     }
 
@@ -935,8 +961,8 @@ export class ContentHandler {
         context: ActionContext,
         operation: string
     ): Promise<number> {
-        const resolvedTabId = await getTargetTabId(tabId)
-        await assertManagedTab(resolvedTabId, context, operation)
+        const resolvedTabId = await waitForAction(getTargetTabId(tabId), context)
+        await waitForAction(assertManagedTab(resolvedTabId, context, operation), context)
         return resolvedTabId
     }
 
@@ -946,7 +972,7 @@ export class ContentHandler {
         operation: string
     ): Promise<number> {
         const resolvedTabId = await this.getManagedTabId(tabId, context, operation)
-        await assertScriptable(resolvedTabId)
+        await waitForAction(assertScriptable(resolvedTabId), context)
         return resolvedTabId
     }
 
@@ -961,13 +987,14 @@ export class ContentHandler {
         func: InjectableFunc<R>,
         args: unknown[] | (() => unknown[]),
         documentId?: string,
-        requireResult: boolean | 'action' = false
+        resultKind?: 'read' | 'optional-read' | 'action'
     ): Promise<R> {
         await assertActionPage(actionContext, tabId)
+        assertActionActive(actionContext)
         let targetDocumentId = documentId
         if (!targetDocumentId && actionContext.pageCondition) {
             targetDocumentId = frameId
-                ? (await chrome.webNavigation.getFrame({ tabId, frameId }))?.documentId
+                ? (await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId }), actionContext))?.documentId
                 : actionContext.pageCondition.documentId
             await assertActionPage(actionContext, tabId)
             if (!targetDocumentId) {
@@ -979,32 +1006,38 @@ export class ContentHandler {
             ? { tabId, documentIds: [targetDocumentId] }
             : { tabId, frameIds: [frameId ?? 0] }
         const world = documentId ? 'ISOLATED' : 'MAIN'
-        const setup = await chrome.scripting
-            .executeScript({ target, world, func: installDomHelpers })
-            .catch((error: unknown) => {
+        assertActionActive(actionContext)
+        const setup = await waitForAction(
+            chrome.scripting.executeScript({ target, world, func: installDomHelpers }).catch((error: unknown) => {
                 throw wrapInjectionError(error, context)
-            })
+            }),
+            actionContext
+        )
         const setupError = (setup[0] as { error?: { message?: string } })?.error
         if (!setup[0] || setupError) {
             throw wrapInjectionError(setupError?.message ?? 'DOM helper installation returned no result', context)
         }
-        assertActionActive(actionContext)
         await assertActionPage(actionContext, tabId)
-        const results = await chrome.scripting
+        assertActionActive(actionContext)
+        const native = chrome.scripting
             .executeScript({
                 target,
                 func: func as (...a: unknown[]) => R,
                 args: (typeof args === 'function' ? args() : args) as never[],
-                world: documentId ? 'ISOLATED' : 'MAIN',
+                world,
             })
             .catch((error: unknown) => {
                 throw wrapInjectionError(error, context)
             })
+        // A dispatched page action keeps the lock until Chrome replies.
+        const results = await (resultKind === 'read' || resultKind === 'optional-read'
+            ? waitForAction(native, actionContext)
+            : native)
         const injectionError = (results[0] as { error?: { message?: string } })?.error
         if (injectionError) {
             throw wrapInjectionError(injectionError.message || String(injectionError), context)
         }
-        if (!results[0] || (requireResult && (results[0].result === undefined || results[0].result === null))) {
+        if (!results[0] || ((resultKind === 'read' || resultKind === 'action') && results[0].result == null)) {
             throw structuredOperationError(
                 'FRAME_SCRIPT_NO_RESULT',
                 '脚本注入未返回可读取的结果',
@@ -1013,7 +1046,7 @@ export class ContentHandler {
                     ...context,
                     phase: 'script_result',
                     resultCount: results.length,
-                    ...(requireResult === 'action'
+                    ...(resultKind === 'action'
                         ? { actionExecuted: 'unknown', actionStatus: 'unknown', retryable: false }
                         : {}),
                 }
@@ -1021,7 +1054,7 @@ export class ContentHandler {
         }
         const data = results[0].result
         if (
-            requireResult === 'action' &&
+            resultKind === 'action' &&
             (!data || typeof data !== 'object' || !('success' in data) || typeof data.success !== 'boolean')
         ) {
             throw structuredOperationError(
@@ -1038,7 +1071,7 @@ export class ContentHandler {
             )
         }
         if (
-            requireResult === true &&
+            resultKind === 'read' &&
             data &&
             typeof data === 'object' &&
             'error' in data &&

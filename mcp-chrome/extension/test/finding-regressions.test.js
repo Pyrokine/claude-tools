@@ -72,6 +72,7 @@ import {
     generateAccessibilityTree,
     getComputedStyleFromElement,
     inspectChallengePage,
+    installActionabilityHelpers,
     installFrameProbeListener,
     performActionableClick,
     simulateKeyboardType,
@@ -5887,7 +5888,7 @@ test(
             );
             result = [{ result: undefined }];
             // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
-            assert.equal(await handler.injectScript(tab.id, 3, () => undefined, []), undefined);
+            assert.equal(await handler.injectScript(createActionContext(), tab.id, 3, () => undefined, []), undefined);
         } finally {
             await unmarkManagedTab(tab.id);
             restore();
@@ -6657,6 +6658,14 @@ test('C4 indexed element reads can locate matches beyond the default find limit'
 
         matches(selector) {
             return selector === '.item' || selector === '*';
+        }
+
+        closest() {
+            return null;
+        }
+
+        querySelector() {
+            return null;
         }
 
         getRootNode() {
@@ -7710,6 +7719,57 @@ function createTabManagementFixture() {
         },
     };
 }
+
+test('TASK native tab close returns before managed-record cleanup finishes', { timeout: 3000 }, async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const fixture = createTabManagementFixture();
+    const restore = installGlobals({ chrome: fixture.chrome });
+    const handler = new ActionHandler();
+    const tabId = 5001;
+    let startCleanup = () => {};
+    let resumeCleanup = () => {};
+    const cleanupStarted = new Promise((resolve) => {
+        startCleanup = () => resolve();
+    });
+    const pendingCleanup = new Promise((resolve) => {
+        resumeCleanup = () => resolve();
+    });
+    let closing;
+    try {
+        await markManagedTab(tabId, 'created');
+        const set = fixture.chrome.storage.local.set;
+        fixture.chrome.storage.local.set = async (values) => {
+            startCleanup();
+            await pendingCleanup;
+            await set(values);
+        };
+        closing = /** @type {Promise<import('../src/types/index.ts').ManagedTabChangeResult>} */ (
+            handler.execute('tabs_close', { tabId }, createActionContext())
+        );
+        await cleanupStarted;
+        /** @type {Promise<never>} */
+        const stalled = new Promise((_resolve, reject) => {
+            setImmediate(() => reject(new Error('Close response waited for managed-record cleanup')));
+        });
+        const receipt = await Promise.race([closing, stalled]);
+        assert.equal(receipt.success, true);
+        assert.equal(receipt.after, null);
+        assert.equal(fixture.tabs.has(tabId), false);
+        assert.deepEqual(
+            fixture.calls.filter((call) => call.method === 'tabs.remove'),
+            [{ method: 'tabs.remove', id: tabId }]
+        );
+    } finally {
+        resumeCleanup();
+        try {
+            await closing;
+            await unmarkManagedTab(tabId);
+            assert.equal(isManagedTab({ id: tabId }), false);
+        } finally {
+            restore();
+        }
+    }
+});
 
 test('TASK continuous work reuses its group and independent active servers keep separate groups', async () => {
     const fixture = createTabManagementFixture();
@@ -11607,6 +11667,58 @@ test('C11 actionable clicks use DOM dispatch without invoking React private hand
     }
 });
 
+test('element clicks use a visible point and preserve hit testing', () => {
+    const events = [];
+    const node = {
+        tagName: 'BUTTON',
+        isConnected: true,
+        getBoundingClientRect: () => ({ x: -80, y: 20, width: 100, height: 30 }),
+        getAttribute: () => null,
+        focus() {},
+        dispatchEvent(event) {
+            events.push([event.type, event.clientX, event.clientY]);
+        },
+    };
+    let hit = node;
+    const restore = installGlobals({
+        document: {
+            elementFromPoint(x, y) {
+                assert.equal(x, 10);
+                assert.equal(y, 35);
+                return hit;
+            },
+            elementsFromPoint: () => [],
+        },
+        window: {
+            innerWidth: 400,
+            innerHeight: 300,
+            getComputedStyle: () => ({ visibility: 'visible', display: 'block', pointerEvents: 'auto' }),
+            __mcpElementMap: { target: new WeakRef(node) },
+        },
+        MouseEvent: class {
+            constructor(type, options) {
+                Object.assign(this, options, { type });
+            }
+        },
+    });
+    try {
+        installActionabilityHelpers();
+        assert.equal(performActionableClick('target', false).success, true);
+        assert.deepEqual(events, [
+            ['mousedown', 10, 35],
+            ['mouseup', 10, 35],
+            ['click', 10, 35],
+        ]);
+        hit = { ...node, tagName: 'DIV' };
+        const covered = performActionableClick('target', false);
+        assert.equal(covered.success, false);
+        assert.equal(covered.reason, 'covered');
+        assert.equal(events.length, 3);
+    } finally {
+        restore();
+    }
+});
+
 test('C12 cookie clear counts only confirmed removals', async () => {
     const outcomes = [{ name: 'removed' }, undefined, null];
     const restore = installGlobals({
@@ -11863,7 +11975,7 @@ test('F074 dispatch_input requires an action result while null and void helpers 
         for (const result of [null, undefined]) {
             results = [{ result }];
             // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
-            assert.equal(await handler.injectScript(tab.id, 0, () => undefined, []), result);
+            assert.equal(await handler.injectScript(createActionContext(), tab.id, 0, () => undefined, []), result);
         }
     } finally {
         await unmarkManagedTab(tab.id);
@@ -12564,6 +12676,8 @@ async function navigationCancellationFixture(t) {
     const tab = { id: 9926, url: 'https://example.com/current', status: 'loading', groupId: -1, windowId: 10 };
     const events = Object.fromEntries(
         [
+            'onBeforeNavigate',
+            'onErrorOccurred',
             'onCommitted',
             'onDOMContentLoaded',
             'onCompleted',
@@ -12578,7 +12692,13 @@ async function navigationCancellationFixture(t) {
     const abortListeners = new Set();
     const gates = [];
     const operations = [];
-    const state = { documentId: 'initial-document', nativeError: null, pending: new Map(), complete: true };
+    const state = {
+        documentId: 'initial-document',
+        errorOccurred: false,
+        nativeError: null,
+        pending: new Map(),
+        complete: true,
+    };
     const nativeSetTimeout = globalThis.setTimeout;
     const nativeClearTimeout = globalThis.clearTimeout;
     const addAbort = controller.signal.addEventListener.bind(controller.signal);
@@ -12644,7 +12764,9 @@ async function navigationCancellationFixture(t) {
             ...events,
             async getFrame() {
                 await read('frame');
-                return state.documentId === null ? {} : { documentId: state.documentId };
+                return state.documentId === null
+                    ? {}
+                    : { documentId: state.documentId, errorOccurred: state.errorOccurred };
             },
         },
         scripting: {
@@ -12746,6 +12868,56 @@ function assertNavigationCancelled(result, dispatched) {
     assert.equal(error.context.retryable, false);
     assert.equal(result.error.actionExecuted, dispatched ? undefined : false);
 }
+
+test('NAVERROR correlates the error with the redirected main document and releases listeners', async (t) => {
+    const fixture = await navigationCancellationFixture(t);
+    fixture.state.complete = false;
+    const requestedUrl = 'https://example.com/next';
+    const errorUrl = 'https://example.com/redirected';
+    const outcome = fixture.observe(
+        fixture.handler.navigate({ tabId: fixture.tab.id, url: requestedUrl, waitUntil: 'load' }, fixture.context)
+    );
+    await waitUntil(() => fixture.writes.length === 1);
+    const event = {
+        url: errorUrl,
+        tabId: fixture.tab.id,
+        frameId: 0,
+        documentId: 'redirected-error-document',
+        timeStamp: 102,
+        error: 'net::ERR_CONNECTION_REFUSED',
+    };
+    fixture.state.documentId = event.documentId;
+    fixture.state.errorOccurred = true;
+    const beforeFailureReads = fixture.reads.get('frame');
+    fixture.events.onErrorOccurred.emit(event);
+    fixture.events.onBeforeNavigate.emit({ ...event, url: requestedUrl, timeStamp: 101 });
+    fixture.events.onErrorOccurred.emit({ ...event, timeStamp: 100 });
+    fixture.events.onErrorOccurred.emit({ ...event, tabId: event.tabId + 1 });
+    fixture.events.onErrorOccurred.emit({ ...event, frameId: 2 });
+    fixture.events.onErrorOccurred.emit({ ...event, error: 'net::ERR_ABORTED' });
+    assert.equal(fixture.reads.get('frame'), beforeFailureReads);
+    let resolved = false;
+    void outcome.then(() => {
+        resolved = true;
+    });
+    fixture.events.onErrorOccurred.emit({ ...event, documentId: 'unrelated-document' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(resolved, false);
+    fixture.events.onErrorOccurred.emit(event);
+    const { error } = await navigationOutcomeSoon(outcome);
+    const parsed = JSON.parse(error.message).error;
+    assert.equal(parsed.code, 'NAVIGATION_ERROR');
+    assert.deepEqual(parsed.context, {
+        url: errorUrl,
+        errorText: 'net::ERR_CONNECTION_REFUSED',
+        actionExecuted: true,
+        actionStatus: 'failed',
+        failureStage: 'load',
+        retryable: false,
+    });
+    assert.deepEqual(fixture.writes, ['navigate']);
+    fixture.assertReleased();
+});
 
 test('NAVCANCEL pre-dispatch tab, permission, frame and network reads stop all navigation writes', async (t) => {
     const cases = [
@@ -13021,6 +13193,187 @@ test('NAVCANCEL ActionHandler releases the same-tab queue before a late navigati
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(fixture.writes, ['reload']);
     fixture.assertReleased(baseline);
+});
+
+test('READCANCEL read waits release the same-page queue without accepting a late reply', async (t) => {
+    for (const [action, blockedScript, params] of [
+        ['find', findElements, { selector: '#owned' }],
+        [
+            'challenge_inspect',
+            inspectChallengePage,
+            {
+                challengeSelectors: [],
+                deniedSelectors: [],
+                widgetSelectors: [],
+                verifyButtonSelectors: [],
+                frameSelectors: [],
+                titleNeedles: [],
+                textMarkers: [],
+                originResponsePendingTextMarkers: [],
+            },
+        ],
+        ['evaluate', installDomHelpers, { code: 'globalThis.owned = 1' }],
+    ]) {
+        await t.test(action, async () => {
+            const fixture = createTabManagementFixture();
+            const tabId = 5001;
+            const entered = createDeferred();
+            const blocked = createDeferred();
+            const controller = new AbortController();
+            const scripts = [];
+            const operations = [];
+            const restore = installGlobals({ chrome: fixture.chrome });
+            fixture.chrome.scripting.executeScript = async ({ func, target }) => {
+                assert.equal(target.tabId, tabId);
+                scripts.push(func);
+                if (func === blockedScript) {
+                    entered.resolve();
+                    await blocked.promise;
+                }
+                return [{ result: func === findElements ? [{ refId: 'late-record' }] : { title: 'Old title' } }];
+            };
+            let handler;
+            try {
+                await markManagedTab(tabId);
+                handler = new ActionHandler();
+                const revision = pageRevision(tabId);
+                const context = createActionContext({ signal: controller.signal });
+                const timed = action === 'find';
+                const read = handler.execute(
+                    action,
+                    {
+                        ...params,
+                        tabId,
+                        expectedRevision: revision,
+                        ...(timed ? { deadline: Date.now() + 300 } : {}),
+                    },
+                    context
+                );
+                const failed = assert.rejects(read, (error) => {
+                    const detail = JSON.parse(error.message).error;
+                    assert.equal(detail.code, timed ? 'TIMEOUT' : 'REQUEST_CANCELLED');
+                    assert.equal(detail.context.actionExecuted, false);
+                    return true;
+                });
+                operations.push(failed);
+                await withinTestDeadline(entered.promise, action);
+                const following = handler.execute(
+                    'tabs_update',
+                    {
+                        tabId,
+                        expectedRevision: revision,
+                        pinned: true,
+                    },
+                    createActionContext()
+                );
+                operations.push(following);
+                if (!timed) {
+                    controller.abort();
+                }
+                await withinTestDeadline(failed, 'read failure');
+                const result = await withinTestDeadline(following, 'same-page update');
+                assert.equal(result.targetId, String(tabId));
+                assert.equal(result.after.pinned, true);
+                assert.notEqual(result.after.revision, revision);
+                blocked.resolve();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                assert.deepEqual(scripts, action === 'find' ? [installDomHelpers, findElements] : [blockedScript]);
+                assert.deepEqual(
+                    fixture.calls.map((call) => call.method),
+                    ['tabs.update']
+                );
+            } finally {
+                blocked.resolve();
+                await Promise.allSettled(operations);
+                globalThis.clearInterval(handler?.logManager.sweepTimer);
+                await unmarkManagedTab(tabId);
+                forgetPageRevision(tabId);
+                restore();
+            }
+        });
+    }
+});
+
+test('READCANCEL sent writes retain the same-page queue until the native reply', async (t) => {
+    for (const action of ['evaluate', 'debugger_send']) {
+        await t.test(action, async () => {
+            const fixture = createTabManagementFixture();
+            const tabId = 5001;
+            const entered = createDeferred();
+            const blocked = createDeferred();
+            const controller = new AbortController();
+            const writes = [];
+            const script = 'globalThis.owned = 1';
+            const nativeResult =
+                action === 'evaluate' ? { success: true, result: '1' } : { result: { type: 'number', value: 1 } };
+            fixture.chrome.scripting.executeScript = async ({ func, args, target }) => {
+                if (func !== executeCode) {
+                    assert.equal(func, installDomHelpers);
+                    return [{ result: undefined }];
+                }
+                writes.push([target.tabId, args[0]]);
+                entered.resolve();
+                await blocked.promise;
+                return [{ result: nativeResult }];
+            };
+            fixture.chrome.debugger.attach = async () => {};
+            fixture.chrome.debugger.sendCommand = async (target, method, params) => {
+                if (method === 'Page.enable') {
+                    return {};
+                }
+                assert.equal(method, 'Runtime.evaluate');
+                writes.push([target.tabId, params.expression]);
+                entered.resolve();
+                await blocked.promise;
+                return nativeResult;
+            };
+            const restore = installGlobals({ chrome: fixture.chrome });
+            let handler;
+            try {
+                await markManagedTab(tabId);
+                handler = new ActionHandler();
+                const revision = pageRevision(tabId);
+                const pending = handler.execute(
+                    action,
+                    {
+                        tabId,
+                        ...(action === 'evaluate'
+                            ? { code: script }
+                            : { method: 'Runtime.evaluate', params: { expression: script } }),
+                    },
+                    createActionContext({ signal: controller.signal })
+                );
+                await withinTestDeadline(entered.promise, action);
+                controller.abort();
+                const queued = { tabId, pinned: true };
+                await assert.rejects(
+                    handler.execute('tabs_update', { ...queued, deadline: Date.now() + 30 }, createActionContext()),
+                    /TIMEOUT/
+                );
+                const listed = await handler.execute('tabs_list', {}, createActionContext());
+                assert.equal(listed.find((tab) => tab.id === tabId).revision, revision);
+                assert.deepEqual(fixture.calls, []);
+                assert.deepEqual(writes, [[tabId, script]]);
+                const following = handler.execute('tabs_update', queued, createActionContext());
+                blocked.resolve();
+                assert.deepEqual(await withinTestDeadline(pending, 'write acknowledgement'), nativeResult);
+                const result = await withinTestDeadline(following, 'same-page update');
+                assert.equal(result.targetId, String(tabId));
+                assert.equal(result.after.pinned, true);
+                assert.deepEqual(writes, [[tabId, script]]);
+                assert.deepEqual(
+                    fixture.calls.map((call) => call.method),
+                    ['tabs.update']
+                );
+            } finally {
+                blocked.resolve();
+                globalThis.clearInterval(handler?.logManager.sweepTimer);
+                await unmarkManagedTab(tabId);
+                forgetPageRevision(tabId);
+                restore();
+            }
+        });
+    }
 });
 
 test('NAVCANCEL created-page waits receive the original context and created-action state', async () => {
@@ -13493,6 +13846,26 @@ test('EX04 owner cleanup waits only for the same page and observes cancellation'
         const other = events.controller(5002, context);
         abort.abort();
         await assert.rejects(withinTestDeadline(waiting, 'owner wait cancellation'), /REQUEST_CANCELLED/);
+        await assert.rejects(
+            handler.execute('tabs_close', { tabId: 5001, expectedUrl: 'https://example.com/stale' }, context),
+            /ACTION_PRECONDITION_FAILED/
+        );
+        await assert.rejects(
+            handler.execute('tabs_close', { tabId: 5001 }, { ...context, isServerConnected: () => false }),
+            /no longer active/
+        );
+        assert.equal(fixture.tabs.has(5001), true);
+        const closed = /** @type {import('../src/types/index.ts').ManagedTabChangeResult} */ (
+            await withinTestDeadline(
+                handler.execute('tabs_close', { tabId: 5001 }, { ...context, deadline: Date.now() + 500 }),
+                'closing a page with pending observer cleanup'
+            )
+        );
+        assert.equal(closed.success, true);
+        assert.equal(closed.targetId, '5001');
+        assert.equal(closed.after, null);
+        assert.equal(fixture.tabs.has(5001), false);
+        assert.equal(fixture.tabs.has(5002), true);
         gate.resolve();
         await withinTestDeadline(cleanup, 'owner cleanup');
         assert.equal(events.controller(5002, context), other);

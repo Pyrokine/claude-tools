@@ -8,7 +8,7 @@ export default defineConfig({
         emptyOutDir: true,
         minify: false,
         lib: {
-            entry: resolve(__dirname, 'test/native-pointer.test.js'),
+            entry: resolve(import.meta.dirname, 'test/native-pointer.test.js'),
             formats: ['es'],
             fileName: () => 'finding-regressions.test.js',
         },

@@ -3,8 +3,10 @@ import test, { after } from 'node:test';
 import vm from 'node:vm';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { Client } from '@modelcontextprotocol/sdk/client';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { getUnifiedSession } from '../dist/core/index.js';
 import { ExtensionBridge } from '../dist/extension/bridge.js';

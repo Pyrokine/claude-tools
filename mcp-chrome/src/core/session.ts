@@ -74,12 +74,20 @@ import {
     NavigationTimeoutError,
     PagePreconditionError,
     SessionNotFoundError,
+    setErrorPageContext,
     setErrorSource,
     StructuredToolError,
     TargetNotFoundError,
     TimeoutError,
 } from './errors.js'
 import { Locator } from './locator.js'
+import {
+    type NativeFileCommand,
+    type NativeUploadQuery,
+    type NativeUploadResult,
+    selectNativeFiles,
+    uploadNativeError,
+} from './native-file-upload.js'
 import {
     type CdpResultObject,
     type ConnectOptions,
@@ -88,9 +96,11 @@ import {
     DEFAULT_TIMEOUT,
     extractCdpValue,
     formatCdpException,
+    isKnownNonSerializableRemoteObject,
     type LaunchOptions,
     MODIFIER_KEYS,
     type NetworkRequestEntry,
+    NonSerializableEvaluateResultError,
     type PageState,
     type Target,
     type TargetInfo,
@@ -2188,7 +2198,7 @@ class SessionManager implements IBrowserDriver {
                         style.perspective !== 'none' ||
                         style.filter !== 'none' ||
                         /(?:^|,\s*)transform\s*(?:,|$)/.test(style.willChange) ||
-                        /(?:paint|layout|strict|content)/.test(style.contain) ||
+                        /paint|layout|strict|content/.test(style.contain) ||
                         (position === 'absolute' && style.position !== 'static')
                     if (!containing) {
                         continue
@@ -2603,6 +2613,82 @@ class SessionManager implements IBrowserDriver {
         return this.send(method, params, timeout)
     }
 
+    async uploadNativeFiles(query: NativeUploadQuery, files: string[], deadline: number): Promise<NativeUploadResult> {
+        this.ensureSession()
+        const client = this.cdp!
+        const targetId = this.currentTargetId!
+        const pageSessionId = this.sessionId!
+        const pageLoaderId = this.mainFrameLoaderId
+        const frameHandle = this.selectedFrame
+        const frame = this.frameScopes.get(frameHandle)
+        const frameId = frame?.frameId ?? this.mainFrameId
+        const sessionId = frame?.sessionId ?? pageSessionId
+        const condition = this.pendingPageCondition
+        const scope = this.requestContext?.()
+        const remaining = () => remainingNavigationTimeout(deadline)
+        const assertBound = () => {
+            if (
+                this.cdp !== client ||
+                this.currentTargetId !== targetId ||
+                this.sessionId !== pageSessionId ||
+                this.mainFrameLoaderId !== pageLoaderId ||
+                this.selectedFrame !== frameHandle ||
+                (frameHandle !== 0 && (!frame || this.frameScopes.get(frameHandle) !== frame)) ||
+                frame?.owners.some((owner) => !this.contexts.get(owner.sessionId)?.includes(owner.context))
+            ) {
+                throw new StructuredToolError(
+                    'FRAME_IDENTITY_CHANGED',
+                    '文件控件所属页面或 frame 已变化，未执行文件选择',
+                    '读取当前页面后重新指定 frame 和控件',
+                    { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+                )
+            }
+        }
+        if (!frameId) {
+            throw uploadNativeError(new DriverCapabilityError('未能确认文件控件的 CDP 文档'), false)
+        }
+        const controller = this.ensureEventController(targetId, pageSessionId)
+        const send: NativeFileCommand = async <T>(
+            method: string,
+            params: Record<string, unknown>,
+            stage?: Parameters<NativeFileCommand>[2]
+        ) => {
+            if (stage === 'cleanup') {
+                return client.send<T>(method, params, sessionId, 1000, true)
+            }
+            let budget: number
+            try {
+                if (stage === 'assignment' && condition) {
+                    if (condition.targetId !== targetId) {
+                        throw new PagePreconditionError({ targetId: condition.targetId, actualTargetId: targetId }, [
+                            'targetId',
+                        ])
+                    }
+                    await this.assertPageCondition(
+                        targetId,
+                        condition.expectedUrl,
+                        condition.expectedRevision,
+                        remaining()
+                    )
+                }
+                this.assertEventRequestActive(scope)
+                assertBound()
+                controller.assertNativeReady()
+                budget = remaining()
+            } catch (error) {
+                throw uploadNativeError(error, false)
+            }
+            if (stage === 'assignment') {
+                this.pendingPageCondition = null
+                this.revisions.set(targetId, (this.revisions.get(targetId) ?? 0) + 1)
+            }
+            return controller.race(
+                client.send<T>(method, params, sessionId, budget, false, stage === 'assignment' ? 'input' : undefined)
+            )
+        }
+        return selectNativeFiles(send, frameId, query, files, deadline)
+    }
+
     /**
      * 获取 Cookies
      */
@@ -2617,7 +2703,6 @@ class SessionManager implements IBrowserDriver {
                 { actionExecuted: false, actionStatus: 'not_started', retryable: false }
             )
         }
-        this.ensureSession()
         const urls = filter?.url ? [filter.url] : undefined
         const contextId = await this.cookieContext(filter)
         const scoped = filter?.targetId !== undefined || filter?.browserContextId !== undefined
@@ -2688,8 +2773,6 @@ class SessionManager implements IBrowserDriver {
      * 设置 Cookie
      */
     async setCookie(params: SetCookieParams): Promise<void> {
-        this.ensureSession()
-
         const url = params.url ?? this.state?.url ?? 'http://localhost'
         const { name, value, domain, path, httpOnly, secure, sameSite, expirationDate } = params
         const contextId = await this.cookieContext(params)
@@ -2724,26 +2807,28 @@ class SessionManager implements IBrowserDriver {
         scope?: CookieScope,
         exact?: { domain: string; path: string; onDeleteAttempt?: () => void; onAcknowledged?: () => void }
     ): Promise<void> {
-        this.ensureSession()
+        const cdp = this.cdp
         const contextId = await this.cookieContext(scope)
-        let target = scope?.targetId ?? this.currentTargetId!
-        const { targetInfo } = await this.sendBrowserCommand<{ targetInfo: { browserContextId?: string } }>(
-            'Target.getTargetInfo',
-            { targetId: target }
-        )
-        if (scope?.browserContextId !== undefined && contextId !== targetInfo.browserContextId) {
-            const { targetInfos } = await this.sendBrowserCommand<{
+        if (!cdp?.isConnected || cdp !== this.cdp) {
+            throw new SessionNotFoundError()
+        }
+        let target = scope?.targetId ?? this.currentTargetId
+        if (scope?.browserContextId !== undefined && scope.targetId === undefined) {
+            const { targetInfos } = await cdp.send<{
                 targetInfos: Array<{ targetId: string; browserContextId?: string; type: string }>
             }>('Target.getTargets')
-            const selected = targetInfos.find(
+            const pages = targetInfos.filter(
                 (candidate) => candidate.type === 'page' && candidate.browserContextId === contextId
             )
+            const selected = pages.find((candidate) => candidate.targetId === target) ?? pages[0]
             if (!selected) {
                 throw new DriverCapabilityError('Cookie deletion requires a target in the selected browser context')
             }
             target = selected.targetId
         }
-        const cdp = this.cdp!
+        if (!target || cdp !== this.cdp) {
+            throw new SessionNotFoundError()
+        }
         let sid = this.targetSessions.get(target)
         let temporary = false
         if (!sid) {
@@ -2755,7 +2840,7 @@ class SessionManager implements IBrowserDriver {
         let failed = false
         try {
             exact?.onDeleteAttempt?.()
-            await this.cdp!.send(
+            await cdp.send(
                 'Network.deleteCookies',
                 {
                     name,
@@ -2796,12 +2881,10 @@ class SessionManager implements IBrowserDriver {
         if (!filter || (!filter.url && !filter.domain)) {
             throw new Error('clearCookies requires url or domain')
         }
-        this.ensureSession()
-        const scope = {
-            ...filter,
-            ...(filter.targetId === undefined && filter.browserContextId === undefined
-                ? { targetId: this.currentTargetId! }
-                : {}),
+        let scope = filter
+        if (filter.targetId === undefined && filter.browserContextId === undefined) {
+            this.ensureSession()
+            scope = { ...filter, targetId: this.currentTargetId! }
         }
         const cookies = await this.getCookies(scope)
         if (
@@ -3017,78 +3100,35 @@ class SessionManager implements IBrowserDriver {
 
         // 有参数时使用 callFunctionOn：避免大 payload 字符串拼接，参数通过协议结构化传递
         if (args !== undefined) {
-            const { result: globalResult } = (await this.send('Runtime.evaluate', {
+            const { result: globalResult } = await this.send<{ result: { objectId: string } }>('Runtime.evaluate', {
                 expression: 'globalThis',
                 returnByValue: false,
-            })) as { result: { objectId: string } }
+            })
 
             try {
-                const callParams: Record<string, unknown> = {
-                    functionDeclaration: script,
-                    objectId: globalResult.objectId,
-                    arguments: args.map((a) => ({ value: a })),
-                    returnByValue: true,
-                    awaitPromise: true,
-                }
-                if (timeout !== undefined) {
-                    callParams.timeout = timeout
-                }
-                const { result, exceptionDetails } = (await this.send(
+                return await this.evaluateCommand<T>(
                     'Runtime.callFunctionOn',
-                    callParams,
+                    {
+                        functionDeclaration: script,
+                        objectId: globalResult.objectId,
+                        arguments: args.map((a) => ({ value: a })),
+                        ...(timeout === undefined ? {} : { timeout }),
+                    },
                     sendTimeout,
                     userAction
-                )) as {
-                    result: CdpResultObject<T>
-                    exceptionDetails?: { text: string; exception?: { description?: string } }
-                }
-                if (exceptionDetails) {
-                    throw setErrorSource(new Error(formatCdpException(exceptionDetails)), 'page')
-                }
-                return extractCdpValue<T>(result)
+                )
             } finally {
                 this.send('Runtime.releaseObject', { objectId: globalResult.objectId }).catch(() => {})
             }
         }
 
-        const evalParams: Record<string, unknown> = {
-            expression: script,
-            returnByValue: true,
-            awaitPromise: true,
-        }
-        if (timeout !== undefined) {
-            evalParams.timeout = timeout
-        }
-        const { result, exceptionDetails } = (await this.send(
+        return this.evaluateCommand<T>(
             'Runtime.evaluate',
-            evalParams,
+            { expression: script, ...(timeout === undefined ? {} : { timeout }) },
             sendTimeout,
-            userAction
-        )) as {
-            result: CdpResultObject<T>
-            exceptionDetails?: { text: string; exception?: { description?: string } }
-        }
-
-        if (exceptionDetails) {
-            throw setErrorSource(new Error(formatCdpException(exceptionDetails)), 'page')
-        }
-        if (result?.type === 'function') {
-            onFunctionResult?.()
-        }
-        return extractCdpValue<T>(result)
-    }
-
-    /**
-     * 设置视口
-     */
-    async setViewport(width: number, height: number): Promise<void> {
-        this.ensureSession()
-        await this.send('Emulation.setDeviceMetricsOverride', {
-            width,
-            height,
-            deviceScaleFactor: 1,
-            mobile: false,
-        })
+            userAction,
+            onFunctionResult
+        )
     }
 
     /**
@@ -3294,7 +3334,8 @@ class SessionManager implements IBrowserDriver {
         params?: object,
         timeout?: number,
         dispatchedAction?: UserActionKind,
-        cleanup = false
+        cleanup = false,
+        onDispatch?: (client: CDPClient, sessionId: string) => void
     ): Promise<T> {
         const deadline = timeout === undefined ? undefined : Date.now() + timeout
         this.ensureSession()
@@ -3338,7 +3379,9 @@ class SessionManager implements IBrowserDriver {
         const sessionId = scoped ? frame.sessionId : this.sessionId!
         const nativeParams =
             scoped && method === 'Runtime.evaluate' ? { ...params, contextId: frame.contextId } : params
-        const operation = this.cdp!.send<T>(method, nativeParams, sessionId, remaining, cleanup, dispatchedAction)
+        const client = this.cdp!
+        onDispatch?.(client, sessionId)
+        const operation = client.send<T>(method, nativeParams, sessionId, remaining, cleanup, dispatchedAction)
         return blocking
             ? this.ensureEventController(this.currentTargetId!, this.sessionId!)
                   .race(operation)
@@ -3363,6 +3406,74 @@ class SessionManager implements IBrowserDriver {
     sendBrowserCommand<T>(method: string, params?: object, timeout?: number): Promise<T> {
         this.ensureConnected()
         return this.cdp!.send(method, params, undefined, timeout)
+    }
+
+    private async evaluateCommand<T>(
+        method: 'Runtime.evaluate' | 'Runtime.callFunctionOn',
+        params: Record<string, unknown>,
+        timeout: number | undefined,
+        userAction: UserActionKind | undefined,
+        onFunctionResult?: () => void
+    ): Promise<T> {
+        const objectGroup = userAction === 'evaluate' ? `mcp-evaluate-${randomUUID()}` : undefined
+        const deadline = timeout === undefined ? undefined : Date.now() + timeout
+        type Reply = {
+            result?: CdpResultObject<T>
+            exceptionDetails?: { text: string; exception?: { description?: string } }
+        }
+        let binding: { client: CDPClient; sessionId: string } | undefined
+        try {
+            const { result, exceptionDetails } = await this.send<Reply>(
+                method,
+                { ...params, objectGroup, returnByValue: objectGroup === undefined, awaitPromise: true },
+                timeout,
+                userAction,
+                false,
+                objectGroup
+                    ? (client, sessionId) => {
+                          binding = { client, sessionId }
+                      }
+                    : undefined
+            )
+            if (exceptionDetails) {
+                throw setErrorSource(new Error(formatCdpException(exceptionDetails)), 'page')
+            }
+            if (result?.type === 'function') {
+                onFunctionResult?.()
+            }
+            if (!objectGroup || !result?.objectId) {
+                return extractCdpValue<T>(result)
+            }
+            try {
+                if (isKnownNonSerializableRemoteObject(result) || result.type === 'function') {
+                    throw new NonSerializableEvaluateResultError(result)
+                }
+                if (!binding) {
+                    throw new CDPError('The evaluation result has no originating CDP session')
+                }
+                const value = await binding.client.send<Reply>(
+                    'Runtime.callFunctionOn',
+                    {
+                        objectId: result.objectId,
+                        objectGroup,
+                        functionDeclaration: 'function(){return this}',
+                        returnByValue: true,
+                    },
+                    binding.sessionId,
+                    deadline === undefined ? undefined : remainingNavigationTimeout(deadline)
+                )
+                if (value.exceptionDetails) {
+                    throw new CDPError(formatCdpException(value.exceptionDetails))
+                }
+                return extractCdpValue<T>(value.result)
+            } catch (error) {
+                throw setErrorPageContext(error, { failureStage: 'output' })
+            }
+        } finally {
+            binding?.client
+                .send('Runtime.releaseObjectGroup', { objectGroup }, binding.sessionId, 1000, true)
+                .catch(() => console.warn('[MCP] CDP evaluate result cleanup failed'))
+        }
     }
 
     private async mapFramePoints(
@@ -3660,6 +3771,11 @@ class SessionManager implements IBrowserDriver {
     }
 
     private async cookieContext(scope?: CookieScope): Promise<string | undefined> {
+        if (scope?.targetId === undefined && scope?.browserContextId === undefined) {
+            this.ensureSession()
+        } else {
+            this.ensureConnected()
+        }
         if (scope?.storeId !== undefined) {
             throw new DriverCapabilityError('CookieStore IDs belong to Extension; CDP uses browserContextId')
         }

@@ -62,9 +62,11 @@ export function isNativeExecutionResultUnknown(error: unknown): boolean {
 export function getUnconfirmedAction(error: unknown, stage: string) {
     const typed = error instanceof BrowserError || error instanceof StructuredToolError ? error : undefined
     const context = typed?.context
+    const readRpc = error instanceof ExtensionReadError && !error.responseReceived ? error.context.readRpc : undefined
     if (
         getErrorSource(error) === 'page' ||
-        (context?.actionExecuted !== 'unknown' &&
+        (!readRpc &&
+            context?.actionExecuted !== 'unknown' &&
             context?.actionStatus !== 'unknown' &&
             !isNativeExecutionResultUnknown(error))
     ) {
@@ -74,8 +76,9 @@ export function getUnconfirmedAction(error: unknown, stage: string) {
         stage,
         code: typed?.code ?? 'UNKNOWN_ERROR',
         actionExecuted: typeof context?.actionExecuted === 'boolean' ? context.actionExecuted : 'unknown',
-        actionStatus: 'unknown',
+        actionStatus: readRpc ? 'failed' : 'unknown',
         ...(typeof context?.failureStage === 'string' ? { failureStage: context.failureStage } : {}),
+        ...(readRpc ? { readRpc } : {}),
         retryable: false,
     }
 }
@@ -178,6 +181,31 @@ export class StructuredToolError extends Error {
                 context: this.context,
             },
         }
+    }
+}
+
+export class ExtensionReadError extends StructuredToolError {
+    constructor(
+        action: string,
+        message: string,
+        source: 'budget' | 'cancelled' | 'transport',
+        readonly responseReceived = false,
+        context: ErrorContext = {}
+    ) {
+        super(
+            source === 'budget' ? 'TIMEOUT' : source === 'cancelled' ? 'REQUEST_CANCELLED' : 'READ_INTERRUPTED',
+            message,
+            '请检查 Extension 连接和页面状态后重新读取',
+            {
+                ...context,
+                actionExecuted: false,
+                actionStatus: 'failed',
+                retryable: false,
+                failureStage: context.failureStage ?? 'rpc',
+                readRpc: { action, responseReceived },
+            }
+        )
+        setErrorSource(this, source)
     }
 }
 
@@ -519,6 +547,9 @@ export function formatErrorResponse(
         delete publicContext.actionStatus
         delete publicContext.failureStage
         delete publicContext.retryable
+        if (auxiliaryAction.readRpc) {
+            delete publicContext.readRpc
+        }
         body.error = { ...body.error, context: { ...publicContext, auxiliaryAction } }
     } else if (context) {
         body.error = { ...body.error, context: sanitizePageUrls(context) }

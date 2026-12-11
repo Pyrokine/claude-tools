@@ -271,6 +271,7 @@ export interface InputEvent {
     to?: Target
     // 移动参数
     steps?: number
+    inputMode?: 'stealth' | 'precise'
     // 滚轮参数
     deltaX?: number
     deltaY?: number

@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { BrowserRequestContext, UserActionKind } from '../core/browser-driver.js'
 import { sanitizeErrorMessage } from '../core/error-sanitizer.js'
-import { CDPError, setErrorSource, StructuredToolError } from '../core/errors.js'
+import { CDPError, ExtensionReadError, setErrorSource, StructuredToolError } from '../core/errors.js'
 import { ExtensionDisconnectedError } from '../core/extension-errors.js'
 import { DEFAULT_TIMEOUT } from '../core/types.js'
 
@@ -78,7 +78,47 @@ export function resolveExtensionBundleStatus(
     return extensionHash === expectedHash ? 'match' : 'stale'
 }
 
+// Only fixed queries belong here; some RPCs with read-like names can also change state.
+const READ_ONLY_RPC_ACTIONS = new Set([
+    'tabs_list',
+    'tabs_topology',
+    'page_snapshot',
+    'find',
+    'read_page',
+    'get_text',
+    'get_html',
+    'get_html_with_images',
+    'get_attribute',
+    'get_metadata',
+    'get_computed_style',
+    'resolve_frame',
+    'frame_visible_clip',
+    'get_all_frames',
+    'screenshot_document',
+    'check_actionability',
+    'network_challenge_state',
+    'challenge_inspect',
+])
+
+export function isReadOnlyRpcAction(action: string): boolean {
+    return READ_ONLY_RPC_ACTIONS.has(action)
+}
+
+function missingCommandResponse(action: string, reason: string, source: 'budget' | 'cancelled' | 'transport'): Error {
+    if (isReadOnlyRpcAction(action)) {
+        return new ExtensionReadError(action, reason, source)
+    }
+    const error = new StructuredToolError('EXECUTION_RESULT_UNKNOWN', reason, '请回读实际页面，勿自动重放操作', {
+        actionExecuted: 'unknown',
+        actionStatus: 'unknown',
+        retryable: false,
+        failureStage: 'rpc',
+    })
+    return source === 'transport' ? error : setErrorSource(error, source)
+}
+
 interface MessageHandler {
+    action: string
     resolve: (value: unknown) => void
     reject: (error: Error) => void
     timeout: NodeJS.Timeout
@@ -278,22 +318,9 @@ export class ExtensionHttpServer extends EventEmitter {
                         console.warn('[HTTP] Cancellation delivery failed:', error)
                     }
                 }
-                const error = setErrorSource(
-                    handler.sent
-                        ? new StructuredToolError(
-                              'EXECUTION_RESULT_UNKNOWN',
-                              reason,
-                              '请回读实际页面，勿自动重放操作',
-                              {
-                                  actionExecuted: 'unknown',
-                                  actionStatus: 'unknown',
-                                  retryable: false,
-                                  failureStage: 'rpc',
-                              }
-                          )
-                        : new Error(reason),
-                    source
-                )
+                const error = handler.sent
+                    ? missingCommandResponse(handler.action, reason, source)
+                    : setErrorSource(new Error(reason), source)
                 if (scope && source === 'budget') {
                     scope.budgetError ??= error
                 }
@@ -305,6 +332,7 @@ export class ExtensionHttpServer extends EventEmitter {
                 remaining
             )
             const handler: MessageHandler = {
+                action,
                 resolve: (result) => {
                     if (inputAction && (result as { success?: boolean } | null)?.success !== false) {
                         inputAction.acknowledged = true
@@ -763,7 +791,25 @@ export class ExtensionHttpServer extends EventEmitter {
                 if (message.success) {
                     handler.resolve(message.data)
                 } else {
-                    handler.reject(parseExtensionError(message.error))
+                    const error = parseExtensionError(message.error)
+                    if (
+                        error instanceof ExtensionStructuredError &&
+                        (error.code === 'TIMEOUT' || error.code === 'REQUEST_CANCELLED') &&
+                        error.context.actionExecuted === false &&
+                        isReadOnlyRpcAction(handler.action)
+                    ) {
+                        handler.reject(
+                            new ExtensionReadError(
+                                handler.action,
+                                error.message,
+                                error.code === 'TIMEOUT' ? 'budget' : 'cancelled',
+                                true,
+                                error.context
+                            )
+                        )
+                    } else {
+                        handler.reject(error)
+                    }
                 }
             }
         } catch (error) {
@@ -823,12 +869,7 @@ export class ExtensionHttpServer extends EventEmitter {
         for (const [, handler] of this.messageHandlers) {
             handler.cleanup()
             const err = handler.sent
-                ? new StructuredToolError('EXECUTION_RESULT_UNKNOWN', reason, '请回读实际页面，勿自动重放操作', {
-                      actionExecuted: 'unknown',
-                      actionStatus: 'unknown',
-                      retryable: false,
-                      failureStage: 'rpc',
-                  })
+                ? missingCommandResponse(handler.action, reason, 'transport')
                 : isDisconnect
                   ? new ExtensionDisconnectedError(reason)
                   : new Error(reason)

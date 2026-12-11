@@ -311,7 +311,9 @@ test('F041 extract read_page timeout and unknown target waits never replay dispa
             const response = await registeredTool(registerExtractTool)({ type: 'state', timeout: 50 });
             const body = JSON.parse(response.content[0].text);
             assert.equal(response.isError, true);
-            assert.equal(body.error.context.actionStatus, 'unknown');
+            assert.equal(body.error.code, 'TIMEOUT');
+            assert.equal(body.error.context.actionStatus, 'failed');
+            assert.deepEqual(body.error.context.readRpc, { action: 'read_page', responseReceived: false });
             assert.equal(body.error.context.retryable, false);
             assert.equal(dispatched, 1);
             assert.ok(performance.now() - started < 1000);
@@ -836,6 +838,8 @@ test('QL-CH-01 indexed CDP find preserves its text semantics beyond both candida
         getAttribute: () => null,
         hasAttribute: () => false,
         matches: () => true,
+        closest: () => null,
+        querySelector: () => null,
         getRootNode: () => document,
         getBoundingClientRect: () => ({ x: index, y: 0, width: 10, height: 10 }),
     }));
@@ -1419,6 +1423,82 @@ test('F3 CDP tools retain full match counts and collect diagnostics before leavi
             restore();
             restoreSession();
             restoreClock();
+        }
+    });
+});
+
+test('ch-target-01 Extension content extraction distinguishes a missing element from empty content', async () => {
+    await withPageFixture('extension', async ({ unified, state }) => {
+        let frame;
+        const restore = patchProperties(unified, {
+            withFrame: async (requested, run) => {
+                frame = requested;
+                try {
+                    return await run();
+                } finally {
+                    frame = undefined;
+                }
+            },
+            find: async (selector, _text, _xpath, timeout, _semantic, nth) => {
+                assert.equal(state.current, '202');
+                assert.equal(frame, 2);
+                if (nth === undefined) {
+                    assert.ok(timeout > 0 && timeout <= 1000);
+                    if (selector === '#diagnostic-unavailable') {
+                        throw new Error('Diagnostic read unavailable');
+                    }
+                    return Array.from({ length: 15 }, () => ({ tag: 'button', text: 'candidate' }));
+                }
+                return selector === '#empty' && nth === 0 ? [{ refId: 'empty-ref' }] : [];
+            },
+            getTextByRef: async (refId) => {
+                assert.equal(refId, 'empty-ref');
+                return '';
+            },
+            getAttributeByRef: async (refId, attribute) => {
+                assert.equal(refId, 'empty-ref');
+                assert.equal(attribute, 'data-missing');
+                return null;
+            },
+        });
+        try {
+            const extract = registeredTool(registerExtractTool);
+            const read = async (args) => {
+                const response = await extract({ targetId: '202', frame: 2, ...args });
+                assert.equal(state.current, '101');
+                assert.equal(frame, undefined);
+                return { isError: response.isError, ...JSON.parse(response.content[0].text) };
+            };
+            const target = { css: 'button', nth: 30 };
+            for (const args of [
+                { type: 'text' },
+                { type: 'html' },
+                { type: 'frameHtml' },
+                { type: 'attribute', attribute: 'data-missing' },
+                { type: 'attribute', attribute: 'computed:color' },
+            ]) {
+                const result = await read({ ...args, target });
+                assert.equal(result.isError, true, JSON.stringify(result));
+                assert.equal(result.error.code, 'ELEMENT_NOT_FOUND');
+                const { context } = result.error;
+                assert.deepEqual(context.locator, target);
+                assert.deepEqual([context.tabId, context.frame, context.nth, context.matchCount], ['202', 2, 30, 15]);
+                assert.equal(context.currentUrl, 'https://example.com/202');
+                assert.equal(context.candidates.length, 10);
+            }
+            const missing = await read({ type: 'text', target: { css: '#diagnostic-unavailable' } });
+            assert.equal(missing.error.code, 'ELEMENT_NOT_FOUND');
+            assert.equal(missing.error.context.matchCount, null);
+            assert.match(missing.error.context.diagnosticError, /Diagnostic read unavailable/);
+            const empty = { css: '#empty' };
+            const text = await read({ type: 'text', target: empty });
+            assert.equal(text.success, true);
+            assert.equal(text.content, '');
+            const attr = await read({ type: 'attribute', target: empty, attribute: 'data-missing' });
+            assert.equal(attr.success, true);
+            assert.equal(attr.value, null);
+        } finally {
+            restore();
         }
     });
 });
@@ -2197,6 +2277,60 @@ test('C-R10 public frame preparation inherits the original request deadline', as
                     assert.equal(unified.getCurrentTargetId(), '101');
                 } finally {
                     restoreEvaluate();
+                    restore();
+                }
+            });
+        });
+    }
+});
+
+test('CH-03 evaluate reports pre-dispatch cancellation without interpreting the reason as a page error', async (t) => {
+    for (const mode of ['extension', 'cdp']) {
+        await t.test(mode, async () => {
+            await withPageFixture(mode, async ({ unified }) => {
+                const entered = deferred();
+                const release = deferred();
+                const predecessor = unified.withTabLock(async () => {
+                    entered.resolve();
+                    await release.promise;
+                });
+                const scripts = [];
+                const restore = patchProperties(unified, {
+                    evaluate: async (script) => {
+                        scripts.push(script);
+                        return 42;
+                    },
+                });
+                const evaluate = registeredTool(registerEvaluateTool);
+                try {
+                    await entered.promise;
+                    for (const stage of ['pre-cancelled', 'queued']) {
+                        const controller = new AbortController();
+                        const reason = `Error: owned cancellation while ${stage}`;
+                        if (stage === 'pre-cancelled') {
+                            controller.abort(reason);
+                        }
+                        const pending = evaluate({ script: 'cancelled-script' }, { signal: controller.signal });
+                        if (stage === 'queued') {
+                            controller.abort(reason);
+                        }
+                        const response = await pending;
+                        const body = JSON.parse(response.content[0].text);
+                        assert.equal(response.isError, true);
+                        assert.equal(body.error.message, reason);
+                        assert.equal(body.actionExecuted, false);
+                        assert.equal(body.actionStatus, 'not_started');
+                        assert.equal(body.retryable, false);
+                        assert.deepEqual(scripts, []);
+                    }
+                    release.resolve();
+                    await predecessor;
+                    const successor = await evaluate({ script: 'successor-script' });
+                    assert.equal(JSON.parse(successor.content[0].text).result, 42);
+                    assert.deepEqual(scripts, ['successor-script']);
+                } finally {
+                    release.resolve();
+                    await predecessor;
                     restore();
                 }
             });
@@ -3426,7 +3560,8 @@ test('ER-06 native result serialization survives Extension transport and action 
     assert.ok(nativeFailure instanceof CDPError);
     assert.equal(server.messageHandlers.size, 0);
     assert.deepEqual(JSON.parse(formatErrorResponse(nativeFailure).content[0].text), detail);
-    const executed = { actionExecuted: true, actionStatus: 'unknown', retryable: false, failureStage: 'action' };
+    const receipt = { actionExecuted: true, actionStatus: 'unknown', retryable: false };
+    const executed = { ...receipt, failureStage: 'action' };
     assert.deepEqual(classifyEvaluateFailure(nativeFailure), executed);
     const frameFailure = new CDPError(detail.error.message, {
         ...detail.error.context,
@@ -3461,16 +3596,24 @@ test('ER-06 native result serialization survives Extension transport and action 
             },
         });
         try {
-            for (const response of [
-                await evaluate({ targetId: '202', expectedRevision: 'r202', script: '++window.sideEffect' }),
-                await manage({ action: 'cdp', targetId: '202', cdpMethod: 'Runtime.evaluate' }),
-            ]) {
+            const evaluation = await evaluate({
+                targetId: '202',
+                expectedRevision: 'r202',
+                script: '++window.sideEffect',
+            });
+            const rawCdp = await manage({ action: 'cdp', targetId: '202', cdpMethod: 'Runtime.evaluate' });
+            for (const response of [evaluation, rawCdp]) {
                 const body = JSON.parse(response.content[0].text);
                 assert.equal(response.isError, true);
                 assert.equal(body.actionExecuted, true);
                 assert.equal(body.actionStatus, 'unknown');
                 assert.equal(body.retryable, false);
-                assert.deepEqual(body.error, detail.error);
+                assert.deepEqual(
+                    body.error,
+                    response === rawCdp
+                        ? { ...detail.error, context: { ...detail.error.context, ...receipt } }
+                        : detail.error
+                );
             }
             assert.equal(executions, 2);
         } finally {
@@ -3616,19 +3759,36 @@ test('C21 native script termination preserves error codes and unknown execution 
                     for (const { error, native } of cases) {
                         failure = error;
                         const expectedError = JSON.parse(formatErrorResponse(error).content[0].text).error;
-                        for (const response of [
-                            await evaluate({ targetId: '202', expectedRevision: 'r202', script: 'owned-action' }),
-                            await manage({ action: 'cdp', targetId: '202', cdpMethod: 'Runtime.evaluate' }),
-                        ]) {
+                        const evaluation = await evaluate({
+                            targetId: '202',
+                            expectedRevision: 'r202',
+                            script: 'owned-action',
+                        });
+                        const rawCdp = await manage({ action: 'cdp', targetId: '202', cdpMethod: 'Runtime.evaluate' });
+                        for (const response of [evaluation, rawCdp]) {
                             const body = JSON.parse(response.content[0].text);
                             assert.equal(response.isError, true);
-                            assert.deepEqual(body.error, expectedError);
                             assert.equal(body.pageContext.targetId, '202');
                             if (native) {
-                                assert.equal(body.actionExecuted, true);
-                                assert.equal(body.actionStatus, 'unknown');
-                                assert.equal(body.retryable, false);
+                                const receipt = {
+                                    actionExecuted: response === rawCdp ? 'unknown' : true,
+                                    actionStatus: 'unknown',
+                                    retryable: false,
+                                };
+                                assert.equal(body.actionExecuted, receipt.actionExecuted);
+                                assert.equal(body.actionStatus, receipt.actionStatus);
+                                assert.equal(body.retryable, receipt.retryable);
+                                if (response === rawCdp) {
+                                    assert.deepEqual(body.error, {
+                                        ...expectedError,
+                                        context: { ...expectedError.context, ...receipt },
+                                        suggestion: '请回读实际页面和操作结果，勿自动重放操作',
+                                    });
+                                } else {
+                                    assert.deepEqual(body.error, expectedError);
+                                }
                             } else {
+                                assert.deepEqual(body.error, expectedError);
                                 assert.notEqual(body.actionStatus, 'unknown');
                             }
                         }
@@ -4498,9 +4658,10 @@ test('C31F9 budget receipts stop diagnostics and context reads at deadline minus
             const operations = [
                 withNavigationBudget(() => pending, 1030),
                 waitForNavigationQueue(pending, 1030),
+                withNavigationBudget(() => pending, 1030, undefined, 'read'),
                 server.sendCommand('page_snapshot', { tabId: 101 }, 30),
             ].map((operation) => operation.catch((error) => error));
-            assert.equal(scheduled.size, 3);
+            assert.equal(scheduled.size, 4);
             now = 1029;
             const callbacks = [...scheduled.values()];
             scheduled.clear();
@@ -4510,13 +4671,20 @@ test('C31F9 budget receipts stop diagnostics and context reads at deadline minus
             const errors = await Promise.all(operations);
             assert.deepEqual(
                 errors.map((error) => error.code),
-                ['TIMEOUT', 'TIMEOUT', 'EXECUTION_RESULT_UNKNOWN']
+                ['TIMEOUT', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT']
             );
             assert.equal(getErrorSource(errors[0]), 'budget');
             assert.equal(getErrorSource(errors[2]), 'budget');
-            // Transport failures carry the execution context checked here.
+            assert.equal(getErrorSource(errors[3]), 'budget');
+            // noinspection JSUnresolvedReference -- Both expiry paths carry the known read state.
+            assert.deepEqual(
+                errors.map((error) => error.context.actionExecuted),
+                ['unknown', false, false, false]
+            );
+            // noinspection JSUnresolvedReference -- The budget timer alone has no RPC acknowledgement facts.
+            assert.equal(errors[2].context.readRpc, undefined);
             // noinspection JSUnresolvedReference
-            assert.equal(errors[2].context.actionExecuted, 'unknown');
+            assert.deepEqual(errors[3].context.readRpc, { action: 'page_snapshot', responseReceived: false });
             assert.equal(messages.at(-1).type, 'cancel');
             // noinspection JSUnresolvedReference -- White-box lifecycle state; production members remain private.
             assert.equal(server.messageHandlers.size, 0);
@@ -9880,6 +10048,8 @@ test('C4 public extract keeps targeted reads on Extension read actions', async (
     const session = getUnifiedSession();
     const calls = [];
     let granted = true;
+    let evaluations = 0;
+    const page = { url: 'https://example.com/a', title: 'Owned read-only page', managed: false };
     const bridge = {
         isConnected: () => true,
         async find(selector, text, xpath, timeout, semanticOrPoint, matchIndex) {
@@ -9948,13 +10118,16 @@ test('C4 public extract keeps targeted reads on Extension read actions', async (
         activeMode: 'extension',
         getMode: () => 'extension',
         getCurrentTargetId: () => '902',
-        getPageSnapshot: async (targetId) => ({ targetId, url: 'https://example.com/a', revision: 'r1' }),
+        getState: () => page,
+        getLiveState: async () => page,
+        getPageSnapshot: async (targetId) => ({ targetId, url: page.url, revision: 'r1' }),
         listTargets: async () => [{ targetId: '902' }],
         listTopology: async () => ({ activeTargetId: '902' }),
         withTabId: async (_targetId, action) => action(),
         withFrame: async (_frame, action) => action(),
         getDriver: async () => bridge,
         evaluate: async () => {
+            ++evaluations;
             throw new Error('arbitrary evaluate is not authorized');
         },
     };
@@ -10012,7 +10185,12 @@ test('C4 public extract keeps targeted reads on Extension read actions', async (
             'selected subtree'
         );
         assert.deepEqual(calls.at(-1), { action: 'readPage', refId: 'ref_0' });
-        assert.equal((await extract({ type: 'text', target: { css: '.item', nth: 100 } })).payload.content, '');
+        const missingText = await extract({ type: 'text', target: { css: '.item', nth: 100 } });
+        assert.equal(missingText.response.isError, true);
+        assert.equal(missingText.payload.error.code, 'ELEMENT_NOT_FOUND');
+        assert.equal(missingText.payload.error.context.managed, false);
+        assert.equal(missingText.payload.error.context.matchCount, 1);
+        assert.equal(calls.at(-1).matchIndex, undefined);
         const previousReads = calls.filter((call) => call.action === 'readPage').length;
         const missing = await extract({ type: 'state', target: { css: '.item', nth: 100 } });
         assert.equal(missing.response.isError, true);
@@ -10020,6 +10198,7 @@ test('C4 public extract keeps targeted reads on Extension read actions', async (
 
         granted = false;
         assert.equal((await extract({ type: 'html', target: { css: '.item' } })).response.isError, true);
+        assert.equal(evaluations, 0);
     } finally {
         for (const [key, descriptor] of original) {
             if (descriptor) {
@@ -10766,8 +10945,14 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
     for (const name of ['evaluate', 'input']) {
         const adjacent =
             name === 'evaluate'
-                ? ['args-global']
-                : ['event-find', 'event-find-after-key', 'event-script-global', 'event-script-main'];
+                ? ['args-global', 'challenge-disconnect']
+                : [
+                      'event-find',
+                      'event-find-after-key',
+                      'event-script-global',
+                      'event-script-main',
+                      'challenge-disconnect',
+                  ];
         for (const stage of [...stages, ...adjacent]) {
             const row = {
                 name: `${name}/${stage}`,
@@ -10887,7 +11072,8 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
                                     (stage === 'targetlist' && message.action === 'tabs_list' && lists === 1) ||
                                     (stage === 'targetselect' && message.action === 'tabs_list' && lists === 2) ||
                                     (stage === 'frame' && message.action === 'resolve_frame') ||
-                                    (stage === 'challenge-state' && message.action === 'network_challenge_state') ||
+                                    (['challenge-state', 'challenge-disconnect'].includes(stage) &&
+                                        message.action === 'network_challenge_state') ||
                                     (stage === 'title' && message.action === 'tabs_list' && lists === 2) ||
                                     (stage === 'inspect' && message.action === 'challenge_inspect') ||
                                     (stage === 'main' && principal) ||
@@ -10903,6 +11089,11 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
                                 if (holdEnabled && selected) {
                                     held = message;
                                     heldResolve();
+                                    if (stage === 'challenge-disconnect') {
+                                        globalThis.queueMicrotask(() =>
+                                            rpc.rejectPendingHandlers('Extension disconnected')
+                                        );
+                                    }
                                     return;
                                 }
                                 deliver(message);
@@ -10952,7 +11143,9 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
                             await server.connect(serverTransport);
                             await client.connect(clientTransport);
                             const targetId = stage === 'targetselect' ? '202' : '101';
-                            const challenge = ['challenge-state', 'title', 'inspect'].includes(stage);
+                            const challenge = ['challenge-state', 'challenge-disconnect', 'title', 'inspect'].includes(
+                                stage
+                            );
                             const args = {
                                 targetId,
                                 timeout: 300,
@@ -11042,6 +11235,26 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
                                         );
                                     }
                                 }
+                            }
+                            if (['challenge-state', 'challenge-disconnect', 'title'].includes(stage)) {
+                                const error = row.response.error;
+                                assert.equal(
+                                    error.code,
+                                    stage === 'challenge-disconnect' ? 'READ_INTERRUPTED' : 'TIMEOUT'
+                                );
+                                assert.equal(error.context.actionStatus, 'not_started');
+                                assert.equal(error.context.verificationActionExecuted, false);
+                                assert.equal(error.context.verificationActionStatus, 'failed');
+                                if (stage === 'challenge-disconnect') {
+                                    assert.deepEqual(error.context.readRpc, {
+                                        action: 'network_challenge_state',
+                                        responseReceived: false,
+                                    });
+                                }
+                                assert.equal(
+                                    row.rpc.filter((message) => message.action === 'network_challenge_state').length,
+                                    1
+                                );
                             }
                             row.elapsedMs = performance.now() - started;
                             assert.ok(held, `Selected RPC missing: ${JSON.stringify(row.rpc)}`);
@@ -11165,11 +11378,93 @@ test('C31F9 SDK preparation matrix preserves principal dispatch, cancellation an
             ) + '\n'
         );
     }
-    assert.equal(sdkCalls, 29);
-    assert.equal(registeredCalls, 29);
-    assert.equal(checks.length, 29);
+    assert.equal(sdkCalls, 31);
+    assert.equal(registeredCalls, 31);
+    assert.equal(checks.length, 31);
     assert.equal(checks.filter((row) => row.group === 'fixed24').length, 24);
-    assert.equal(checks.filter((row) => row.group === 'adjacent').length, 5);
+    assert.equal(checks.filter((row) => row.group === 'adjacent').length, 7);
+});
+
+test('READCANCEL registered extract reports a failed find without retrying it', async (t) => {
+    for (const stop of ['timeout', 'disconnect']) {
+        await t.test(stop, async () => {
+            await withPageFixture('extension', async ({ unified }) => {
+                const bridge = new ExtensionBridge({ requestContext: () => unified.tabLockContext.getStore() });
+                const rpc = bridge.httpServer;
+                const tab = { id: 101, url: 'https://example.com/read-fixture', title: 'Fixture', managed: true };
+                const snapshot = { targetId: '101', url: tab.url, revision: 'r101' };
+                const matches = [
+                    { refId: 'ref_101', text: 'Owned text', tag: 'p', rect: { x: 0, y: 0, width: 10, height: 10 } },
+                ];
+                let held;
+                let healthy = false;
+                const sent = [];
+                const deliver = (id, data) => rpc.handleMessage(JSON.stringify({ id, success: true, data }));
+                rpc.clientSocket = {
+                    readyState: 1,
+                    send(text) {
+                        const message = JSON.parse(text);
+                        sent.push(message);
+                        if (message.type === 'cancel') {
+                            return;
+                        }
+                        globalThis.queueMicrotask(() => {
+                            const { id, action, params } = message;
+                            if (action === 'find') {
+                                assert.equal(params.tabId, tab.id);
+                                if (healthy) {
+                                    deliver(id, matches);
+                                } else {
+                                    held = message;
+                                    if (stop === 'disconnect') {
+                                        rpc.rejectPendingHandlers('Connection replaced by new client');
+                                    }
+                                }
+                                return;
+                            }
+                            const replies = {
+                                page_snapshot: snapshot,
+                                tabs_list: [tab],
+                                get_text: { text: matches[0].text },
+                            };
+                            assert.ok(action in replies, action);
+                            deliver(id, replies[action]);
+                        });
+                    },
+                };
+                bridge.setCurrentTargetId('101');
+                const restore = patchProperties(unified, { extensionBridge: bridge, getDriver: async () => bridge });
+                try {
+                    const extract = registeredTool(registerExtractTool);
+                    const request = { type: 'text', targetId: '101', target: { css: '#owned' }, timeout: 300 };
+                    const result = await extract(request);
+                    const body = JSON.parse(result.content[0].text);
+                    assert.equal(result.isError, true);
+                    assert.equal(body.error.code, stop === 'timeout' ? 'TIMEOUT' : 'READ_INTERRUPTED');
+                    assert.equal(body.error.context.actionStatus, 'failed');
+                    assert.deepEqual(body.error.context.readRpc, { action: 'find', responseReceived: false });
+                    assert.equal(body.pageContext.before.targetId, '101');
+                    assert.equal(sent.filter((message) => message.action === 'find').length, 1);
+                    assert.equal(
+                        sent.some((message) => message.action === 'get_text'),
+                        false
+                    );
+                    assert.equal(
+                        sent.some((message) => message.type === 'cancel' && message.id === held.id),
+                        stop === 'timeout'
+                    );
+                    deliver(held.id, [{ ...matches[0], refId: 'late-ref', text: 'Late result' }]);
+                    healthy = true;
+                    const following = JSON.parse((await extract(request)).content[0].text);
+                    assert.equal(following.content, 'Owned text');
+                    assert.equal(following.pageContext.after.targetId, '101');
+                    assert.equal(sent.find((message) => message.action === 'get_text').params.refId, 'ref_101');
+                } finally {
+                    restore();
+                }
+            });
+        });
+    }
 });
 
 test('C31F9 CSP text keeps page exception origin through production evaluation and formatting', async (t) => {
@@ -11665,10 +11960,11 @@ test('C31F8 late condition snapshot ACKs never dispatch the main action or retai
                 assert.equal(body.failureStage, 'precondition');
                 assert.equal(body.pageContext.contextPhase, 'precondition');
                 assert.deepEqual(body.pageContext.before, snapshot);
-                assert.equal(body.error.code, 'EXECUTION_RESULT_UNKNOWN');
-                assert.equal(body.error.context.actionExecuted, 'unknown');
-                assert.equal(body.error.context.actionStatus, 'unknown');
+                assert.equal(body.error.code, 'TIMEOUT');
+                assert.equal(body.error.context.actionExecuted, false);
+                assert.equal(body.error.context.actionStatus, 'failed');
                 assert.equal(body.error.context.failureStage, 'rpc');
+                assert.deepEqual(body.error.context.readRpc, { action: 'page_snapshot', responseReceived: false });
                 assert.deepEqual(
                     calls.filter((message) => message.action).map((message) => message.action),
                     ['page_snapshot', 'tabs_list', 'page_snapshot']
@@ -14198,6 +14494,7 @@ test('T01 smoke helper uses the SDK transport for initialize and tools/list', as
         assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), [
             'browse',
             'cookies',
+            'devtools',
             'evaluate',
             'extract',
             'input',

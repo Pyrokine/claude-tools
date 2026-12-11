@@ -100,6 +100,18 @@ async function fixture(run, mode = 'cdp') {
                     .map((entry) => ({ ...entry })),
             };
         }
+        if (method === 'Storage.setCookies') {
+            for (const entry of params.cookies) {
+                state.cookies.push(
+                    cookie(entry.name, entry.path, {
+                        value: entry.value,
+                        domain: entry.domain ?? new URL(entry.url).hostname,
+                        context: params.browserContextId,
+                    })
+                );
+            }
+            return {};
+        }
         if (method === 'Network.deleteCookies') {
             ++state.deletes;
             if (state.rejectAt === state.deletes) {
@@ -324,6 +336,43 @@ for (const action of ['clear', 'delete']) {
                 calls.find(({ method }) => method === 'Target.detachFromTarget').params.sessionId,
                 'temporary'
             );
+        });
+    });
+}
+
+for (const scope of [{ targetId: 'other-page' }, { browserContextId: 'other-context' }]) {
+    test(`C31-01 explicit ${Object.keys(scope)[0]} works without a default page`, async () => {
+        await fixture(async ({ invoke, state, calls, session }) => {
+            session.sessionId = null;
+            session.currentTargetId = null;
+            session.targetSessions.clear();
+            state.sessionContexts.clear();
+            state.targets = [{ targetId: 'other-page', browserContextId: 'other-context', type: 'page' }];
+            state.cookies = [cookie('mcp_test_scope'), cookie('mcp_test_clear')];
+            const url = 'https://example.com/';
+            const unscoped = await invoke({ action: 'get', name: 'mcp_test_scope' });
+            assert.equal(unscoped.body.error.code, 'SESSION_NOT_FOUND');
+            assert.equal(calls.length, 0);
+            for (const name of ['mcp_test_scope', 'mcp_test_clear']) {
+                const set = await invoke({ action: 'set', url, name, value: 'explicit', ...scope });
+                assert.equal(set.body.success, true, JSON.stringify(set.body));
+                const get = await invoke({ action: 'get', url, name, ...scope });
+                assert.deepEqual(
+                    get.body.cookies.map((entry) => entry.value),
+                    ['explicit']
+                );
+            }
+            const deleted = await invoke({ action: 'delete', url, name: 'mcp_test_scope', ...scope });
+            assert.equal(deleted.body.success, true, JSON.stringify(deleted.body));
+            const cleared = await invoke({ action: 'clear', url, name: 'mcp_test_clear', ...scope });
+            assert.equal(cleared.body.count, 1, JSON.stringify(cleared.body));
+            assert.deepEqual(state.cookies, [cookie('mcp_test_scope'), cookie('mcp_test_clear')]);
+            assert.equal(session.currentTargetId, null);
+            assert.equal(session.sessionId, null);
+            assert.equal(session.targetSessions.size, 0);
+            assert.equal(state.sessionContexts.size, 0);
+            assert.equal(calls.filter(({ method }) => method === 'Target.attachToTarget').length, 2);
+            assert.equal(calls.filter(({ method }) => method === 'Target.detachFromTarget').length, 2);
         });
     });
 }

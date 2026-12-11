@@ -9,6 +9,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { stat } from 'fs/promises'
 import { z } from 'zod'
+import { CDPError, StructuredToolError } from '../core/errors.js'
 import {
     DEFAULT_TIMEOUT,
     formatErrorResponse,
@@ -28,7 +29,10 @@ import { pageTargetIdSchema, resolvePageTargetId, scopedPathDescription } from '
  */
 const logsSchema = z.object({
     type: z.enum(['console', 'network', 'dialog', 'download']).describe('日志类型'),
-    view: z.enum(['summary', 'details', 'requestBody', 'responseBody', 'stream', 'paused', 'auth']).optional(),
+    view: z
+        .enum(['summary', 'details', 'requestBody', 'responseBody', 'stream', 'paused', 'auth'])
+        .optional()
+        .describe('requestBody 读取发出的正文，responseBody 读取收到的正文；两项由 Chrome 分别提供'),
     ref: z.string().min(1).optional(),
     level: z.enum(['all', 'error', 'warning', 'info', 'debug']).optional().describe('日志级别过滤（console）'),
     urlPattern: z.string().optional().describe('URL 模式过滤（network），支持通配符'),
@@ -91,6 +95,40 @@ function boundInlineNetworkSummary(logs: unknown): unknown {
     return Array.isArray(logs)
         ? logs.map((entry) => (typeof entry?.url === 'string' ? boundInlineNetworkRequest(entry) : entry))
         : logs
+}
+
+function networkBodyReadError(error: unknown, view: 'requestBody' | 'responseBody', ref?: string): unknown {
+    const requestBody = view === 'requestBody'
+    const method = requestBody ? 'Network.getRequestPostData' : 'Network.getResponseBody'
+    let nativeMessage: unknown
+    if (error instanceof CDPError) {
+        if (error.context.method === method && error.context.nativeCode === -32000) {
+            nativeMessage = error.message.slice(method.length + 2)
+        }
+    } else if (error instanceof Error) {
+        try {
+            const native = JSON.parse(error.message) as { code?: unknown; message?: unknown } | null
+            if (native?.code === -32000) {
+                nativeMessage = native.message
+            }
+        } catch {
+            return error
+        }
+    }
+    if (
+        nativeMessage !== 'No resource with given id was found' &&
+        nativeMessage !== (requestBody ? 'No post data available' : 'No data found for resource with given identifier')
+    ) {
+        return error
+    }
+    return new StructuredToolError(
+        'NETWORK_BODY_UNAVAILABLE',
+        requestBody ? 'Chrome 未提供该请求的请求正文' : 'Chrome 未提供该请求的响应正文',
+        requestBody
+            ? '请在 details 查询请求方法及 hasPostData；responseBody 可独立读取'
+            : '请在 details 查询请求状态；requestBody 可独立读取',
+        { ref, view, method, nativeMessage }
+    )
 }
 
 function latestItems<T>(items: T[], limit: number): T[] {
@@ -181,6 +219,9 @@ async function handleLogs(
             const networkSummary = args.type === 'network' && (args.view ?? 'summary') === 'summary'
             if (networkSummary && !args.output) {
                 result.logs = boundInlineNetworkSummary(result.logs)
+            }
+            if (args.view === 'requestBody' || args.view === 'responseBody') {
+                result.view = args.view
             }
             return await browserEventResponse(result, args.output, assertActive, networkSummary)
         }
@@ -361,7 +402,10 @@ async function handleLogs(
             signal
         ) // withTabId
     } catch (error) {
-        return formatErrorResponse(error)
+        const view = args.view
+        return formatErrorResponse(
+            view === 'requestBody' || view === 'responseBody' ? networkBodyReadError(error, view, args.ref) : error
+        )
     }
 }
 

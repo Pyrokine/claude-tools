@@ -9,8 +9,10 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Client } from '@modelcontextprotocol/sdk/client'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { CDPClient } from '../dist/cdp/client.js'
 import { getSession, getUnifiedSession } from '../dist/core/index.js'
@@ -765,6 +767,41 @@ try {
             }
         })
         for (const inputMode of mode === 'extension' ? ['precise', 'stealth'] : ['precise']) {
+            if (mode === 'extension') {
+                await record(`nested-horizontal-log-click-${inputMode}`, async (entry) => {
+                    unified.setInputMode(/** @type {'precise' | 'stealth'} */ (inputMode))
+                    await setup()
+                    await fixtureScript(`(() => {
+                        document.body.innerHTML = '<div id="outer" style="width:460px;overflow:auto">' +
+                            '<div id="inner" style="margin-left:1400px;width:480px;overflow:auto">' +
+                            '<details id="log" style="margin-left:1273px;width:102px">' +
+                            '<summary id="log-toggle">Log</summary><p>Log output</p></details></div></div>';
+                        return true;
+                    })()`)
+                    const state = `(() => {
+                        const { left, width } = document.getElementById('log-toggle').getBoundingClientRect();
+                        return { left, width, viewport: innerWidth, open: document.getElementById('log').open,
+                            offsets: ['outer', 'inner'].map(id => document.getElementById(id).scrollLeft) };
+                    })()`
+                    entry.before = await fixtureScript(state)
+                    assert.ok(entry.before.left > entry.before.viewport, JSON.stringify(entry.before))
+                    assert.equal(entry.before.width, 102)
+                    assert.equal(entry.before.open, false)
+                    assert.deepEqual(entry.before.offsets, [0, 0])
+                    entry.body = await call([{ type: 'click', target: { css: '#log-toggle' } }])
+                    completed(entry.body, 1)
+                    entry.after = await fixtureScript(state)
+                    assert.ok(
+                        entry.after.offsets.every((offset) => offset > 0),
+                        JSON.stringify(entry.after)
+                    )
+                    assert.equal(entry.after.open, true)
+                    assert.deepEqual(
+                        (await events()).filter((event) => event.type === 'click').map((event) => event.target),
+                        ['log-toggle']
+                    )
+                })
+            }
             for (const framed of [false, true]) {
                 if (mode === 'extension') {
                     if (inputMode === 'stealth') {
@@ -2685,7 +2722,15 @@ try {
                                 assert.equal(entry.body.eventsExecuted, 0)
                                 assert.equal(entry.body.remainingEventsNotExecuted, 2)
                             }
-                            assert.equal(entry.body.error.context.actionExecuted, 'unknown')
+                            const rpc = entry.body.error.context
+                            if (mode === 'extension') {
+                                assert.equal(rpc.actionExecuted, false)
+                                assert.equal(rpc.actionStatus, 'failed')
+                                assert.equal(rpc.failureStage, 'rpc')
+                                assert.deepEqual(rpc.readRpc, { action: 'page_snapshot', responseReceived: false })
+                            } else {
+                                assert.equal(rpc.actionExecuted, 'unknown')
+                            }
                             assert.equal(entry.body.pageContext.contextPhase, precondition ? 'precondition' : 'before')
                             if (expected) {
                                 assert.equal(entry.body.pageContext.before.url, expected.url)

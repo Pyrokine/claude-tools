@@ -645,7 +645,7 @@ test(
                     assert.equal(error.context?.errorSource, 'budget', text);
                     assert.equal(error.context.retryable, false, text);
                 } else {
-                    assert.match(error.code, /^(ELEMENT_NOT_FOUND|TARGET_NOT_FOUND|TIMEOUT)$/, text);
+                    assert.match(error.code, /^(?:ELEMENT_NOT_FOUND|TARGET_NOT_FOUND|TIMEOUT)$/, text);
                 }
             }
             const clipped = await extract({ type: 'screenshot', target: { css: '#inside' }, frame: 'iframe#owned' });

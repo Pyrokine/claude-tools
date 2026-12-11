@@ -8,9 +8,13 @@ import { ChildProcess, spawn, spawnSync } from 'child_process'
 import { existsSync, mkdirSync } from 'fs'
 import { homedir, platform } from 'os'
 import { join, win32 } from 'path'
+import { fileURLToPath } from 'url'
 import { BrowserNotFoundError, TimeoutError } from '../core/errors.js'
 import { DEFAULT_TIMEOUT, type LaunchOptions } from '../core/types.js'
 import { remainingNavigationTimeout } from '../core/utils.js'
+
+// Linux sun_path 有 108 字节，含终止符；Chrome 的 /com.google.Chrome.XXXXXX/SingletonSocket 占 41 字节
+const LINUX_CHROME_TMPDIR_MAX_BYTES = 66
 
 /**
  * 默认 profile 目录（固定路径，保留 cookies 和登录状态）
@@ -170,10 +174,19 @@ export class BrowserLauncher {
         remainingNavigationTimeout(deadline)
         const args = this.buildArgs({ port, incognito, headless, userDataDir })
 
-        // 启动进程
+        const shortTemp =
+            process.platform === 'linux' &&
+            Buffer.byteLength((process.env.TMPDIR ?? '').replace(/\/+$/, '')) > LINUX_CHROME_TMPDIR_MAX_BYTES
+        if (shortTemp) {
+            console.warn('[launcher] TMPDIR 超出 Chrome 套接字的路径长度限制，本次 Chrome 使用短路径私有目录')
+        }
+        const command = shortTemp ? process.execPath : chromePath
+        const commandArgs = shortTemp
+            ? [fileURLToPath(new URL('./linux-chrome-launch.js', import.meta.url)), chromePath, ...args]
+            : args
         signal?.throwIfAborted()
         remainingNavigationTimeout(deadline)
-        this.process = spawn(chromePath, args, {
+        this.process = spawn(command, commandArgs, {
             detached: false,
             stdio: ['ignore', 'pipe', 'pipe'],
         })

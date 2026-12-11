@@ -88,7 +88,16 @@ async function fixture(t) {
                     reply(message, { targetInfo: page });
                     return;
                 case 'Network.getRequestPostData':
-                    reply(message, { postData: requestBody });
+                    if (message.params.requestId === 'no-request-body') {
+                        socket.send(
+                            JSON.stringify({
+                                id: message.id,
+                                error: { code: -32000, message: 'No resource with given id was found' },
+                            })
+                        );
+                    } else {
+                        reply(message, { postData: requestBody });
+                    }
                     return;
                 case 'Network.getResponseBody':
                     reply(message, { body: responseBody.toString('base64'), base64Encoded: true });
@@ -183,12 +192,12 @@ function assertCookieMetadata(entry, withCookie) {
     assert.equal(entry.requestExtraInfo.associatedCookies[0].cookie, '[REDACTED]');
 }
 
-test(
-    'C30-04 public logs redact blocked/exempted cookieLine inline and in output while explicit bodies retain bytes',
-    { timeout: 15000 },
-    async (t) => {
-        const f = await fixture(t);
-        for (const withCookie of [false, true]) {
+for (const withCookie of [false, true]) {
+    test(
+        `C30-04 public logs redact cookie metadata with${withCookie ? '' : 'out'} cookie objects and retain explicit body bytes`,
+        { timeout: 15000 },
+        async (t) => {
+            const f = await fixture(t);
             const requestId = `cookie-${withCookie}`;
             const blocked = {
                 cookieLine: 'blocked=synthetic-blocked-secret; HttpOnly',
@@ -256,15 +265,47 @@ test(
                     view === 'requestBody' ? Buffer.from(f.requestBody) : f.responseBody
                 );
             }
+            assert.equal(f.calls.filter((call) => call.method === 'Network.getRequestPostData').length, 1);
+            assert.equal(f.calls.filter((call) => call.method === 'Network.getResponseBody').length, 1);
+            assert.equal(
+                f.calls.some((call) => /navigate|loadNetworkResource|Fetch\./.test(call.method)),
+                false
+            );
         }
-        assert.equal(f.calls.filter((call) => call.method === 'Network.getRequestPostData').length, 2);
-        assert.equal(f.calls.filter((call) => call.method === 'Network.getResponseBody').length, 2);
-        assert.equal(
-            f.calls.some((call) => /navigate|loadNetworkResource|Fetch\./.test(call.method)),
-            false
-        );
-    }
-);
+    );
+}
+
+test('logs reports missing native request bytes while the response remains readable', async (t) => {
+    const f = await fixture(t);
+    result(await f.manage({ action: 'networkCapture', capture: { op: 'start' } }));
+    const requestId = 'no-request-body';
+    await f.emit('Network.requestWillBeSent', {
+        requestId,
+        request: { url: 'https://example.com/no-request-body', method: 'GET' },
+        type: 'Fetch',
+    });
+    await f.emit('Network.responseReceived', { requestId, response: { status: 200 } });
+    await f.emit('Network.loadingFinished', { requestId });
+    const [{ ref }] = result(await f.logs({ type: 'network', view: 'summary' })).logs;
+    const request = await f.logs({ type: 'network', view: 'requestBody', ref });
+    assert.equal(request.isError, true);
+    const requestResult = JSON.parse(request.content[0].text);
+    assert.equal(requestResult.payload, undefined);
+    assert.equal(requestResult.error.code, 'NETWORK_BODY_UNAVAILABLE');
+    assert.deepEqual(requestResult.error.context, {
+        ref,
+        view: 'requestBody',
+        method: 'Network.getRequestPostData',
+        nativeMessage: 'No resource with given id was found',
+    });
+    const response = result(await f.logs({ type: 'network', view: 'responseBody', ref }));
+    assert.equal(response.view, 'responseBody');
+    assert.deepEqual(Buffer.from(response.payload.data, response.payload.encoding), f.responseBody);
+    assert.deepEqual(
+        f.calls.filter((call) => call.params?.requestId === requestId).map((call) => call.method),
+        ['Network.getRequestPostData', 'Network.getResponseBody']
+    );
+});
 
 test('N283 network summary bounds inline URLs and writes the full sanitized snapshot once', async (t) => {
     const f = await fixture(t);

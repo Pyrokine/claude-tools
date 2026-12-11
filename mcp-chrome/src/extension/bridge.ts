@@ -47,9 +47,10 @@ import {
     StructuredToolError,
     TargetNotFoundError,
 } from '../core/errors.js'
+import type { NativeUploadQuery, NativeUploadResult } from '../core/native-file-upload.js'
 import { type ConsoleLogEntry, DEFAULT_TIMEOUT, type NetworkRequestEntry } from '../core/types.js'
 import { remainingNavigationTimeout } from '../core/utils.js'
-import { type ExtensionConnectionInfo, ExtensionHttpServer } from './http-server.js'
+import { type ExtensionConnectionInfo, ExtensionHttpServer, isReadOnlyRpcAction } from './http-server.js'
 
 /** RPC 传输余量（毫秒）：给网络往返和 Extension 处理留出的额外时间 */
 const RPC_MARGIN = 5000
@@ -72,6 +73,7 @@ const CONDITIONAL_ACTIONS = new Set([
     'click',
     'actionable_click',
     'dispatch_input',
+    'upload_native',
     'drag_and_drop',
     'type',
     'scroll',
@@ -745,12 +747,12 @@ export class ExtensionBridge implements IBrowserDriver {
         )) as ActionableClickResult
     }
 
-    async checkActionability(refId: string): Promise<ActionableClickResult> {
-        const result = (await this.httpServer.sendCommand('check_actionability', {
-            tabId: this.requireCurrentTabId(),
-            frameId: this.currentFrameId || undefined,
-            refId,
-        })) as ActionableClickResult & { actionable?: boolean }
+    async checkActionability(refId: string, timeout?: number): Promise<ActionableClickResult> {
+        const result = (await this.httpServer.sendCommand(
+            'check_actionability',
+            { tabId: this.requireCurrentTabId(), frameId: this.currentFrameId || undefined, refId },
+            timeout
+        )) as ActionableClickResult & { actionable?: boolean }
         return { ...result, success: result.success ?? result.actionable === true }
     }
 
@@ -770,6 +772,33 @@ export class ExtensionBridge implements IBrowserDriver {
             )
         }
         return result as { success: boolean; error?: string }
+    }
+
+    async uploadNativeFiles(query: NativeUploadQuery, files: string[], timeout: number): Promise<NativeUploadResult> {
+        const result = (await this.httpServer.sendCommand(
+            'upload_native',
+            {
+                tabId: this.requireCurrentTabId(),
+                frameId: this.currentFrameId,
+                documentId: this.currentFrameDocumentId,
+                query,
+                files,
+            },
+            timeout,
+            'input'
+        )) as NativeUploadResult | null
+        if (
+            (result?.selectionStatus === 'observed' && Array.isArray(result.files)) ||
+            (result?.selectionStatus === 'unavailable' && typeof result.selectionWarning === 'string')
+        ) {
+            return result
+        }
+        throw new StructuredToolError(
+            'UPLOAD_RESULT_UNKNOWN',
+            '原生选文件请求未返回有效结果',
+            '核对页面上的文件选择和站点收件状态后再决定下一步',
+            { actionExecuted: 'unknown', actionStatus: 'unknown', retryable: false }
+        )
     }
 
     async dragAndDrop(
@@ -1837,14 +1866,15 @@ export class ExtensionBridge implements IBrowserDriver {
         timeout = DEFAULT_TIMEOUT
     ): Promise<unknown> {
         const deadline = Date.now() + timeout
-        const remaining = remainingNavigationTimeout(deadline)
+        const kind = isReadOnlyRpcAction(action) ? 'read' : 'navigation'
+        const remaining = remainingNavigationTimeout(deadline, kind)
         try {
             const result = await this.httpServer.sendCommand(
                 action,
                 { ...params, timeout: remaining, deadline },
                 remaining
             )
-            remainingNavigationTimeout(deadline)
+            remainingNavigationTimeout(deadline, kind)
             return result
         } catch (error) {
             if (

@@ -249,6 +249,14 @@ function domFixture() {
             querySelector(selector) {
                 return walk(this).find((candidate) => candidate.matches(selector)) ?? null;
             },
+            closest(selector) {
+                for (let candidate = node; candidate; candidate = candidate.parentElement) {
+                    if (candidate.matches(selector)) {
+                        return candidate;
+                    }
+                }
+                return null;
+            },
         };
         Object.defineProperty(node, 'textContent', { get: () => children.map((child) => child.textContent).join('') });
         for (const child of children) {
@@ -356,6 +364,23 @@ test('I004 combined CSS and exact text keep positive and negative scores separat
     const query = targetToFindParams({ css: 'button', text: '2', exact: true });
     assert.deepEqual(Array.from(helpers.query(query, root)), [positive]);
     assert.deepEqual(Array.from(helpers.query({ ...query, semantic: { exact: false } }, root)), [negative, positive]);
+});
+
+test('shared text query ignores non-content text even on a visible ancestor', () => {
+    const { helpers, element, text } = domFixture();
+    const script = element('script', {}, [text('Script only / Network status')]);
+    const visible = element('button', {}, [text('Network'), script, text(' status')]);
+    const hidden = element('div', { hidden: '' }, [text('Hidden content')]);
+    const root = element('div', {}, [visible, hidden, element('style', {}, [text('CSS only')])]);
+    assert.deepEqual(Array.from(helpers.query({ text: 'Network status', exact: true }, root)), [visible]);
+    assert.deepEqual(Array.from(helpers.query({ selector: 'button', text: 'Network status', exact: true }, root)), [
+        visible,
+    ]);
+    assert.equal(helpers.query({ text: 'Script only' }, root).length, 0);
+    assert.equal(helpers.query({ selector: 'button', text: 'Script only' }, root).length, 0);
+    assert.equal(helpers.query({ text: 'CSS only' }, root).length, 0);
+    assert.deepEqual(Array.from(helpers.query({ text: 'Hidden content' }, root)), [hidden]);
+    assert.deepEqual(Array.from(helpers.query({ selector: 'script' }, root)), [script]);
 });
 
 test('shared accessible name handles 6000 nested spans without reading field values', () => {

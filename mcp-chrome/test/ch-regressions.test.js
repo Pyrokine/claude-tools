@@ -1267,8 +1267,18 @@ test('C21 evaluate distinguishes native execution termination from page exceptio
 });
 
 test('C21 CDPClient script errors retain unknown execution state', () => {
-    for (const method of ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.runScript', 'Page.enable']) {
-        for (const message of ['Execution was terminated', 'Internal error', 'Invalid parameters']) {
+    const scriptMethods = ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.runScript'];
+    const replies = [
+        [-32000, 'Execution was terminated', true, false],
+        [-32603, 'Internal error', true, false],
+        [-32602, 'Invalid parameters', false, false],
+        [-32000, "Object couldn't be returned by value", true, true],
+        [-32000, 'Object reference chain is too long.', true, true],
+        [-32602, 'Object reference chain is too long', false, false],
+        [-32000, 'Error: Object reference chain is too long', false, false],
+    ];
+    for (const method of [...scriptMethods, 'Page.enable', 'Runtime.getProperties']) {
+        for (const [code, message, uncertainResult, serializationFailed] of replies) {
             const client = new CDPClient();
             let error;
             client.callbacks.set(1, {
@@ -1278,17 +1288,25 @@ test('C21 CDPClient script errors retain unknown execution state', () => {
                     error = value;
                 },
             });
-            const code = message === 'Internal error' ? -32603 : message === 'Invalid parameters' ? -32602 : -32000;
             client.handleMessage(Buffer.from(JSON.stringify({ id: 1, error: { code, message } })));
-            const unknown = method !== 'Page.enable' && message !== 'Invalid parameters';
+            const isScript = scriptMethods.includes(method);
+            const unknown = isScript && uncertainResult;
+            const label = `${method}: ${code} ${message}`;
+            assert.ok(error instanceof CDPError, label);
+            assert.equal(error.message, `${method}: ${message}`);
+            assert.equal(error.context.method, method);
+            assert.equal(error.context.nativeCode, code);
+            assert.equal(getErrorSource(error), 'protocol');
+            const executionFact = code === -32602 ? false : isScript && serializationFailed ? true : undefined;
+            assert.equal(error.context.actionExecuted, executionFact, label);
             assert.deepEqual(
                 classifyEvaluateActionError(error),
                 {
                     actionExecuted: unknown,
-                    actionStatus: unknown ? 'unknown' : message === 'Invalid parameters' ? 'not_started' : 'failed',
+                    actionStatus: unknown ? 'unknown' : code === -32602 ? 'not_started' : 'failed',
                     retryable: false,
                 },
-                `${method}: ${message}`
+                label
             );
             assert.equal(client.callbacks.size, 0);
         }
@@ -1424,14 +1442,20 @@ test('page URL redaction preserves ordinary queries, encoded names, snapshots an
     }
 });
 
-test('target diagnostics redact the live URL before applying the display limit', async () => {
+test('CH-04 target diagnostics read and redact the live URL within the remaining deadline', async () => {
     const url = `https://example.com/page?ticket=${'x'.repeat(600)}&name=report`;
     const state = { url, managed: true };
+    const cachedUrl = 'https://example.com/attached';
+    const readBudget = 750;
+    const liveReads = [];
     const session = {
         getCurrentTargetId: () => '101',
         getMode: () => 'cdp',
-        getState: () => state,
-        getLiveState: async () => state,
+        getState: () => ({ url: cachedUrl, managed: true }),
+        getLiveState: async (timeout) => {
+            liveReads.push(timeout);
+            return state;
+        },
     };
     const result = await buildTargetDiagnostics(
         session,
@@ -1439,15 +1463,35 @@ test('target diagnostics redact the live URL before applying the display limit',
         {
             nth: 0,
             timeout: 1000,
+            deadline: Date.now() + readBudget,
             matchCount: 0,
             lastState: 'not-found',
             candidates: [{ tag: 'button' }],
         }
     );
+    assert.equal(liveReads.length, 1);
+    assert.ok(liveReads[0] > 0 && liveReads[0] <= readBudget);
     assert.equal(result.currentUrl, 'https://example.com/page?ticket=[REDACTED]&name=report');
     assert.equal(result.currentUrlOriginalLength, url.length);
     assert.equal(result.currentUrlRedacted, true);
+    assert.equal(result.currentUrlSource, 'live');
+    assert.ok(Number.isFinite(result.currentUrlReadAt));
     assert.equal(state.url, url);
+
+    const expired = await buildTargetDiagnostics(
+        session,
+        { css: '#missing' },
+        {
+            nth: 0,
+            matchCount: 0,
+            lastState: 'not-found',
+            deadline: Date.now() - 1,
+        }
+    );
+    assert.equal(liveReads.length, 1);
+    assert.equal(expired.currentUrl, cachedUrl);
+    assert.equal(expired.currentUrlSource, 'cached');
+    assert.ok(expired.currentUrlReadAt >= result.currentUrlReadAt);
 });
 
 test('CH-04 target diagnostics retain inherited disabled state and legend exceptions', async () => {
@@ -1529,16 +1573,14 @@ test('CH-07 diagnostics remain attached when the main action fails', async () =>
     assert.deepEqual(payload.diagnostics.failedRequests, []);
 });
 
-test('CH-04 target diagnostics read live tab state instead of cached attach metadata', async () => {
-    const [sessionSource, diagnosticsSource, extractSource] = await Promise.all([
+test('CH-04 extract reads live tab state from either backend', async () => {
+    const [sessionSource, extractSource] = await Promise.all([
         readFile(new URL('../src/core/unified-session.ts', import.meta.url), { encoding: 'utf8' }),
-        readFile(new URL('../src/tools/target-diagnostics.ts', import.meta.url), { encoding: 'utf8' }),
         readFile(new URL('../src/tools/extract.ts', import.meta.url), { encoding: 'utf8' }),
     ]);
     assert.match(sessionSource, /async getLiveState\(timeout\?: number\)/);
     assert.match(sessionSource, /await this\.extensionBridge!\.listTargets\(timeout\)/);
     assert.match(sessionSource, /return getCdpSession\(\)\.getLiveState\(timeout\)/);
-    assert.match(diagnosticsSource, /withNavigationBudget\(\(\) => unifiedSession\.getLiveState\(\), deadline\)/);
     assert.match(extractSource, /await unifiedSession\.getLiveState\(\)/);
 });
 
@@ -3347,8 +3389,8 @@ test('CH-08 OS mouse converts CSS points and clicks linux/darwin/win32 via execF
     assert.deepEqual(nearbyPathStart({ x: 140, y: 360 }, { x: 2761, y: 995 }), { x: 68, y: 324 });
     assert.deepEqual(nearbyPathStart({ x: 140, y: 360 }, { x: 100, y: 300 }), { x: 100, y: 300 });
     assert.deepEqual(linuxCalls, [
-        { file: 'xdotool', args: ['mousemove', '100', '300'] },
-        { file: 'xdotool', args: ['mousemove', '140', '360'] },
+        { file: 'xdotool', args: ['mousemove', '--', '100', '300'] },
+        { file: 'xdotool', args: ['mousemove', '--', '140', '360'] },
         { file: 'xdotool', args: ['click', '--delay', '80', '1'] },
     ]);
 
@@ -3433,7 +3475,10 @@ test('C32 OS mouse refreshes its endpoint after hover and presses only once', as
             assert.equal(presses.length, 1);
             assert.equal(releases.length, 1);
             if (platform === 'linux') {
-                assert.equal(commands.filter((command) => command.startsWith('mousemove')).at(-1), 'mousemove 300 270');
+                assert.equal(
+                    commands.filter((command) => command.startsWith('mousemove')).at(-1),
+                    'mousemove -- 300 270'
+                );
             } else {
                 assert.ok(commands.some((command) => /m:300,270|SetCursorPos\(300, 270\)/.test(command)));
             }
@@ -3485,7 +3530,7 @@ test('C32 OS mouse revalidation failure, cancellation and deadline exhaustion di
                         ? error.code === 'TIMEOUT'
                         : /Owned (?:target changed|cancelled)/.test(error.message)
             );
-            assert.deepEqual(calls, [['mousemove', '280', '326']]);
+            assert.deepEqual(calls, [['mousemove', '--', '280', '326']]);
         } finally {
             Date.now = originalNow;
         }
@@ -3634,7 +3679,7 @@ test('C-P6 OS mouse stops before a later process or fallback after deadline exha
                 }),
             (error) => error.code === 'TIMEOUT'
         );
-        assert.deepEqual(calls, [['mousemove', '10', '30']]);
+        assert.deepEqual(calls, [['mousemove', '--', '10', '30']]);
         now = 1000;
         const fallbackCalls = [];
         await assert.rejects(

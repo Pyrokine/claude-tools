@@ -46,6 +46,7 @@ import {
 import { type BrowserEventAction, type EventCommand, eventRefTarget } from './browser-events.js'
 import { inspectChallengePage } from './challenge-page.js'
 import {
+    ExtensionReadError,
     getErrorPageContext,
     getErrorSource,
     isNativeExecutionResultUnknown,
@@ -58,6 +59,7 @@ import {
     TimeoutError,
 } from './errors.js'
 import { isExtensionDisconnected } from './extension-errors.js'
+import { type NativeUploadQuery, type NativeUploadResult, uploadNativeError } from './native-file-upload.js'
 import {
     asViewportMetrics,
     type NativePointerProbe,
@@ -787,20 +789,34 @@ class UnifiedSessionManager {
         force = false,
         button: 'left' | 'middle' | 'right' | 'back' | 'forward' = 'left',
         clickCount = 1,
-        point?: { x: number; y: number }
+        point?: { x: number; y: number },
+        timeout?: number
     ): Promise<ActionableClickResult> {
-        const driver = await this.getDriver()
+        const deadline = timeout === undefined ? undefined : Date.now() + timeout
+        const remaining = () => (deadline === undefined ? undefined : remainingNavigationTimeout(deadline))
+        const driver = await this.getDriver(remaining())
         if (point) {
             this.currentMousePosition = { x: point.x, y: point.y }
             this.rememberMouseFrame()
         }
         if (this.inputMode === 'stealth' || force) {
             if (button === 'left' && clickCount === 1) {
-                return driver.actionableClick(refId, force, undefined, this.modifiers)
+                return driver.actionableClick(refId, force, remaining(), this.modifiers)
             }
         }
         if (!force) {
-            const result = await driver.checkActionability(refId)
+            let result = await driver.checkActionability(refId, remaining())
+            for (const delay of [20, 100, 100, 500]) {
+                if (result.success || result.reason !== 'covered' || (remaining() ?? Infinity) <= delay) {
+                    break
+                }
+                await new Promise<void>((resolve) => setTimeout(resolve, delay))
+                this.assertRequestActive()
+                if (deadline !== undefined && Date.now() >= deadline) {
+                    break
+                }
+                result = await driver.checkActionability(refId, remaining())
+            }
             if (!result.success) {
                 return result
             }
@@ -826,7 +842,7 @@ class UnifiedSessionManager {
                 ) {
                     throw error
                 }
-                const result = await driver.actionableClick(refId, false, undefined, this.modifiers)
+                const result = await driver.actionableClick(refId, false, remaining(), this.modifiers)
                 return { ...result, warning: '后台元素单击使用合成事件，isTrusted=false，未激活标签页' }
             }
         }
@@ -1343,6 +1359,7 @@ class UnifiedSessionManager {
             action &&
             !action.dispatched &&
             (uncertain ||
+                error instanceof ExtensionReadError ||
                 source === 'budget' ||
                 source === 'cancelled' ||
                 outputFailure ||
@@ -2182,7 +2199,7 @@ class UnifiedSessionManager {
     /**
      * 鼠标移动
      */
-    async mouseMove(x: number, y: number, timeout?: number): Promise<void> {
+    async mouseMove(x: number, y: number, timeout?: number, mode?: InputMode): Promise<void> {
         const startedAt = Date.now()
         const driver = await this.getDriver(timeout)
         const remaining = timeout === undefined ? undefined : timeout - (Date.now() - startedAt)
@@ -2193,7 +2210,7 @@ class UnifiedSessionManager {
         if (!isExt) {
             ;({ x, y } = await getCdpSession().mapFramePoint({ x, y }, remaining))
         }
-        if (isExt && this.inputMode === 'stealth') {
+        if (isExt && (mode ?? this.inputMode) === 'stealth') {
             await driver.stealthMouse('mousemove', x, y, undefined, remaining, this.modifiers)
         } else {
             await driver.inputMouse('mouseMoved', x, y, { modifiers: this.modifiers }, remaining)
@@ -2573,7 +2590,12 @@ class UnifiedSessionManager {
             throw new Error('challenge_inspect 仅在 Extension 模式可用')
         }
         const deadline = timeout === undefined ? undefined : Date.now() + timeout
-        const state = await withNavigationBudget(() => this.getLiveState(), deadline)
+        const state = await withNavigationBudget(
+            () => this.getLiveState(deadline === undefined ? undefined : remainingNavigationTimeout(deadline, 'read')),
+            deadline,
+            undefined,
+            'read'
+        )
         if (/^about:blank(?:[?#]|$)/.test(state?.url ?? '')) {
             return this.evaluate(
                 inspectChallengePage.toString(),
@@ -2598,7 +2620,7 @@ class UnifiedSessionManager {
         }
         const snapshot = await this.extensionBridge.inspectChallenge(
             options,
-            deadline === undefined ? undefined : remainingNavigationTimeout(deadline)
+            deadline === undefined ? undefined : remainingNavigationTimeout(deadline, 'read')
         )
         if (!challengeTitle && snapshot && typeof snapshot === 'object') {
             const evidence = snapshot as {
@@ -2760,6 +2782,32 @@ class UnifiedSessionManager {
     async sendCdpCommand(method: string, params?: Record<string, unknown>): Promise<unknown> {
         const driver = await this.getDriver()
         return driver.debuggerSend(method, params)
+    }
+
+    async uploadNativeFiles(
+        mode: ConnectionMode,
+        query: NativeUploadQuery,
+        files: string[],
+        deadline: number
+    ): Promise<NativeUploadResult> {
+        this.assertRequestActive()
+        if (mode === 'cdp') {
+            return getCdpSession().uploadNativeFiles(query, files, deadline)
+        }
+        if (mode !== 'extension' || !this.extensionBridge?.isConnected()) {
+            throw new StructuredToolError(
+                'UPLOAD_NATIVE_UNAVAILABLE',
+                '原浏览器连接不可用，未执行文件选择',
+                '恢复原浏览器连接并核对受控页；原生不可用时可显式使用 Server 中转',
+                { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+            )
+        }
+        const timeout = remainingNavigationTimeout(deadline)
+        try {
+            return await this.extensionBridge.uploadNativeFiles(query, files, timeout)
+        } catch (error) {
+            throw uploadNativeError(error, true)
+        }
     }
 
     private extensionReadBridge(): ExtensionBridge {
@@ -2935,6 +2983,7 @@ class UnifiedSessionManager {
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             if (
+                !(err instanceof ExtensionReadError) &&
                 !isNativeExecutionResultUnknown(err) &&
                 (isExtensionDisconnected(err) || msg.includes('not connected'))
             ) {
@@ -3098,29 +3147,21 @@ class UnifiedSessionManager {
                     length < 0 ||
                     length > (state.maxNodes ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_NODES)
                 ) {
-                    this.throwMaterializeLimit(state, depth, result)
+                    this.throwMaterializeLimit(state, depth, 'nodes', result)
                 }
-                const populated = descriptors.filter(
-                    (descriptor) =>
-                        /^\d+$/.test(descriptor.name) &&
-                        Number(descriptor.name) < (length as number) &&
-                        descriptor.value
-                ).length
-                const holes = (length as number) - populated
+                const isArrayIndex = (name: string) => /^(?:0|[1-9]\d*)$/.test(name) && Number(name) < length
+                const populated = descriptors.filter(({ name, value }) => value && isArrayIndex(name)).length
+                const holes = length - populated
                 state.nodes += holes
                 state.chars += holes * 5
                 this.assertMaterializeBudget(state, depth, result)
-                const array: unknown[] = new Array(length as number)
-                for (const descriptor of descriptors) {
-                    if (!descriptor.value || !/^\d+$/.test(descriptor.name)) {
+                const array: unknown[] = new Array(length)
+                for (const { name, value } of descriptors) {
+                    if (!value || !isArrayIndex(name)) {
                         continue
                     }
-                    const index = Number(descriptor.name)
-                    if (index >= (state.maxNodes ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_NODES)) {
-                        this.throwMaterializeLimit(state, depth, result)
-                    }
-                    this.trackMaterializedPropertyName(descriptor.name, state, depth, result)
-                    array[index] = await this.materializeRemoteObject(descriptor.value, timeout, state, depth + 1)
+                    this.trackMaterializedPropertyName(name, state, depth, result)
+                    array[Number(name)] = await this.materializeRemoteObject(value, timeout, state, depth + 1)
                 }
                 return array as T
             }
@@ -3179,22 +3220,25 @@ class UnifiedSessionManager {
     }
 
     private assertMaterializeBudget(state: CdpMaterializeState, depth: number, result?: CdpResultObject): void {
-        if (
-            depth > (state.maxDepth ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_DEPTH) ||
-            state.nodes > (state.maxNodes ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_NODES) ||
-            state.chars > state.maxChars
-        ) {
-            this.throwMaterializeLimit(state, depth, result)
-        }
-    }
-
-    private throwMaterializeLimit(state: CdpMaterializeState, depth: number, result?: CdpResultObject): never {
         const exceeded =
             depth > (state.maxDepth ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_DEPTH)
                 ? 'depth'
                 : state.nodes > (state.maxNodes ?? UnifiedSessionManager.CDP_MATERIALIZE_MAX_NODES)
                   ? 'nodes'
-                  : 'chars'
+                  : state.chars > state.maxChars
+                    ? 'chars'
+                    : undefined
+        if (exceeded !== undefined) {
+            this.throwMaterializeLimit(state, depth, exceeded, result)
+        }
+    }
+
+    private throwMaterializeLimit(
+        state: CdpMaterializeState,
+        depth: number,
+        exceeded: 'depth' | 'nodes' | 'chars',
+        result?: CdpResultObject
+    ): never {
         throw new EvaluateResultTooLargeError({
             exceeded,
             depth,

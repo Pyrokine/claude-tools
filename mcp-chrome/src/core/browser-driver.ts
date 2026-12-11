@@ -477,7 +477,7 @@ export interface IBrowserDriver {
         timeout?: number,
         modifiers?: number
     ): Promise<ActionableClickResult>
-    checkActionability(refId: string): Promise<ActionableClickResult>
+    checkActionability(refId: string, timeout?: number): Promise<ActionableClickResult>
     dispatchInput(refId: string, text: string): Promise<DispatchInputResult>
     dragAndDrop(srcRefId: string, dstRefId: string): Promise<DragAndDropResult>
     getComputedStyle(refId: string, prop: string): Promise<string | null>

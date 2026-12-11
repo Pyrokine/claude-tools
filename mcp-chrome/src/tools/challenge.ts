@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { inspectChallengePage } from '../core/challenge-page.js'
 import {
+    ExtensionReadError,
     formatErrorResponse,
     getErrorSource,
     isNativeExecutionResultUnknown,
@@ -407,7 +408,12 @@ function normalizeChallengeSnapshot(
 
 function isTerminalChallengeError(error: unknown): boolean {
     const source = getErrorSource(error)
-    return source === 'budget' || source === 'cancelled' || (source !== 'page' && isNativeExecutionResultUnknown(error))
+    return (
+        error instanceof ExtensionReadError ||
+        source === 'budget' ||
+        source === 'cancelled' ||
+        (source !== 'page' && isNativeExecutionResultUnknown(error))
+    )
 }
 
 function isChallengeAccessError(error: unknown): boolean {
@@ -536,7 +542,9 @@ export async function waitForChallenge(
     const hasChallengeEvidence = () => clickedTurnstile || observedKind !== 'none' || headerPendingObserved
     const timeoutError = (cause: unknown = inspectionError): Error => {
         const waitedMs = Math.max(0, now() - startedAt)
-        if (hasChallengeEvidence()) {
+        const rpcRead = cause instanceof ExtensionReadError ? cause : undefined
+        const source = getErrorSource(cause)
+        if (hasChallengeEvidence() && !rpcRead) {
             return new ChallengeTimeoutError(
                 options.action,
                 actionStatus,
@@ -547,16 +555,15 @@ export async function waitForChallenge(
                 browserEvents
             )
         }
-        const source = getErrorSource(cause)
-        if (cause instanceof Error && source !== 'budget' && isTerminalChallengeError(cause)) {
+        if (!rpcRead && cause instanceof Error && source !== 'budget' && isTerminalChallengeError(cause)) {
             return cause
         }
         const nativeContext =
             cause instanceof StructuredToolError || cause instanceof TimeoutError ? cause.context : undefined
         const error = new StructuredToolError(
-            'TIMEOUT',
-            '页面状态检查超过请求期限，尚未取得访问验证证据',
-            '独立读取当前页面核验已执行动作的结果',
+            rpcRead?.code ?? 'TIMEOUT',
+            rpcRead?.message ?? '页面状态检查超过请求期限，尚未取得访问验证证据',
+            '独立读取当前页面核验访问验证和已执行动作的结果',
             {
                 action: options.action,
                 actionExecuted: actionStatus === 'completed',
@@ -565,8 +572,9 @@ export async function waitForChallenge(
                 verificationStatus: 'unavailable',
                 verificationActionExecuted: nativeContext?.actionExecuted ?? 'unknown',
                 verificationActionStatus: nativeContext?.actionStatus ?? 'unknown',
-                challengeState: 'unverified',
-                challengeKind: 'none',
+                ...(rpcRead ? { readRpc: rpcRead.context.readRpc } : {}),
+                challengeState: hasChallengeEvidence() ? 'pending' : 'unverified',
+                challengeKind: headerPendingObserved && observedKind === 'none' ? 'js' : observedKind,
                 waitedMs,
                 ...(browserEvents ? { browserEvents } : {}),
                 retryable: false,
@@ -583,9 +591,12 @@ export async function waitForChallenge(
                 autoRetry: false,
             }),
         })
-        return source === 'budget' ? setErrorSource(result, source) : result
+        return source && (source === 'budget' || rpcRead) ? setErrorSource(result, source) : result
     }
-    const readWithinBudget = async <T>(operation: () => Promise<T>): Promise<T> => {
+    const readWithinBudget = async <T>(
+        operation: () => Promise<T>,
+        kind: 'read' | 'navigation' = 'navigation'
+    ): Promise<T> => {
         let operationError: unknown
         try {
             return await withNavigationBudget(
@@ -598,9 +609,13 @@ export async function waitForChallenge(
                     }
                 },
                 deadline(),
-                options.signal
+                options.signal,
+                kind
             )
         } catch (error) {
+            if (error instanceof ExtensionReadError) {
+                throw timeoutError(error)
+            }
             if (error === operationError && isTerminalChallengeError(error)) {
                 throw getErrorSource(error) === 'budget' && !hasChallengeEvidence() ? timeoutError(error) : error
             }
@@ -682,10 +697,10 @@ export async function waitForChallenge(
                 )
             }
         }
-        const header = await readWithinBudget(() => host.getChallengeState())
+        const header = await readWithinBudget(() => host.getChallengeState(), 'read')
         const headerPending = header?.state === 'pending'
         headerPendingObserved = headerPending
-        const title = await readWithinBudget(() => readPageTitle(host))
+        const title = await readWithinBudget(() => readPageTitle(host), 'read')
         if (DENIED_TITLE_PREFIXES.some((prefix) => title.trim().toLowerCase().startsWith(prefix))) {
             await suspendObservers()
             throw new ChallengeDeniedError(

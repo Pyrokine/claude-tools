@@ -16,6 +16,7 @@ import {
     assertScriptable,
     getTargetTabId,
     isRestrictedUrl,
+    waitForAction,
 } from './action-utils'
 import { DebuggerBlockedError, DebuggerManager } from './debugger-manager'
 import { LogManager } from './log-manager'
@@ -539,8 +540,8 @@ export class LogEventHandler {
         context: ActionContext,
         operation: string
     ): Promise<number> {
-        const resolvedTabId = await getTargetTabId(tabId)
-        await assertManagedTab(resolvedTabId, context, operation)
+        const resolvedTabId = await waitForAction(getTargetTabId(tabId), context)
+        await waitForAction(assertManagedTab(resolvedTabId, context, operation), context)
         return resolvedTabId
     }
 

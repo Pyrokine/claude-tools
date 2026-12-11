@@ -18,6 +18,7 @@ import { DriverCapabilityError } from '../core/browser-driver.js'
 import { installDomHelpers, type SemanticTarget } from '../core/dom-helpers.js'
 import {
     BrowserError,
+    CDPError,
     ElementNotFoundError,
     getErrorPageContext,
     isNativeExecutionResultUnknown,
@@ -26,7 +27,7 @@ import {
 } from '../core/errors.js'
 import { prepareUploadFiles, uploadInPage, type UploadPageResult } from '../core/file-upload.js'
 import { formatErrorResponse, formatResponse, getSession, getUnifiedSession } from '../core/index.js'
-import { DEFAULT_TIMEOUT, type InputEvent, type Target } from '../core/types.js'
+import { DEFAULT_TIMEOUT, type Target } from '../core/types.js'
 import { ChallengeDeniedError, challengeResultFields, ChallengeTimeoutError, resolveChallenge } from './challenge.js'
 import { appendDiagnostics, finishDiagnostics, startDiagnostics } from './diagnostics.js'
 import { withPageContext } from './page-context.js'
@@ -144,13 +145,23 @@ const inputEventSchema = z.object({
         ),
     to: targetZodSchema.optional().describe('拖拽目标元素（drag 事件必填）'),
     steps: z.number().optional().describe('移动步数（mousemove/touchmove）'),
+    inputMode: z
+        .enum(['stealth', 'precise'])
+        .optional()
+        .describe('Extension 的 mousemove 专用，仅本事件生效，stealth 使用合成事件，precise 使用原生输入'),
     deltaX: z.number().optional().describe('水平滚动量'),
     deltaY: z.number().optional().describe('垂直滚动量'),
     text: z.string().max(10000).optional().describe('输入文本（type，最大 10000 字符）或替换文本（replace）'),
     files: z
         .array(z.string().min(1))
         .optional()
-        .describe('upload 的 Server 本地文件路径，支持绝对、相对和 ~/ 路径；总大小须小于 50 MiB，空数组清空选择'),
+        .describe(
+            'upload 的已授权文件路径。native 使用 Chrome 主机的绝对路径；relay 使用 Server 主机绝对、相对或 ~/ 路径，总大小须小于 50 MiB。空数组清空选择'
+        ),
+    uploadMethod: z
+        .enum(['native', 'relay'])
+        .optional()
+        .describe('仅用于 upload；Chrome 可读时首选 native，确认原生未执行且不可用时可显式用 relay。省略沿用 relay'),
     delay: z.number().min(0).max(100).optional().describe('按键间隔毫秒（type 事件最大 100ms，避免长时延 DoS）'),
     ms: z
         .number()
@@ -183,6 +194,8 @@ const inputEventSchema = z.object({
         ),
     forceReason: z.string().optional().describe('force=true 时必填，说明为什么需要跳过可操作性检查'),
 })
+
+type InputEvent = z.infer<typeof inputEventSchema>
 
 /**
  * input 参数 schema
@@ -375,7 +388,7 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                                             signal,
                                                             privacy,
                                                         },
-                                                        event as InputEvent
+                                                        event
                                                     ),
                                                 event.type === 'keydown' &&
                                                     Boolean(event.commands?.length) &&
@@ -759,6 +772,22 @@ const unifiedOnlyEventTypes = new Set<InputEvent['type']>([
 ])
 
 async function executeInputEvent(context: InputExecutionContext, event: InputEvent): Promise<InputEventResult> {
+    if (event.uploadMethod !== undefined && event.type !== 'upload') {
+        throw new StructuredToolError(
+            'INVALID_ARGUMENT',
+            'uploadMethod 仅用于 upload 事件',
+            '把选文件方式写在 upload 事件上',
+            { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+        )
+    }
+    if (event.inputMode !== undefined && (context.mode !== 'extension' || event.type !== 'mousemove')) {
+        throw new StructuredToolError(
+            'INVALID_ARGUMENT',
+            'inputMode 仅支持 Extension 的 mousemove 事件',
+            '其他事件使用当前会话的输入模式',
+            { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+        )
+    }
     const timeout = context.timeout ?? DEFAULT_TIMEOUT
     const deadline = Date.now() + timeout
     try {
@@ -1720,7 +1749,8 @@ async function handleUnifiedClick(
             event.force === true,
             button,
             clickCount,
-            point
+            point,
+            remainingInputTimeout(deadline)
         )
         if (!result.success) {
             throw new StructuredToolError(
@@ -1775,12 +1805,12 @@ async function handleUnifiedMouseMove(
     if (humanize && event.steps && event.steps > 1) {
         const path = generateBezierPath(unifiedSession.getMousePosition(), point, event.steps)
         for (const p of path) {
-            await unifiedSession.mouseMove(p.x, p.y, remainingInputTimeout(deadline))
+            await unifiedSession.mouseMove(p.x, p.y, remainingInputTimeout(deadline), event.inputMode)
             const remaining = remainingInputTimeout(deadline)
             await randomDelay(Math.min(getMouseMoveDelay(), remaining), Math.min(getMouseMoveDelay() * 2, remaining))
         }
     } else {
-        await unifiedSession.mouseMove(point.x, point.y, remainingInputTimeout(deadline))
+        await unifiedSession.mouseMove(point.x, point.y, remainingInputTimeout(deadline), event.inputMode)
     }
     remainingInputTimeout(deadline)
     return undefined
@@ -1860,6 +1890,16 @@ async function handleUnifiedUpload(
         privacy.sensitive = true
     }
     const deadline = Date.now() + (timeout ?? DEFAULT_TIMEOUT)
+    if (event.uploadMethod === 'native') {
+        const result = await unifiedSession.uploadNativeFiles(
+            mode,
+            targetToFindParams(event.target!),
+            event.files!,
+            deadline
+        )
+        unifiedSession.acknowledgeInputAction()
+        return { type: 'upload', uploadMethod: 'native', ...result }
+    }
     const key = `__mcpUpload_${randomUUID()}`
     let objectId: string | undefined
     let preparationStarted = false
@@ -1958,25 +1998,47 @@ async function handleUnifiedUpload(
         preparationStarted = true
         checked(await invoke('prepare', refId))
         const payloads = await prepareUploadFiles(event.files!, deadline, signal)
-        active()
+        if (mode === 'cdp') {
+            // The commit reply can lose its context after page events have run.
+            await session!.send('DOM.describeNode', { objectId }, active())
+        }
         const result = checked(await invoke('commit', null, payloads))
         return { type: 'upload', files: result.files }
     } catch (error) {
         const explicit =
             error instanceof StructuredToolError || error instanceof BrowserError ? error.context : undefined
+        const missingCdpTarget =
+            mode === 'cdp' &&
+            !dispatched &&
+            error instanceof CDPError &&
+            error.context.method === 'DOM.describeNode' &&
+            error.context.protocolError === true &&
+            error.context.errorSource === 'context' &&
+            error.context.nativeCode === -32000 &&
+            /^DOM\.describeNode: (?:Cannot find context with specified id|(?:Cannot|Could not) find object with given id)\.?$/.test(
+                error.message
+            )
         const actionExecuted = dispatched && explicit?.actionExecuted !== false
         throw new StructuredToolError(
             error instanceof StructuredToolError
                 ? error.code
-                : actionExecuted
-                  ? 'UPLOAD_RESULT_UNKNOWN'
-                  : 'UPLOAD_PREPARATION_FAILED',
-            actionExecuted && explicit?.actionStatus === undefined
-                ? '上传提交回执未能取得，请核对页面或站点收件结果'
-                : error instanceof Error
-                  ? error.message
-                  : '上传准备失败',
-            actionExecuted ? '请检查页面实际状态，勿自动重发上传' : '请检查目标、文件和连接后重试',
+                : missingCdpTarget
+                  ? 'UPLOAD_FAILED'
+                  : actionExecuted
+                    ? 'UPLOAD_RESULT_UNKNOWN'
+                    : 'UPLOAD_PREPARATION_FAILED',
+            missingCdpTarget
+                ? '上传目标已移除或页面已导航'
+                : actionExecuted && explicit?.actionStatus === undefined
+                  ? '上传提交回执未能取得，请核对页面或站点收件结果'
+                  : error instanceof Error
+                    ? error.message
+                    : '上传准备失败',
+            actionExecuted
+                ? '请检查页面实际状态，勿自动重发上传'
+                : error instanceof StructuredToolError && error.code === 'UPLOAD_TOO_LARGE'
+                  ? error.suggestion
+                  : '请检查目标、文件和连接后重试',
             {
                 ...explicit,
                 actionExecuted,
@@ -3142,8 +3204,8 @@ export function registerInputTool(server: McpServer): void {
         {
             description:
                 [
-                    '键鼠输入及文件上传：键盘、鼠标及任意组合。网页上传优先使用本工具的 upload 事件，',
-                    'files 支持绝对、相对及 ~/ 路径，沿用当前页面与 Extension/CDP 连接，总大小严格小于 50 MiB；',
+                    '键鼠输入及文件上传：Chrome 可读取已授权文件时，在同一受控页优先用 upload 的 uploadMethod="native" 原生选文件。',
+                    '原生选文件不可用且确认未执行时，可显式用 uploadMethod="relay" 中转 Server 文件，总大小须小于 50 MiB。回执未知时先核对控件和站点状态。',
                     '默认优先使用已连接的 Chrome Extension；',
                     '只有 Extension 不可用或 browse(action="connect", port=…) 已显式选择 CDP 时才使用 CDP。',
                     '访问 Cloudflare 时默认不传 diagnostics，Extension 先被动等待真实 tab 标题恢复，',
@@ -3178,8 +3240,8 @@ export function registerInputTool(server: McpServer): void {
   type: {events:[{type:"type",target:{css:"input[name=q]"},text:"hello"}]}
   controlled type: {events:[{type:"type",mode:"controlled",target:{css:"input[name=q]"},text:"hello"}]}
   replace: {events:[{type:"replace",target:{css:"textarea"},find:"old",text:"new"}]}
-  upload: {events:[{type:"upload",target:{css:"input[type=file]"},files:["./attachment.zip"]}]}
-文件路径在 Server 机器上解析；files:[] 清空选择，总大小须小于 50 MiB；合成 input/change 事件不保证站点已收件，使用 postCondition 验证
+  upload: {events:[{type:"upload",uploadMethod:"native",target:{css:"input[type=file]"},files:["/absolute/attachment.zip"]}]}
+省略 uploadMethod 时仍在 Server 上解析路径并中转。files:[] 清空选择。使用 postCondition 验证站点附件就绪或上传完成
 注意：纯键盘事件（不带 commands）仅保证 JS keyboard event 可被监听，不保证触发浏览器原生编辑行为；
       全选/复制/粘贴等语义用 commands；"全选并替换文本"用 select/replace 事件更简洁；
       commands 成功表示浏览器已接受命令分发，页面结果需用 postCondition 或 extract 验证；

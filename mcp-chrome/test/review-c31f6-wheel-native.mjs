@@ -398,13 +398,22 @@ try {
         wheelFrameId = 0
         if (options.frame || options.quirks) {
             const source = base + '/child?' + (options.quirks ? 'quirks-' : '') + encodeURIComponent(options.id)
-            await script(
-                '(() => {document.documentElement.style.cssText="";document.body.style.cssText="margin:0";document.body.innerHTML=' +
-                    JSON.stringify(
-                        `<iframe ${options.layoutMatrix || options.remainingWheel ? 'id="owned" ' : ''}src="${source}" style="position:absolute;left:0;top:0;width:500px;height:400px;border:0;zoom:${options.frameZoom ?? 1}"></iframe>`
-                    ) +
-                    ';window.scrollTo(0,0);return true})()'
-            )
+            const mountFrame = (url, owned, zoom) => {
+                document.documentElement.style.cssText = ''
+                document.body.style.cssText = 'margin:0'
+                const iframe = document.createElement('iframe')
+                if (owned) {
+                    iframe.id = 'owned'
+                }
+                iframe.src = url
+                iframe.style.cssText = 'position:absolute;left:0;top:0;width:500px;height:400px;border:0'
+                iframe.style.zoom = String(zoom)
+                document.body.replaceChildren(iframe)
+                window.scrollTo(0, 0)
+                return true
+            }
+            const args = [source, Boolean(options.layoutMatrix || options.remainingWheel), options.frameZoom ?? 1]
+            await script(`(${mountFrame})(${args.map((arg) => JSON.stringify(arg)).join(',')})`)
             const frames = await poll(
                 () => evaluate(`c31f6.frames(${tab.id})`),
                 (frames) => frames.some((frame) => frame.url === source)
@@ -546,11 +555,16 @@ try {
                 }
                 check.references = {}
                 for (const referenceAxis of options.axis === 'both' ? ['x', 'y'] : ['both']) {
-                    if (options.axis === 'both') {
+                    // Display cases reuse a hit point across layouts. Isolate the native wheel state.
+                    if (options.axis === 'both' || options.group === 'display') {
                         check.referenceDocuments ??= {}
                         check.referenceDocuments[referenceAxis] = await navigateWheelDocument(options)
                     }
                     const reference = await rebuild()
+                    if (options.group === 'display') {
+                        assert.deepEqual(reference.point, check.layout.point)
+                        assert.deepEqual(reference.initial, check.layout.initial)
+                    }
                     ++result.nativeReferences
                     ++result.nativeWheelReferences
                     await send(
@@ -829,17 +843,18 @@ try {
             window.__c31f6?.controller.abort()
             document.documentElement.style.cssText = ''
             document.body.style.cssText = 'margin:0;min-height:2400px'
-            document.body.innerHTML =
-                '<input type="checkbox" id="pad" ' +
-                'style="position:absolute;left:80px;top:60px;' +
-                'width:120px;height:100px"><button ' +
-                'id="disabled" disabled style="position:absolut' +
-                'e;left:260px;top:60px">disabled</button>'
+            const pad = document.createElement('input')
+            pad.type = 'checkbox'
+            pad.id = 'pad'
+            pad.style.cssText = 'position:absolute;left:80px;top:60px;width:120px;height:100px'
+            const disabled = document.createElement('button')
+            disabled.id = 'disabled'
+            disabled.disabled = true
+            disabled.style.cssText = 'position:absolute;left:260px;top:60px'
+            disabled.textContent = 'disabled'
+            document.body.replaceChildren(pad, disabled)
             window.scrollTo(0, 0)
-            window.__mcpElementMap = {
-                pad: new WeakRef(document.getElementById('pad')),
-                disabled: new WeakRef(document.getElementById('disabled')),
-            }
+            window.__mcpElementMap = { pad: new WeakRef(pad), disabled: new WeakRef(disabled) }
             window.__c31f6Events = []
             for (const type of [
                 'wheel',

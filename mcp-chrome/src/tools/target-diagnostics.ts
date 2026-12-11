@@ -72,7 +72,8 @@ export function summarizeTargetCandidates(candidates: TargetCandidate[]): Array<
 async function collectPageCandidates(
     unifiedSession: ReturnType<typeof getUnifiedSession>,
     timeout: number | undefined,
-    target: Target
+    target: Target,
+    extensionReadActions?: boolean
 ): Promise<{
     candidates: unknown[]
     activeElement: Record<string, unknown> | null
@@ -81,6 +82,18 @@ async function collectPageCandidates(
 }> {
     try {
         const { selector, text, xpath, semantic } = targetToFindParams(target)
+        const budget = Math.min(Math.max(timeout ?? MAX_DIAGNOSTIC_TIMEOUT_MS, 1), MAX_DIAGNOSTIC_TIMEOUT_MS)
+        if (extensionReadActions) {
+            const matches =
+                'x' in target && 'y' in target
+                    ? await unifiedSession.findAtPoint(target.x, target.y, undefined, budget, 'frame')
+                    : await unifiedSession.find(selector, text, xpath, budget, semantic, undefined, 'frame')
+            return {
+                candidates: summarizeTargetCandidates(matches),
+                activeElement: null,
+                matchCount: matches.length < 50 ? matches.length : null,
+            }
+        }
         const query = JSON.stringify({ selector, text, xpath, semantic })
         const script =
             '(() => {\n                const matchCount = ' +
@@ -136,7 +149,6 @@ async function collectPageCandidates(
             'rect.height}\n                            };\n  ' +
             '                      })\n                };\n  ' +
             '          })()'
-        const budget = Math.min(Math.max(timeout ?? MAX_DIAGNOSTIC_TIMEOUT_MS, 1), MAX_DIAGNOSTIC_TIMEOUT_MS)
         // 原生 CDP 路径不经过会自动重连的 evaluate 分发，避免作用域恢复后的迟到探测
         return unifiedSession.getMode() === 'cdp'
             ? await getSession().evaluate(script, undefined, budget)
@@ -158,7 +170,12 @@ export async function enrichTargetError(
     error: ElementNotFoundError | TimeoutError,
     unifiedSession: ReturnType<typeof getUnifiedSession>,
     target: Target,
-    options: { timeout: number; deadline: number; frame?: import('../core/browser-driver.js').FrameSelection }
+    options: {
+        timeout: number
+        deadline: number
+        frame?: import('../core/browser-driver.js').FrameSelection
+        extensionReadActions?: boolean
+    }
 ): Promise<void> {
     try {
         Object.assign(
@@ -188,6 +205,7 @@ export async function buildTargetDiagnostics(
         lastState: string
         lastError?: unknown
         candidates?: TargetCandidate[]
+        extensionReadActions?: boolean
     }
 ): Promise<Record<string, unknown>> {
     const deadline = Math.min(
@@ -198,10 +216,14 @@ export async function buildTargetDiagnostics(
     const tabId = unifiedSession.getCurrentTargetId()
     const mode = unifiedSession.getMode()
     let state = unifiedSession.getState()
+    let currentUrlSource: 'cached' | 'live' = 'cached'
+    let currentUrlReadAt = Date.now()
     let diagnosticError: string | undefined
     if (remaining() > 0) {
         try {
-            state = await withNavigationBudget(() => unifiedSession.getLiveState(), deadline)
+            state = await withNavigationBudget(() => unifiedSession.getLiveState(remaining()), deadline)
+            currentUrlSource = 'live'
+            currentUrlReadAt = Date.now()
         } catch (error) {
             diagnosticError = sanitizeErrorMessage(error).slice(0, 500)
         }
@@ -214,7 +236,7 @@ export async function buildTargetDiagnostics(
     if ((knownCandidates.length === 0 || options.matchCount === null) && remaining() > 0) {
         try {
             pageCandidates = await withNavigationBudget(
-                () => collectPageCandidates(unifiedSession, remaining(), target),
+                () => collectPageCandidates(unifiedSession, remaining(), target, options.extensionReadActions),
                 deadline
             )
         } catch (error) {
@@ -229,6 +251,8 @@ export async function buildTargetDiagnostics(
         targetType: targetType(target),
         nth: options.nth,
         currentUrl: pageUrl.currentUrl?.slice(0, 500) ?? null,
+        currentUrlSource,
+        currentUrlReadAt,
         tabId,
         managed: state?.managed ?? null,
         frame: options.frame,

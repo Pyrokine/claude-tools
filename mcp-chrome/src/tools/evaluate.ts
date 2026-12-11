@@ -339,6 +339,7 @@ async function handleEvaluate(
     }
 
     let challengeFields: Record<string, unknown> = {}
+    let evaluationAttempted = false
     let evaluationCompleted = false
     let postCondition: PostConditionResult | undefined
     let failureStage = 'action'
@@ -366,7 +367,9 @@ async function handleEvaluate(
                         const staleContextRetry = resolveStaleContextRetryPolicy(args.staleContextRetry)
                         let result: unknown
                         let evaluationMetadata: ReturnType<typeof unifiedSession.consumeLastEvaluationMetadata>
+                        signal?.throwIfAborted()
                         try {
+                            evaluationAttempted = true
                             result = await unifiedSession.evaluate(
                                 script,
                                 evaluationMode,
@@ -530,6 +533,9 @@ async function handleEvaluate(
         const response = formatErrorResponse(error, evaluationCompleted ? failureStage : undefined)
         const payload = appendEvaluateFailureMetadata(response, error, Boolean(args.postCondition), {
             ...challengeFields,
+            ...(!evaluationAttempted && signal?.aborted
+                ? { actionExecuted: false, actionStatus: 'not_started', retryable: false }
+                : {}),
             ...(evaluationCompleted
                 ? {
                       actionExecuted: true,

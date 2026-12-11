@@ -33,6 +33,7 @@ import {
 import {
     type ActionContext,
     assertActionActive,
+    assertActionConnection,
     assertActionPage,
     assertManagedTab,
     tabToInfo,
@@ -541,7 +542,7 @@ export class TabHandler {
                 return
             }
             const bindOwner = context.serverInstanceId && record.groupOwnerId !== context.serverInstanceId
-            const frozen = 'frozen' in tab && tab.frozen === true
+            const frozen = 'frozen' in tab && tab.frozen
             if (!bindOwner && !frozen) {
                 return
             }
@@ -623,9 +624,11 @@ export class TabHandler {
         const p = TabsCloseSchema.parse(params)
         const tab = await assertManagedTab(p.tabId, context, 'tabs_close')
         const before = tabToInfo(tab)
-        assertActionActive(context)
+        assertActionConnection(context)
         await chrome.tabs.remove(p.tabId)
-        await unmarkManagedTab(p.tabId)
+        void unmarkManagedTab(p.tabId).catch((error) => {
+            console.warn('[MCP] managed tab storage cleanup after close failed:', error)
+        })
         return { success: true, targetId: String(p.tabId), windowId: before.windowId, before, after: null }
     }
 
