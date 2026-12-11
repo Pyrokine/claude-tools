@@ -84,8 +84,11 @@ async function diagnosticClient(t, executable) {
             ...options,
         });
     const homeBeforeList = (await readdir(home)).sort();
-    const { artifacts, workspace: reportedWorkspace } = json(await request({ action: 'list', pageSize: 1 }));
-    assert.equal(reportedWorkspace, workspace);
+    const listed = await request({ action: 'list', pageSize: 1 });
+    const diagnostic = `${text(listed)}\n${stderr}`;
+    assert.notEqual(listed.isError, true, diagnostic);
+    const { artifacts, workspace: reportedWorkspace } = json(listed);
+    assert.equal(reportedWorkspace, workspace, diagnostic);
     assert.equal(dirname(artifacts), join(temp, 'claude-tools', 'mcp-chrome-devtools'));
     return { close: () => client.close(), request, root, home, homeBeforeList, workspace, temp, artifacts };
 }
