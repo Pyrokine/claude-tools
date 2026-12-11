@@ -66,7 +66,7 @@ async function diagnosticClient(t, executable) {
     });
     let stderr = '';
     transport.stderr.on('data', (data) => {
-        stderr = (stderr + data).slice(-4096);
+        stderr = (stderr + data).slice(-65_536);
     });
     t.after(async () => {
         await client.close();
