@@ -53,10 +53,19 @@ childProcess.spawn = (command, args, options) => {
     if (args?.some((arg) => /[\\/]chrome-devtools-mcp\.js$/.test(arg))) {
         options = {
             ...options,
-            env: { ...options.env, NODE_DEBUG: 'puppeteer:browsers:launcher,puppeteer:protocol:SEND' },
+            env: {
+                ...options.env,
+                NODE_DEBUG: 'puppeteer:browsers:launcher,puppeteer:protocol:SEND*',
+                NODE_OPTIONS: '--import=' + import.meta.url,
+            },
         };
     }
-    return spawn(command, args, options);
+    const child = spawn(command, args, options);
+    if (args?.includes('--remote-debugging-pipe')) {
+        child.stderr?.on('data', (data) => process.stderr.write(data));
+        child.once('exit', (code, signal) => console.error('[owned Chrome exit]', { pid: child.pid, code, signal }));
+    }
+    return child;
 };
 `
     );
@@ -388,7 +397,7 @@ test(
             return result;
         };
         const blank = await call('list_pages');
-        assert.match(diagnostics(), /puppeteer:/i);
+        assert.match(diagnostics(), /puppeteer:protocol:SEND/i);
         assert.deepEqual(
             blank.structuredContent.pages.map(({ url }) => url),
             ['about:blank']
