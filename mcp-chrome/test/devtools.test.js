@@ -44,10 +44,29 @@ async function diagnosticClient(t, executable) {
         process.platform === 'linux' ? 'private temp with a path longer than a Chrome singleton socket' : 'private temp'
     );
     await Promise.all([mkdir(workspace), mkdir(temp), mkdir(home)]);
+    const bootstrap = join(root, 'upstream-debug.mjs');
+    await writeFile(
+        bootstrap,
+        String.raw`import childProcess from 'node:child_process';
+const spawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
+    if (args?.some((arg) => /[\\/]chrome-devtools-mcp\.js$/.test(arg))) {
+        options = {
+            ...options,
+            env: { ...options.env, NODE_DEBUG: 'puppeteer:browsers:launcher,puppeteer:protocol:SEND' },
+        };
+    }
+    return spawn(command, args, options);
+};
+`
+    );
     const client = new Client({ name: 'devtools-regression', version: '1.0.0' });
     const transport = new StdioClientTransport({
         command: process.execPath,
-        args: [fileURLToPath(new URL('../dist/index.js', import.meta.url))],
+        args: [
+            `--import=${pathToFileURL(bootstrap).href}`,
+            fileURLToPath(new URL('../dist/index.js', import.meta.url)),
+        ],
         cwd: workspace,
         stderr: 'pipe',
         env: {
@@ -369,6 +388,7 @@ test(
             return result;
         };
         const blank = await call('list_pages');
+        assert.match(diagnostics(), /puppeteer:/i);
         assert.deepEqual(
             blank.structuredContent.pages.map(({ url }) => url),
             ['about:blank']
