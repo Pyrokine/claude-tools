@@ -158,6 +158,15 @@ class DevToolsSession {
         }
         signal.throwIfAborted()
         const runtime = (this.runtime = await mkdtemp(join(runtimeRoot, 'chrome-')))
+        const appData = process.platform === 'win32' ? join(runtime, 'AppData', 'Roaming') : runtime
+        const localAppData = process.platform === 'win32' ? join(runtime, 'AppData', 'Local') : runtime
+        // Windows known-folder lookup requires these directories to exist.
+        if (process.platform === 'win32') {
+            await Promise.all([
+                mkdir(appData, { recursive: true, mode: 0o700 }),
+                mkdir(localAppData, { recursive: true, mode: 0o700 }),
+            ])
+        }
         const profile = join(runtime, 'profile')
         const defaultProfile = join(profile, 'Default')
         await mkdir(defaultProfile, { recursive: true, mode: 0o700 })
@@ -214,8 +223,8 @@ class DevToolsSession {
                 ...launchEnv,
                 HOME: runtime,
                 USERPROFILE: runtime,
-                APPDATA: runtime,
-                LOCALAPPDATA: runtime,
+                APPDATA: appData,
+                LOCALAPPDATA: localAppData,
                 TMPDIR: artifacts,
                 TEMP: artifacts,
                 TMP: artifacts,

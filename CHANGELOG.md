@@ -26,6 +26,7 @@
 - feat: Use Chrome DevTools MCP features from the `devtools` tool, with a separate browser and diagnostic workspace
 - fix: Start Chrome on Linux when `TMPDIR` is too long for its startup socket. Remove Chrome's private temporary directory after it exits
 - fix: Read Windows private file and directory ACLs without PowerShell module discovery, preserving ownership and access-rule checks
+- fix: Create the isolated Windows AppData folders required to validate Chrome's separate diagnostic profile
 - fix: Keep page actions, read failures, and browser event replies associated with the correct page and request deadline
 - fix: Keep explicitly scoped CDP cookies available without a default page, and report DOM results as non-serializable
 - fix: Read back the file input after native clear and distinguish an empty selection from an unavailable observation
@@ -77,6 +78,7 @@
 - feat: 通过 `devtools` 使用 Chrome DevTools MCP 功能，诊断浏览器和工作目录独立
 - fix: Linux 下 `TMPDIR` 超过启动套接字长度时仍可启动 Chrome，Chrome 退出后清理其私有临时目录
 - fix: Windows 私有文件和目录的 ACL 读取独立于 PowerShell 模块查找，保留所有者及访问规则校验
+- fix: 创建隔离的 Windows AppData 目录，使 Chrome 能验证诊断浏览器的独立配置目录
 - fix: CDP 无默认页时可在显式范围内操作 Cookie，求值返回 DOM 节点时明确报告无法序列化
 - fix: 原生清空后回读文件控件，区分已确认的空列表与无法回读
 - fix: 校验诊断产物的真实父目录，诊断关闭后仍可读取默认产物

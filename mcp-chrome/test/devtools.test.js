@@ -47,10 +47,20 @@ async function diagnosticClient(t, executable) {
     const bootstrap = join(root, 'upstream-debug.mjs');
     await writeFile(
         bootstrap,
-        String.raw`import childProcess from 'node:child_process';
+        String.raw`import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { statSync } from 'node:fs';
+import path from 'node:path';
 const spawn = childProcess.spawn;
 childProcess.spawn = (command, args, options) => {
     if (args?.some((arg) => /[\\/]chrome-devtools-mcp\.js$/.test(arg))) {
+        if (process.platform === 'win32') {
+            for (const [name, folder] of [['APPDATA', 'Roaming'], ['LOCALAPPDATA', 'Local']]) {
+                const expected = path.join(options.env.USERPROFILE, 'AppData', folder);
+                assert.equal(options.env[name], expected);
+                assert.ok(statSync(expected).isDirectory());
+            }
+        }
         options = {
             ...options,
             env: {
