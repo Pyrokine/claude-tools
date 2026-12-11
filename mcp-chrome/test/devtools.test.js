@@ -90,7 +90,17 @@ async function diagnosticClient(t, executable) {
     const { artifacts, workspace: reportedWorkspace } = json(listed);
     assert.equal(reportedWorkspace, workspace, diagnostic);
     assert.equal(dirname(artifacts), join(temp, 'claude-tools', 'mcp-chrome-devtools'));
-    return { close: () => client.close(), request, root, home, homeBeforeList, workspace, temp, artifacts };
+    return {
+        close: () => client.close(),
+        request,
+        diagnostics: () => stderr,
+        root,
+        home,
+        homeBeforeList,
+        workspace,
+        temp,
+        artifacts,
+    };
 }
 
 test('DevTools lists the pinned upstream MCP catalog in pages without launching Chrome', async (t) => {
@@ -338,7 +348,10 @@ test(
         timeout: 180_000,
     },
     async (t) => {
-        const { request, close, root, workspace, temp, artifacts } = await diagnosticClient(t, process.env.CHROME_PATH);
+        const { request, close, diagnostics, root, workspace, temp, artifacts } = await diagnosticClient(
+            t,
+            process.env.CHROME_PATH
+        );
         const fixture = await fixtureServer(t);
         const called = new Set();
         const call = async (name, args = {}) => {
@@ -346,11 +359,11 @@ test(
                 action: 'call',
                 name,
                 arguments: args,
-                timeoutMs: name === 'lighthouse_audit' ? 60_000 : 30_000,
+                ...(name === 'list_pages' ? {} : { timeoutMs: name === 'lighthouse_audit' ? 60_000 : 30_000 }),
             });
             assert.ok(
                 !result.isError && !result.structuredContent?.error && !result.structuredContent?.errorMessage,
-                `${name}: ${text(result)}`
+                `${name}: ${text(result)}\n${diagnostics()}`
             );
             called.add(name);
             return result;
