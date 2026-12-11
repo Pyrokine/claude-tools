@@ -397,7 +397,7 @@ test(
                 action: 'call',
                 name,
                 arguments: args,
-                ...(name === 'list_pages' ? {} : { timeoutMs: name === 'lighthouse_audit' ? 60_000 : 30_000 }),
+                timeoutMs: name === 'lighthouse_audit' ? 60_000 : 30_000,
             });
             assert.ok(
                 !result.isError && !result.structuredContent?.error && !result.structuredContent?.errorMessage,
