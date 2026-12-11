@@ -1,6 +1,6 @@
 {
     "name": "@pyrokine/mcp-ssh",
-    "version": "3.4.0",
+    "version": "4.0.0",
     "description": "A comprehensive SSH MCP Server for Claude Code",
     "type": "module",
     "main": "dist/index.js",
@@ -33,23 +33,23 @@
         "url": "git+https://github.com/Pyrokine/claude-tools.git"
     },
     "dependencies": {
-        "@modelcontextprotocol/sdk": "^1.32.1",
+        "@modelcontextprotocol/sdk": "^1.32.2",
         "@xterm/headless": "^6.0.0",
         "ssh2": "^1.17.0",
         "zod": "^4.6.7"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
-        "@types/node": "^26.1.1",
-        "@types/ssh2": "^1.15.5",
-        "eslint": "^10.7.0",
-        "prettier": "3.9.5",
+        "@types/node": "^26.6.12",
+        "@types/ssh2": "^1.15.6",
+        "eslint": "^10.16.0",
+        "prettier": "3.10.2",
         "typescript": "npm:@typescript/typescript6@^6.0.2",
-        "typescript-eslint": "^8.64.0",
+        "typescript-eslint": "^8.75.0",
         "typescript7": "npm:typescript@^7.0.2"
     },
     "engines": {
-        "node": ">=20.19.0"
+        "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
     },
     "files": [
         "dist",

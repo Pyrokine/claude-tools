@@ -9,6 +9,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/protocol.js'
 import type { ServerNotification, ServerRequest } from '@modelcontextprotocol/sdk/types.js'
 import { randomUUID } from 'crypto'
+import { posix } from 'node:path'
 import { z } from 'zod'
 import { classifyCommandRisk, type CommandRisk } from '../command-risk.js'
 import * as fileOps from '../file-ops.js'
@@ -137,6 +138,12 @@ const execScriptSchema = z.object({
     targetUser: z.string().optional().describe('目标用户名，优先级高于 runAs'),
     runAs: z.string().optional().describe('本次脚本使用的目标用户'),
     cwd: z.string().optional().describe('工作目录（可选）'),
+    remoteTempDir: z
+        .string()
+        .min(1)
+        .refine((value) => !/[\r\n\0]/.test(value), '暂存目录不能包含 NUL 或换行')
+        .optional()
+        .describe('已存在的可信远端暂存目录绝对路径，与 cwd 独立；默认 POSIX /tmp 或 Windows 系统临时目录'),
     env: z.record(z.string(), z.string()).optional().describe('额外环境变量'),
     timeout: operationTimeoutSchema
         .optional()
@@ -490,6 +497,23 @@ async function prepareRemoteScript(
     }
 }
 
+function posixScriptTempCommand(directory?: string): string {
+    if (directory === undefined) {
+        return 'mktemp /tmp/mcp-ssh-script.XXXXXX'
+    }
+    const template = escapeShellArg(posix.join(directory, 'mcp-ssh-script.XXXXXX'))
+    const path = escapeShellArg(directory)
+    return (
+        `directory=${path}; uid=$(id -u) || exit 1; check="$directory"; ` +
+        'while :; do ' +
+        '  if [ -z "$(find "$check" -prune -type d \\( -user "$uid" -o -user 0 \\) ' +
+        '\\( -perm -1000 -o \\( ! -perm -0020 ! -perm -0002 \\) \\) -print)" ]; then ' +
+        "    printf '%s\\n' 'Remote script temporary directory is missing or not trusted' >&2; exit 1; " +
+        '  fi; [ "$check" = / ] && break; check=${check%/*}; check=${check:-/}; ' +
+        `done; mktemp ${template}`
+    )
+}
+
 const SCRIPT_TRACKING_HINT =
     '同步脚本的远端进程状态未知；要跟踪尚未启动的长任务，请用 ssh_operation_start 执行命令或调用已暂存的脚本'
 
@@ -519,6 +543,16 @@ async function handleExecScript(
             )
         }
         const windows = sessionManager.getRemotePlatform(args.alias) === 'windows'
+        const tempDir = args.remoteTempDir
+        if (
+            tempDir !== undefined &&
+            (!(windows ? /^[a-z]:[\\/]/i : /^\/(?!\/)/).test(tempDir) ||
+                tempDir.split(windows ? /[\\/]/ : '/').some((part) => part === '.' || part === '..'))
+        ) {
+            return formatError(new Error('remoteTempDir must be an absolute remote directory without dot segments'))
+        }
+        const posixTempDir =
+            !windows && tempDir !== undefined ? posix.normalize(tempDir).replace(/\/$/, '') || '/' : undefined
         const interpreter = args.interpreter ?? (windows ? sessionManager.getCommandShell(args.alias) : 'bash')
         const interpreterArgs = args.interpreterArgs ?? []
         const { effectiveUser, loginUser } = resolveScriptUsers(args)
@@ -532,11 +566,15 @@ async function handleExecScript(
         if (windows) {
             const suffix = interpreter.toLowerCase().startsWith('cmd') ? '.cmd' : '.ps1'
             const name = `mcp-ssh-script-${randomUUID()}${suffix}`
-            const tempResult = await sessionManager.execWindowsControl(args.alias, windowsTemporaryPathScript(name), {
-                timeout: args.timeout,
-                signal: extra?.signal,
-                maxOutputSize: 4096,
-            })
+            const tempResult = await sessionManager.execWindowsControl(
+                args.alias,
+                windowsTemporaryPathScript(name, tempDir),
+                {
+                    timeout: args.timeout,
+                    signal: extra?.signal,
+                    maxOutputSize: 4096,
+                }
+            )
             if (!tempResult.success) {
                 return formatError(
                     new Error(
@@ -566,15 +604,30 @@ async function handleExecScript(
             )
             ownsRemotePath = true
         } else {
-            const tempResult = await sessionManager.exec(args.alias, 'mktemp /tmp/mcp-ssh-script.XXXXXX', {
+            const tempResult = await sessionManager.exec(args.alias, posixScriptTempCommand(posixTempDir), {
                 timeout: args.timeout,
                 signal: extra?.signal,
                 useLoginUser: true,
                 maxOutputSize: 4096,
             })
             remotePath = tempResult.stdout.trim()
-            if (!tempResult.success || remotePath.length === 0) {
-                return formatResult({ success: false, error: tempResult.stderr || 'mktemp failed' })
+            if (!tempResult.success || !remotePath || /[\r\n\0]/.test(remotePath)) {
+                return formatError(new Error(tempResult.stderr || 'Remote temporary script creation failed'), {
+                    failureStage: 'remote_prepare',
+                    ...(tempDir !== undefined ? { remoteTempDir: tempDir } : {}),
+                    actionExecuted: false,
+                })
+            }
+            if (
+                posixTempDir !== undefined &&
+                (posix.dirname(remotePath) !== posixTempDir ||
+                    !/^mcp-ssh-script\.[a-z0-9]{6}$/i.test(posix.basename(remotePath)))
+            ) {
+                return formatError(new Error('Remote temporary script was not created in remoteTempDir'), {
+                    failureStage: 'remote_prepare',
+                    remoteTempDir: tempDir,
+                    actionExecuted: false,
+                })
             }
             ownsRemotePath = true
             remoteSftpPath = remotePath
@@ -650,6 +703,8 @@ async function handleExecScript(
             executionStarted && (outcome.operationStatus === 'unknown' || executionFailure(error).timedOut === true)
         return formatError(error, {
             ...outcome,
+            ...(args.remoteTempDir !== undefined ? { remoteTempDir: args.remoteTempDir } : {}),
+            ...(!executionStarted ? { actionExecuted: false } : {}),
             cleanupWarning,
             ...(processUnknown
                 ? { operationStatus: 'unknown', remoteProcessKnown: false, trackingHint: SCRIPT_TRACKING_HINT }
@@ -736,7 +791,8 @@ export function registerExecTools(server: McpServer): void {
         'ssh_exec_script',
         {
             description:
-                '上传远端临时脚本并执行，默认执行后清理脚本；timeout 分别限制上传、准备和执行阶段，最大 3600000 ms；' +
+                '上传远端临时脚本并执行，默认执行后清理脚本；remoteTempDir 只设置暂存位置，cwd 只设置运行目录；' +
+                'timeout 分别限制上传、准备和执行阶段，最大 3600000 ms；' +
                 '清理独立计时，使用请求值与 30000 ms 中的较小值，省略时为 30000 ms；' +
                 '上传失败时返回 SFTP failureStage、acknowledgedBytes 和可用的 sftpStatusCode；' +
                 '宿主中止后远端进程停止状态未知，长任务用 ssh_operation_start/status/read/cancel',

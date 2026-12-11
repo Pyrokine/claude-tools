@@ -9,6 +9,7 @@ import test from 'node:test'
 import { clearTimeout } from 'node:timers'
 import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-openssh-test-'))

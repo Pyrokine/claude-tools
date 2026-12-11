@@ -112,7 +112,7 @@ function decodeWindowsControl(command, options) {
     assert.ok(length <= 8191, `${shell} control command is ${length} characters`)
     assert.equal(options.useLoginUser, true)
     const runner = isEncoded ? Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le') : command
-    assert.match(runner, /\[Console\]::In.ReadLine\(\)/)
+    assert.ok(runner.includes('[Console]::In.ReadLine()'))
     const [encoded, input, end, ...extra] = options.stdin.split('\n')
     assert.ok(encoded)
     assert.equal(end, '')
@@ -1886,7 +1886,7 @@ test('R1: public Windows upload refuses case collisions before any transfer or m
         const { script, input } = decodeWindowsControl(command, options)
         assert.match(script, /GetFileInformationByHandleEx/)
         assert.match(script, /CompareStringOrdinal/)
-        assert.match(script, /\[Console\]::In.ReadLine\(\)/)
+        assert.ok(script.includes('[Console]::In.ReadLine()'))
         assert.ok(input.length > 8191)
         assert.deepEqual(new Set(JSON.parse(Buffer.from(input, 'base64').toString('utf8'))), new Set(names))
         return {

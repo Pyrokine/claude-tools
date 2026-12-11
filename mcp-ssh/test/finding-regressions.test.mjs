@@ -31,13 +31,16 @@ import { registerExecTools } from '../dist/tools/exec.js'
 import { registerOperationTools } from '../dist/tools/operation.js'
 import { registerConnectionTools } from '../dist/tools/connection.js'
 import { parseProxyJump } from '../dist/ssh-config.js'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Client } from '@modelcontextprotocol/sdk/client'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { SftpWriteState } from '../dist/sftp-timeout.js'
 import { createOpenSshDirectoryManifest } from '../dist/directory-verification.js'
 import { formatFilePermissions } from '../dist/file-mode.js'
 import { OpenSshConnection } from '../dist/openssh.js'
+// noinspection JSFileReferences -- the protocol fixtures instantiate the pinned SSH2 SFTP class
 import sftpProtocol from 'ssh2/lib/protocol/SFTP.js'
 
 function temporary(t) {
@@ -3174,7 +3177,7 @@ test('recursive SFTP budgets streamed payload across files and counts completed 
             const nestedTarget = path.join(target, 'nested')
             const copies = fs
                 .readdirSync(nestedTarget)
-                .map((name) => fs.readFileSync(path.join(nestedTarget, name), 'utf8'))
+                .map((name) => fs.readFileSync(path.join(nestedTarget, name)).toString('utf8'))
             assert.equal(copies.filter((payload) => payload === 'fresh').length, 1)
             if (direction === 'download') {
                 assert.deepEqual(copies.sort(), ['fresh', 'keep'])

@@ -39,6 +39,27 @@ async function assertTerminalMarkerFailure(manager, channel, operationId) {
     return status
 }
 
+test('a missing operation gives an unknown remote status without dispatching cancellation', async (t) => {
+    const manager = new OperationManager({
+        async openStream() {
+            assert.fail('unexpected start')
+        },
+        async cancelRemote() {
+            assert.fail('unexpected cancel')
+        },
+    })
+    t.after(() => manager.close())
+    const missing = (error) => {
+        assert.equal(error.details.code, 'operation_not_tracked')
+        assert.equal(error.details.operationStatus, 'unknown')
+        assert.equal(error.details.remoteProcessKnown, false)
+        assert.equal(error.details.retryable, false)
+        return true
+    }
+    assert.throws(() => manager.read('owned-missing-operation'), missing)
+    await assert.rejects(manager.cancel('owned-missing-operation'), missing)
+})
+
 test('operation start timeout leaves a queryable record and blocks duplicate pending channel opens', async (t) => {
     let adoptStream
     let resolveOpening

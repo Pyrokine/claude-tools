@@ -1,8 +1,11 @@
 import { Buffer } from 'node:buffer'
 import assert from 'node:assert/strict'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Client } from '@modelcontextprotocol/sdk/client'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+// noinspection JSFileReferences,JSUnresolvedReference,NpmUsedModulesInstalled -- public SDK wildcard export
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { generateKeyPairSync } from 'node:crypto'
 import ssh2 from 'ssh2'
@@ -430,6 +433,8 @@ test('explicit single-file SHA-256 verification works on an exec-disabled SFTP s
         throw new Error('exec is disabled')
     }
     sessionManager.getExternalTransferCapability = () => ({ rsyncEligible: false, decisionReason: 'fixture_sftp' })
+    let appendAfterWrite = false
+    let reads = 0
     sessionManager.getSftp = async () => ({
         _extensions: { 'posix-rename@openssh.com': '1' },
         stat(remotePath, callback) {
@@ -447,8 +452,17 @@ test('explicit single-file SHA-256 verification works on an exec-disabled SFTP s
                 )
             )
         },
-        createReadStream: (remotePath, options) => fs.createReadStream(remotePath, options),
-        createWriteStream: (remotePath, options) => fs.createWriteStream(remotePath, options),
+        createReadStream(remotePath, options) {
+            ++reads
+            return fs.createReadStream(remotePath, options)
+        },
+        createWriteStream(remotePath, options) {
+            const stream = fs.createWriteStream(remotePath, options)
+            if (appendAfterWrite) {
+                stream.once('finish', () => fs.appendFileSync(remotePath, '.'))
+            }
+            return stream
+        },
         ext_openssh_rename: (from, to, callback) => fs.rename(from, to, callback),
         end() {},
     })
@@ -457,24 +471,79 @@ test('explicit single-file SHA-256 verification works on an exec-disabled SFTP s
         sessionManager.getExternalTransferCapability = originalCapability
         sessionManager.exec = originalExec
     })
-    for (const direction of ['upload', 'download']) {
-        const target = path.join(directory, `target-${direction}`)
-        const request = {
+    const entry = handlers.get('ssh_sync')
+    const sync = async (direction, target, sha256Method) => {
+        const args = entry.definition.inputSchema.parse({
             alias: 'fixture',
             localPath: direction === 'upload' ? source : target,
             remotePath: direction === 'upload' ? target : source,
             direction,
-            verify: { sha256: true, owner: true, mode: direction === 'upload' },
-        }
-        const entry = handlers.get('ssh_sync')
-        const result = JSON.parse((await entry.handler(entry.definition.inputSchema.parse(request))).content[0].text)
+            verify: { sha256: true, sha256Method, owner: true, mode: direction === 'upload' },
+        })
+        return JSON.parse((await entry.handler(args)).content[0].text)
+    }
+    for (const direction of ['upload', 'download']) {
+        const target = path.join(directory, `target-${direction}`)
+        const result = await sync(direction, target)
         assert.equal(result.success, true, JSON.stringify(result))
         assert.equal(result.method, 'sftp')
         assert.equal(result.verification.kind, 'single_file')
         assert.equal(result.verification.checks.sha256, true)
         assert.equal(result.verificationStatus, 'matched')
-        assert.equal(fs.readFileSync(target).toString('utf8'), 'verified through SFTP')
+        assert.equal(fs.readFileSync(target, 'utf8'), 'verified through SFTP')
     }
+    appendAfterWrite = true
+    const readsBefore = reads
+    const target = path.join(directory, 'target-different-size')
+    const mismatch = await sync('upload', target)
+    assert.equal(mismatch.transferSuccess, true)
+    assert.equal(mismatch.verificationStatus, 'mismatched')
+    assert.equal(mismatch.verification.checks.size, false)
+    assert.equal(mismatch.verification.checks.sha256, undefined)
+    assert.equal(fs.readFileSync(target, 'utf8'), 'verified through SFTP.')
+    assert.equal(reads, readsBefore)
+
+    await t.test(
+        'POSIX server computes the checksum without streaming the file back',
+        { skip: process.platform !== 'linux' },
+        async (remote) => {
+            appendAfterWrite = false
+            remote.mock.method(sessionManager, 'getCommandShell', () => 'posix')
+            let commands = 0
+            let omitReadReceipt = false
+            sessionManager.exec = async (_alias, command, options) => {
+                ++commands
+                assert.equal(options.useLoginUser, true)
+                assert.ok(options.timeout > 0)
+                assert.equal(options.maxOutputSize, 512)
+                const result = await exec(command, { shell: '/bin/sh', timeout: options.timeout })
+                return { ...result, stderr: omitReadReceipt ? '' : result.stderr, success: true, exitCode: 0 }
+            }
+            const sameSize = path.join(directory, "target verified remotely's result")
+            const matched = await sync('upload', sameSize, 'remote')
+            assert.equal(matched.success, true, JSON.stringify(matched))
+            assert.equal(matched.method, 'sftp')
+            assert.equal(matched.verificationStatus, 'matched')
+            assert.equal(matched.verification.remote.sha256Method, 'remote')
+            assert.equal(matched.verification.local.sha256, matched.verification.remote.sha256)
+            assert.equal(commands, 1)
+            assert.equal(reads, readsBefore)
+            assert.equal(fs.readFileSync(sameSize, 'utf8'), 'verified through SFTP')
+
+            omitReadReceipt = true
+            const unconfirmed = await sync('upload', path.join(directory, 'without read receipt'), 'remote')
+            assert.equal(unconfirmed.transferSuccess, true)
+            assert.equal(unconfirmed.verificationStatus, 'error')
+            assert.equal(unconfirmed.verification.failureStage, 'remote_hash')
+            assert.equal(commands, 2)
+            assert.equal(reads, readsBefore)
+
+            const invalid = await sync('upload', 'relative-path', 'remote')
+            assert.equal(invalid.transferSuccess, false)
+            assert.equal(invalid.code, 'UNSUPPORTED_SYNC_VERIFICATION')
+            assert.equal(commands, 2)
+        }
+    )
 })
 
 test('directory exclude glob matching preserves literals and avoids repeated-wildcard backtracking', () => {
@@ -1818,6 +1887,69 @@ test('I005 exec_script preserves interpreter argv and legacy execution through t
         false
     )
 })
+
+test(
+    'exec_script uses a custom POSIX staging directory independently of cwd',
+    { skip: process.platform === 'win32' },
+    async (t) => {
+        const root = fs.realpathSync(makeTempDir(t))
+        const remoteTempDir = path.join(root, "owned assets ' private")
+        const cwd = path.join(root, 'working directory')
+        fs.mkdirSync(remoteTempDir, { mode: 0o700 })
+        fs.mkdirSync(cwd, { mode: 0o700 })
+        const originalExec = sessionManager.exec
+        const originalSftp = sessionManager.getSftp
+        let uploads = 0
+        sessionManager.exec = async (_alias, command, options) => {
+            try {
+                const result = await exec(command, { shell: '/bin/sh', cwd: options.cwd })
+                return { ...result, success: true, exitCode: 0 }
+            } catch (error) {
+                return { success: false, stdout: error.stdout, stderr: error.stderr, exitCode: error.code }
+            }
+        }
+        sessionManager.getSftp = async () => ({
+            createWriteStream(name, options) {
+                assert.equal(path.dirname(name), remoteTempDir)
+                assert.equal(fs.statSync(name).mode & 0o777, 0o600)
+                ++uploads
+                return fs.createWriteStream(name, options)
+            },
+            unlink: (name, cb) => fs.unlink(name, cb),
+            end() {},
+        })
+        t.after(() => {
+            sessionManager.exec = originalExec
+            sessionManager.getSftp = originalSftp
+        })
+        const tools = new Map()
+        registerExecTools({ registerTool: (name, definition, handle) => tools.set(name, { definition, handle }) })
+        const { definition, handle } = tools.get('ssh_exec_script')
+        const run = async (directory) =>
+            JSON.parse(
+                (
+                    await handle(
+                        definition.inputSchema.parse({
+                            alias: 'owned',
+                            script: 'pwd -P',
+                            remoteTempDir: directory,
+                            cwd,
+                            interpreter: 'sh',
+                        })
+                    )
+                ).content[0].text
+            )
+        const result = await run(remoteTempDir)
+        assert.equal(result.success, true, JSON.stringify(result))
+        assert.equal(result.stdout.trim(), fs.realpathSync(cwd))
+        assert.deepEqual(fs.readdirSync(remoteTempDir), [])
+        const missing = await run(path.join(root, 'missing'))
+        assert.equal(missing.success, false)
+        assert.equal(missing.actionExecuted, false)
+        assert.equal(missing.failureStage, 'remote_prepare')
+        assert.equal(uploads, 1)
+    }
+)
 
 test('I046 read_file rejects directories and other nonregular targets before creating a stream', async (t) => {
     const originalSftp = sessionManager.getSftp
@@ -3536,6 +3668,59 @@ async function r29SftpFixture(t, faultStage = undefined, rejectRequest = false, 
     return { directory, alias, call, requests, peers, authentications: () => authentications }
 }
 
+test('real SFTP read_file distinguishes invalid text, an invalid offset and denied reads', async (t) => {
+    const { directory, call } = await r29SftpFixture(t, 'open', true)
+    const remotePath = path.join(directory, 'read.txt')
+    const read = (options = {}) => call('ssh_read_file', { remotePath, ...options })
+    for (const bytes of [Buffer.from([0x80]), Buffer.from([0x41, 0xff]), Buffer.from([0x41, 0xe4, 0xb8])]) {
+        fs.writeFileSync(remotePath, bytes)
+        for (const options of [{}, { offset: 0 }, { lineRange: '1' }]) {
+            const invalid = await read(options)
+            assert.equal(invalid.success, false)
+            assert.deepEqual(invalid.details, { code: 'invalid_text_encoding', encoding: 'utf8' })
+            assert.doesNotMatch(invalid.error, /offset|boundary/i)
+        }
+        const binary = await read({ binary: true })
+        assert.deepEqual(Buffer.from(binary.content_base64, 'base64'), bytes)
+        assert.equal(binary.next_offset, bytes.length)
+    }
+    fs.writeFileSync(remotePath, Buffer.from([0xd6, 0xd0]))
+    assert.equal((await read({ encoding: 'gbk' })).content, '中')
+
+    fs.writeFileSync(remotePath, 'A😀B')
+    const utf8Offset = await read({ offset: 2 })
+    assert.deepEqual(utf8Offset.details, { code: 'invalid_text_offset', encoding: 'utf8', offset: 2 })
+    for (const encoding of ['utf16le', 'utf16be']) {
+        const bytes = Buffer.from(String.fromCharCode(0xfeff) + 'A😀B', 'utf16le')
+        if (encoding === 'utf16be') {
+            bytes.swap16()
+        }
+        fs.writeFileSync(remotePath, bytes)
+        assert.match((await read({ maxBytes: 1 })).error, /maxBytes is too small/)
+        const first = await read({ maxBytes: 5 })
+        assert.equal(first.encoding, encoding)
+        assert.equal(first.content, 'A')
+        assert.equal(first.next_offset, 4)
+        const second = await read({ offset: first.next_offset, maxBytes: 4 })
+        assert.equal(second.content, '😀')
+        assert.equal(second.next_offset, 8)
+        for (const offset of [5, 6]) {
+            const invalid = await read({ offset })
+            assert.deepEqual(invalid.details, { code: 'invalid_text_offset', encoding, offset })
+        }
+        fs.writeFileSync(remotePath, bytes.subarray(0, -1))
+        const malformed = await read()
+        assert.deepEqual(malformed.details, { code: 'invalid_text_encoding', encoding })
+    }
+
+    const deniedPath = path.join(directory, 'bad.txt')
+    fs.writeFileSync(deniedPath, 'fixture')
+    const denied = await read({ remotePath: deniedPath })
+    assert.equal(denied.success, false)
+    assert.match(denied.error, /synthetic refusal/)
+    assert.equal(denied.details, undefined)
+})
+
 test('R29-SSH-02: real SFTP request outcomes reach upload, write, sync and atomic tools', async (t) => {
     for (const stage of ['open', 'write', 'close', 'rename']) {
         for (const refusal of [false, true]) {
@@ -3726,6 +3911,26 @@ await import(${JSON.stringify(moduleUrl('index.js'))})
         assert.equal(connected.body.success, true, stderr)
         const peer = [...fixture.peers].find((candidate) => !initialPeers.has(candidate))
         assert.ok(peer)
+        const operationId = 'op_missing_synthetic'
+        for (const [name, options] of [
+            ['ssh_operation_read', {}],
+            ['ssh_operation_status', {}],
+            ['ssh_operation_status', { waitMs: 100 }],
+            ['ssh_operation_cancel', {}],
+        ]) {
+            const { response, body } = await exchange(name, { operationId, ...options })
+            assert.equal(response.isError, true)
+            assert.equal(body.success, false)
+            assert.equal(body.details.code, 'operation_not_tracked')
+            assert.equal(body.details.operationId, operationId)
+            assert.equal(body.details.operationStatus, 'unknown')
+            assert.equal(body.details.remoteProcessKnown, false)
+            assert.equal(body.details.retryable, false)
+            assert.match(body.details.suggestion, /ssh_operation_list/)
+        }
+        const listed = await exchange('ssh_operation_list', { alias: 'stdio-r29' })
+        assert.deepEqual(listed.body.operations, [])
+
         const source = path.join(fixture.directory, 'stdio-source.txt')
         fs.writeFileSync(source, 'DATA')
         const upload = await exchange('ssh_upload', {

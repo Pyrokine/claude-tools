@@ -37,7 +37,7 @@ import {
 } from './sftp-timeout.js'
 import { escapeShellArg, expandTilde } from './tools/utils.js'
 import { ExternalTransferCapability, FileInfo, TransferProgress } from './types.js'
-import { ensureUtf8Boundary, isUtf8ContinuationByte } from './utf8.js'
+import { isUtf8ContinuationByte } from './utf8.js'
 import { getWindowsPowerShellEnv, windowsAclScript, windowsKnownHostsIntegrityScript } from './windows-acl.js'
 
 // 文件类型 mode 常量
@@ -1439,15 +1439,23 @@ function validateReadFileOptions(options: NormalizedReadFileOptions): void {
     }
     if (
         !options.binary &&
+        (options.encoding === 'utf16le' || options.encoding === 'utf16be') &&
         options.offset !== undefined &&
-        options.encoding?.startsWith('utf16') &&
         options.offset % 2 !== 0
     ) {
-        throw new Error('UTF-16 offset must point to a complete code unit boundary')
+        throw invalidReadOffset(options.encoding, options.offset)
     }
     if (!options.binary && options.encoding === 'gbk' && (options.offset !== undefined || options.tail)) {
         throw new Error('GBK byte offsets cannot prove character boundaries; use lineRange or binary=true')
     }
+}
+
+function invalidReadOffset(encoding: Exclude<ReadEncoding, 'auto' | 'gbk'>, offset: number): Error {
+    const label = encoding === 'utf8' ? 'UTF-8' : 'UTF-16'
+    return Object.assign(
+        new Error(`offset must point to a ${label} character boundary; use the previous next_offset or binary=true`),
+        { details: { code: 'invalid_text_offset', encoding, offset } }
+    )
 }
 
 function emptyReadResult(
@@ -1495,7 +1503,11 @@ function decodeReadBuffer(
     }
     const label =
         encoding === 'utf8' ? 'utf-8' : encoding === 'gbk' ? 'gbk' : encoding === 'utf16le' ? 'utf-16le' : 'utf-16be'
-    const invalid = (): Error => new Error(`Invalid ${encoding} sequence or offset is not a character boundary`)
+    const invalid = (): Error =>
+        Object.assign(
+            new Error(`Invalid ${label.toUpperCase()} text; specify the file's encoding or read with binary=true`),
+            { details: { code: 'invalid_text_encoding', encoding } }
+        )
     const decoderOptions = { fatal: true, ignoreBOM: !atFileStart }
     const decoder = new TextDecoder(label, decoderOptions)
     let content: string
@@ -1774,7 +1786,8 @@ export async function readFile(
     }
 
     let encoding = readOptions.encoding ?? 'auto'
-    if (!readOptions.binary && encoding === 'auto' && requestedOffset > 0) {
+    // A one-byte first page cannot identify a UTF-16 BOM on its own.
+    if (!readOptions.binary && encoding === 'auto' && (requestedOffset > 0 || (readSize < 2 && actualSize >= 2))) {
         try {
             const first = await withSftpDeadline(
                 sftp,
@@ -1812,31 +1825,31 @@ export async function readFile(
                 try {
                     const buffer = Buffer.concat(chunks)
                     const detected = detectReadEncoding(buffer, encoding)
-                    if (
-                        !readOptions.binary &&
-                        detected.startsWith('utf16') &&
-                        !readOptions.tail &&
-                        requestedOffset % 2
-                    ) {
-                        reject(new Error(`Invalid ${detected} offset is not a character boundary`))
-                        return
-                    }
                     let contentStart = 0
-                    if (!readOptions.binary && detected === 'utf8' && readOptions.tail && requestedOffset > 0) {
-                        while (contentStart < buffer.length && isUtf8ContinuationByte(buffer[contentStart])) {
-                            ++contentStart
-                        }
-                    } else if (!readOptions.binary && detected === 'utf8') {
-                        ensureUtf8Boundary(buffer, 0, 'offset')
-                    } else if (!readOptions.binary && detected.startsWith('utf16') && readOptions.tail) {
-                        contentStart = requestedOffset % 2
-                        if (requestedOffset > 0 && contentStart + 2 <= buffer.length) {
-                            const firstUnit =
-                                detected === 'utf16be'
-                                    ? buffer.readUInt16BE(contentStart)
-                                    : buffer.readUInt16LE(contentStart)
-                            if (firstUnit >= 0xdc00 && firstUnit < 0xe000) {
-                                contentStart += 2
+                    if (!readOptions.binary && requestedOffset > 0) {
+                        if (detected === 'utf8') {
+                            while (contentStart < buffer.length && isUtf8ContinuationByte(buffer[contentStart])) {
+                                if (!readOptions.tail) {
+                                    throw invalidReadOffset(detected, requestedOffset)
+                                }
+                                ++contentStart
+                            }
+                        } else if (detected === 'utf16le' || detected === 'utf16be') {
+                            contentStart = requestedOffset % 2
+                            if (!readOptions.tail && contentStart !== 0) {
+                                throw invalidReadOffset(detected, requestedOffset)
+                            }
+                            if (contentStart + 2 <= buffer.length) {
+                                const firstUnit =
+                                    detected === 'utf16be'
+                                        ? buffer.readUInt16BE(contentStart)
+                                        : buffer.readUInt16LE(contentStart)
+                                if (firstUnit >= 0xdc00 && firstUnit < 0xe000) {
+                                    if (!readOptions.tail) {
+                                        throw invalidReadOffset(detected, requestedOffset)
+                                    }
+                                    contentStart += 2
+                                }
                             }
                         }
                     }

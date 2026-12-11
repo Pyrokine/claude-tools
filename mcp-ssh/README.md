@@ -5,7 +5,7 @@ English | [中文](README_zh.md)
 SSH MCP Server for AI assistants (Claude, Cursor, Windsurf, etc.)
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20.19-green.svg)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%2B-green.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ![Linux](https://img.shields.io/badge/Linux-tested-success)
@@ -174,7 +174,7 @@ operations retain `unknown` when their remote exit cannot be verified.
 
 ## Installation
 
-Requires Node.js 20.19 or newer.
+Supports Node.js 22 (22.22.2 or newer), 24 (24.15.0 or newer), and 26 or newer.
 
 ### npm (Recommended)
 
@@ -286,6 +286,9 @@ channel.
 The script stays on the connection selected at the start of the request. If the alias is rebound, later stages stop and
 cleanup reports that the original temporary file could not be removed. Cleanup uses a separate timeout of at most
 30000 ms for opening SFTP and waiting for the deletion reply; a reply timeout leaves the deletion result unknown.
+Set `remoteTempDir` to an existing absolute remote directory to stage the script there; `cwd` controls where it runs.
+The selected directory must be trusted by the SSH login account. POSIX keeps `/tmp` as the default; Windows keeps
+its standard temporary directory and verifies the selected directory's ACL before upload.
 `keepScript=true` retains a script once execution has started; an upload or preparation failure still attempts cleanup.
 If SFTP upload fails, the script is not executed. The error reports `failureStage`, `acknowledgedBytes`, and the
 numeric `sftpStatusCode` when the server supplies it. A generic `Failure` reply (`sftpStatusCode=4`) leaves the
@@ -319,6 +322,11 @@ Canceling a request closes its own channels and leaves other requests and any re
 with guidance to use `ssh_list_dir`; other non-regular targets return a type error. The `timeout` applies to each
 SFTP operation. A timeout reports `failureStage`: `sftp_acquisition` while opening a channel, `stat` while reading
 file metadata, or `read` while reading file data (including the encoding probe and `lineRange`).
+
+Use the previous `next_offset` to continue a byte read. An offset that cannot start a text page returns
+`details.code="invalid_text_offset"`. When the bytes fail to decode, the tool returns
+`details.code="invalid_text_encoding"` and the encoding used, including on the first read. Set `encoding` to the
+file's encoding or use `binary=true` to read the original bytes.
 
 ### PTY Sessions (Persistent Interactive Terminal)
 
@@ -391,16 +399,14 @@ Cancellation checks the process command line for its random marker and creation 
 channel as proof of cancellation. Windows ACL and process behavior need a native Windows or Windows SSH host for
 end-to-end verification.
 
-`ssh_read_file` reads `lineRange` through SFTP, including CRLF and UTF-8, UTF-16LE/BE, or GBK (`encoding="auto"`
-detects
-a BOM at the start). `binary=true` returns the bytes as base64 in `content` and `content_base64` . Byte offsets apply
-to
-the remote file. GBK byte-offset reads and tails are rejected because a random byte offset cannot prove a GBK
-character
-boundary; use `lineRange` or `binary=true`. Use an explicit UTF-16 encoding for nonzero offsets. `maxOutputSize` for
-exec caps each stdout/stderr text body by UTF-8 bytes; `stdoutTruncated` and `stderrTruncated` signal truncation
-separately. PTY raw reads include `dataBase64` containing the unmodified buffered bytes; `data` remains a text
-preview.
+`ssh_read_file` reads `lineRange` through SFTP and supports CRLF and UTF-8, UTF-16LE/BE, or GBK. With `encoding="auto"`,
+the tool checks for a UTF-16 BOM at the start of the file and uses UTF-8 when there is no UTF-16 BOM. Specify the
+encoding for UTF-16 files without a BOM. `binary=true` returns the original bytes as base64 in `content` and
+`content_base64`. Offsets count bytes in the remote file. For GBK, use `lineRange` or `binary=true`.
+
+`maxOutputSize` for exec caps each stdout/stderr text body by UTF-8 bytes; `stdoutTruncated` and `stderrTruncated`
+signal truncation separately. PTY raw reads include `dataBase64` containing the unmodified buffered bytes; `data`
+remains a text preview.
 
 Directory verification traverses SFTP with entry, depth, file-size, and total-hash budgets; POSIX `verify.owner` and
 `verify.mode` are rejected on Windows. For a Windows directory, `verify.aclSddl` compares the expected DACL SDDL of
@@ -614,6 +620,10 @@ terminal records after `retentionMs`. `startTimeoutMs` bounds channel setup, def
 another
 pending start on that alias until the original channel request settles or the alias is disconnected. `maxOutputBytes`
 defaults to 1 MiB and accepts up to 8 MiB. `retentionMs` defaults to 1 hour and accepts up to 24 hours.
+If `ssh_operation_read`, `ssh_operation_status`, or `ssh_operation_cancel` cannot find a record, the tool returns
+`details.code="operation_not_tracked"`, `operationStatus="unknown"`, and `remoteProcessKnown=false` in `details`.
+Check `ssh_operation_list` on the current instance. If no record matches, check the original instance and the remote
+process.
 `ssh_operation_status` returns immediately unless `waitMs` is set (1 to 30,000 ms). If the wait expires,
 `waitTimedOut=true` accompanies the current status. Canceling the status request leaves the operation running.
 `ssh_operation_read.maxBytes` defaults to 64 KiB and accepts up to 1 MiB. Command cancellation is refused until the marker and
@@ -1023,8 +1033,12 @@ whether the transfer itself completed, so a later verification failure can prese
 
 Directory `checks` uses `null` for unrequested checks, `true` for an executed match, and `false` for a mismatch.
 Top-level `verificationStatus` distinguishes unrequested, skipped, matched, mismatched, and error outcomes.
-Explicit single-file SHA-256 verification reads each endpoint once and shares its digest with
-`transportVerification`; byte limits and metadata stability checks still apply.
+Explicit single-file SHA-256 verification reports a `size` mismatch without rereading files of different sizes.
+When the sizes match, it reads each endpoint once and shares the digests with `transportVerification`; byte limits and
+metadata stability checks still apply. For a large file on POSIX, use `verify: { sha256: true, sha256Method: "remote" }`
+with an absolute path shared by SFTP and the login shell. The tool uses `head -c` and `sha256sum` on the server and
+returns only the digest over SSH. If either digest read fails, the tool stops the other read and reports the verification
+error separately from the completed transfer. Omit `sha256Method` for SFTP-only hosts.
 
 Use `ssh_write_file(..., mode="0600")` to create a new regular file with explicit POSIX permissions. Accepted values
 are octal strings from `0000` through `0777` (a leading zero is optional). The tool rejects existing targets and

@@ -780,7 +780,16 @@ export class OperationManager {
         this.sweepExpired()
         const record = this.operations.get(operationId)
         if (!record) {
-            throw new Error(`Operation '${operationId}' not found or expired`)
+            throw Object.assign(new Error(`Operation '${operationId}' not found or expired`), {
+                details: {
+                    code: 'operation_not_tracked',
+                    operationId,
+                    operationStatus: 'unknown',
+                    remoteProcessKnown: false,
+                    retryable: false,
+                    suggestion: '用 ssh_operation_list 核对本实例的 operationId；无匹配时检查原服务实例及远端任务状态',
+                },
+            })
         }
         return record
     }

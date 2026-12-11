@@ -72,11 +72,11 @@ export function windowsAclScript(filePath: string, apply: boolean): string {
     )
 }
 
-export function windowsTemporaryPathScript(name: string): string {
+export function windowsTemporaryPathScript(name: string, directory?: string): string {
     return (
         '\n' +
         "$ErrorActionPreference = 'Stop'\n" +
-        '$temp = [IO.Path]::GetTempPath()\n' +
+        `$temp = ${directory === undefined ? '[IO.Path]::GetTempPath()' : quotePowershell(directory)}\n` +
         '$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Us' +
         'er\n' +
         "$system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'" +

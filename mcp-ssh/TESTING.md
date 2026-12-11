@@ -218,6 +218,7 @@ OPEN 创建与截断属于副作用；临时上传未知与最终 rename 未知�
 消费层用例 `R29-SSH: stdio MCP` 使用 SDK Client 经 stdio 完成 tools/list、连接、CLOSE 丢应答上传与目录同步
 同一连接再触发 changed-key rekey，等待超过默认重连延迟，核对公开断连状态、host_key 错误及连接/认证计数
 Server 在导入前设置私有 HOME 与 marker，使用合成 known_hosts，实际 schema、序列化与 MCP 返回值均参与验收
+同一入口用未登记的 ID 调用 `ssh_operation_read`、`ssh_operation_status` 和 `ssh_operation_cancel`，应返回 `details.code="operation_not_tracked"`、`operationStatus="unknown"` 和 `remoteProcessKnown=false`，当前实例的 `ssh_operation_list` 无匹配记录
 
 锁恢复依赖可核实的同一本地进程域，Linux 使用 `/proc` 启动标识与 PID 命名空间，macOS 使用
 `/usr/sbin/sysctl -n kern.bootsessionuuid`，Windows 通过系统自带 PowerShell 调用 `NtQuerySystemInformation(90)` 取得
@@ -876,18 +877,16 @@ stderr
 发起下一次读取；另传入字符中间的显式 `offset`
 
 **预期**：每次 `content` 只含完整字符，并返回 `requested_offset`、实际 `read_offset`、`read_end` 和
-`next_offset`。中间偏移返回 UTF-8 boundary 错误，不返回替换字符
+`next_offset`。中间偏移返回 `details.code="invalid_text_offset"`，包含请求偏移和实际使用的编码
 
 ### file-read-encoding-boundary-01
 
 **步骤**：通过公开 `ssh_read_file` handler 读取 UTF-16LE/BE 的普通字符、代理对、BOM 和 EOF 无效编码；将 `maxBytes`
 分别设为 1、2、3 和能容纳完整字符的值，使用 `next_offset` 继续；把 code unit 和代理对分散到不同 SFTP chunk；另用
-`binary=true` 每次读取一个字节
+`binary=true` 每次读取一个字节；真实 SFTP fixture 另测试首次 UTF-8 解码失败、UTF-16 代理对中间偏移和远端拒绝打开文件
 
-**预期**：预算不足时明确返回
-`maxBytes is too small`，不成功返回零进度页；只裁掉预算造成的末尾不完整字符，EOF 处奇数字节、孤立代理和完整无效编码返回错误；BOM
-已消耗的字节计入前移，不因正文为空报预算不足；read
-stream 不请求超过 `maxBytes` 的字节；binary 原样返回所有字节并持续前移
+**预期**：预算不足时返回 `maxBytes is too small`，包括 `auto` 模式下 `maxBytes=1` 的 UTF-16 BOM；EOF 处奇数字节、孤立代理和无效编码返回 `details.code="invalid_text_encoding"`，显式偏移指向字符中间时返回 `details.code="invalid_text_offset"`
+SFTP 打开失败保留服务端错误；BOM 字节计入 `next_offset`，正文读取遵守 `maxBytes`；binary 原样返回字节并按实际长度前移
 
 ### file-read-line-metadata-01
 

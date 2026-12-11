@@ -5,7 +5,7 @@
 一个功能完善的 SSH MCP 服务器，适用于 AI 助手（Claude、Cursor、Windsurf 等）
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node](https://img.shields.io/badge/node-%3E%3D20.19-green.svg)](https://nodejs.org/)
+[![Node](https://img.shields.io/badge/node-22%20%7C%2024%20%7C%2026%2B-green.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-compatible-purple.svg)](https://modelcontextprotocol.io/)
 
 ![Linux](https://img.shields.io/badge/Linux-tested-success)
@@ -142,7 +142,7 @@ MCP 关停时停止受理新连接和传输，取消正在准备的连接，等�
 
 ## 安装
 
-需要 Node.js 20.19 或更新版本
+支持 Node.js 22（22.22.2 及以上）、24（24.15.0 及以上）、26 及更新主版本
 
 ### npm（推荐）
 
@@ -238,6 +238,8 @@ ssh2 连接启用 TCP_NODELAY，减少交互命令和小文件 SFTP 请求之间
 远端为 Windows 时，`ssh_exec_script` 给 PowerShell 脚本写入 UTF-8 BOM，避免 Windows
 PowerShell 将 Unicode 脚本误读为系统编码；CMD 脚本先切换到代码页 65001 再执行 UTF-8 内容，切换失败则终止。Windows 两种连接 shell 都支持含空格的脚本路径，并返回所选解释器的退出码；POSIX 脚本内容保持不变
 
+需要在其他目录上传脚本时，将 `remoteTempDir` 设为已存在的可信远端目录绝对路径；`cwd` 仍只设置脚本运行目录
+省略时继续使用 POSIX 的 `/tmp` 或 Windows 系统临时目录。Windows 在上传前验证所选目录的 ACL
 脚本全程使用请求开始时选定的连接；alias 改绑时停止后续阶段，清理未完成时报告原临时文件未移除。`keepScript=true` 在脚本启动后保留临时文件，上传或准备失败时仍尝试清理；删除回执超时时，清理结果为未知
 SFTP 上传失败时，脚本不会执行，回执包含 `failureStage`、服务端已确认的字节数 `acknowledgedBytes`，以及服务端已返回的数值状态码 `sftpStatusCode`
 服务端只返回通用 `Failure`（`sftpStatusCode=4`）时，具体原因仍未知
@@ -268,6 +270,9 @@ SFTP 上传失败时，脚本不会执行，回执包含 `failureStage`、服务
 `ssh_read_file` 接受普通文件，空文件返回空内容
 目录在打开读取流前被拒绝，并提示使用 `ssh_list_dir`；其他非普通目标返回类型错误
 `timeout` 分别限制每次 SFTP 操作，超时回执中的 `failureStage` 为 `sftp_acquisition`（获取通道）、`stat`（读取文件元数据）或 `read`（读取文件内容，含编码探测和 `lineRange`）
+
+按字节续读时使用上一页的 `next_offset`；偏移无法作为文本起点时返回 `details.code="invalid_text_offset"`
+首读或续读时字节无法解码，返回 `details.code="invalid_text_encoding"` 和本次采用的编码；可指定文件编码，或用 `binary=true` 读取原始字节
 
 ### PTY 会话（持久化交互式终端）
 
@@ -333,12 +338,10 @@ Windows tracked operation 返回 PID 与创建时间；取消时检查进程命�
 `taskkill /T /F`；`cancellationStatus` 分别返回 `requested`、`unknown` 或 `unsupported`，关闭 SSH
 channel 不代表取消成功；DACL 和进程行为仍需原生 Windows 环境验收
 
-`ssh_read_file.lineRange` 只通过 SFTP 扫描，支持 CRLF、UTF-8、UTF-16LE/BE 和 GBK；`encoding="auto"`
-在文件起始处识别 BOM；`binary=true` 返回无损 base64，`content` 和 `content_base64`
-均含编码结果；偏移仍指向远端文件字节；GBK 的随机字节偏移与 tail 无法证明字符边界，需使用 `lineRange` 或
-`binary=true`；非零偏移读取 UTF-16 时须显式指定编码；`ssh_exec.maxOutputSize`
-分别限制 stdout/stderr 正文的 UTF-8 字节数，截断由 `stdoutTruncated`、`stderrTruncated` 单独提示；PTY raw 的
-`dataBase64` 保存原始字节，`data` 是文本预览
+`ssh_read_file.lineRange` 通过 SFTP 扫描，支持 CRLF、UTF-8、UTF-16LE/BE 和 GBK；`encoding="auto"` 从文件开头识别 UTF-16 BOM，无 UTF-16 BOM 时使用 UTF-8；读取没有 BOM 的 UTF-16 文件时须指定编码
+`binary=true` 将原始字节以 base64 返回在 `content` 和 `content_base64` 中；偏移按远端文件的字节计数；GBK 文件使用 `lineRange` 或 `binary=true`
+
+`ssh_exec.maxOutputSize` 分别限制 stdout/stderr 正文的 UTF-8 字节数，截断由 `stdoutTruncated`、`stderrTruncated` 单独提示；PTY raw 的 `dataBase64` 保存原始字节，`data` 是文本预览
 
 目录校验通过 SFTP 有界遍历与流式哈希；Windows 上不接受 POSIX `verify.owner`、`verify.mode`；`verify.aclSddl`
 可单独比较 Windows 远端根目录的 DACL SDDL；覆盖已有目标时，`ssh_upload(atomic=true)` 在传输前检查 SFTP
@@ -536,7 +539,10 @@ start 返回不可预测的 `operationId`，服务端在请求 SSH
 channel 前创建记录，保存有硬上限的 stdout 和 stderr，并在校验每个任务独立的 marker 后记录远端 PID；`startTimeoutMs`
 限制 channel 建立等待，默认 30 秒、最大 10 分钟，超时错误的 details 返回 `operationId`，对应记录进入可查询的 `unknown`
 终态，在旧 channel request 返回或 alias 断开前拒绝同 alias 的另一次 pending start；`maxOutputBytes` 默认 1 MiB、最大 8
-MiB，`retentionMs` 默认 1 小时、最大 24 小时，`ssh_operation_read.maxBytes` 默认 64 KiB、最大 1
+MiB，`retentionMs` 默认 1 小时、最大 24 小时
+`ssh_operation_read`、`ssh_operation_status` 或 `ssh_operation_cancel` 找不到记录时，`details` 返回 `code="operation_not_tracked"`、`operationStatus="unknown"` 和 `remoteProcessKnown=false`
+先用 `ssh_operation_list` 查看当前实例；无匹配记录时，核对原服务实例和远端进程状态
+`ssh_operation_read.maxBytes` 默认 64 KiB、最大 1
 MiB，marker 和 PID 未完成校验时拒绝取消，shell
 profile 在 marker 前写入的 stderr 会保留为任务输出，包括未换行 preamble 后紧接 marker 的情况；使用 operation
 marker 前缀但 token 不匹配、长度超限或进程元数据无效时，记录进入 `failed`
@@ -869,7 +875,12 @@ alias、其他请求和复用的 OpenSSH master 保持可用；rsync 未启动�
 后台同步保存的 JSON 正文与状态查询使用同一 `status`，`operationStatus` 单独表示传输结果，后续校验失败时仍保留已完成的传输结果
 
 目录 `checks` 使用 `null` 表示未请求，`true` 表示已执行且匹配，`false` 表示不匹配，顶层 `verificationStatus` 区分未请求、跳过、匹配、不匹配和错误，
-显式单文件 SHA-256 校验只完整读取每端一次，并将摘要共享给 `transportVerification`，保留字节预算及元数据稳定性检查
+显式单文件 SHA-256 校验发现两端大小不同时直接返回 `size` 不匹配；大小相同时各读取一遍，将摘要共享给
+`transportVerification`，保留字节预算及元数据稳定性检查
+
+POSIX 大文件可以使用 `verify: { sha256: true, sha256Method: "remote" }`，远端绝对路径须在 SFTP 和登录 Shell 中指向同一文件
+工具在远端通过 `head -c` 和 `sha256sum` 计算，只通过 SSH 传回摘要；一端读取失败时停止另一端，单独报告校验错误，保留已完成的传输结果
+只支持 SFTP 的服务器沿用省略 `sha256Method` 的调用方式
 
 `ssh_write_file(..., mode="0600")` 以指定的 POSIX 权限创建普通文件，接受 `0000` 至 `0777` 的八进制字符串，允许省略首位 `0`
 指定 `mode` 时拒绝已有目标及 `append=true`，工具核实打开文件的权限后才发送内容，远端应用了不同权限或无法读取权限时返回失败，已确认创建的空文件会保留

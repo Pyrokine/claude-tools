@@ -81,7 +81,7 @@ const readFileSchema = z.object({
         .int()
         .nonnegative()
         .optional()
-        .describe('从 UTF-8 字符边界的字节偏移读取，与 tail/lineRange 互斥；使用上次返回的 next_offset'),
+        .describe('从 UTF-8 或 UTF-16 字符边界的字节偏移读取，与 tail/lineRange 互斥；使用上次返回的 next_offset'),
     tail: z.boolean().optional().describe('读取文件尾部 maxBytes 字节，与 offset/lineRange 互斥'),
     lineRange: z
         .string()
@@ -215,6 +215,10 @@ const syncSchema = z.object({
                 .boolean()
                 .optional()
                 .describe('显式启用文件 SHA-256 或目录 SHA-256 root manifest 校验，默认 false'),
+            sha256Method: z
+                .literal('remote')
+                .optional()
+                .describe('单文件 SHA-256 在 POSIX 远端计算，只传回摘要；Shell 和 SFTP 必须看到同一绝对路径'),
             owner: z.boolean().optional().describe('逐项校验 owner'),
             mode: z.boolean().optional().describe('逐项校验 POSIX mode；Windows 不支持'),
             aclSddl: z
@@ -261,6 +265,7 @@ type VerificationFailureStage =
     | 'verification_cancelled'
     | 'verification_session_changed'
     | 'remote_probe'
+    | 'remote_hash'
     | 'remote_manifest_command'
     | 'remote_manifest_output'
     | 'remote_manifest_parse'
@@ -440,6 +445,26 @@ function commandFailureDetails(result: Awaited<ReturnType<typeof sessionManager.
     }
 }
 
+async function readVerificationDigests(
+    readLocal: (signal: AbortSignal) => Promise<string>,
+    readRemote: (signal: AbortSignal) => Promise<string>,
+    parentSignal?: AbortSignal
+): Promise<[string, string]> {
+    const controller = new AbortController()
+    const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal
+    const reads = [
+        Promise.resolve().then(() => readLocal(signal)),
+        Promise.resolve().then(() => readRemote(signal)),
+    ] as const
+    try {
+        return await Promise.all(reads)
+    } catch (error) {
+        controller.abort(error)
+        await Promise.allSettled(reads)
+        throw error
+    }
+}
+
 async function hashRemoteFileMd5(
     alias: string,
     remotePath: string,
@@ -563,10 +588,11 @@ async function buildUploadVerification(
     }
     if (args.verifyMd5 && local.exists) {
         signal?.throwIfAborted()
-        const [localMd5, remoteMd5] = await Promise.all([
-            fileOps.hashLocalFile(local.resolvedPath, 'md5', args.timeout, undefined, signal),
-            hashRemoteFileMd5(args.alias, verificationRemotePath, args.timeout, signal),
-        ])
+        const [localMd5, remoteMd5] = await readVerificationDigests(
+            (digestSignal) => fileOps.hashLocalFile(local.resolvedPath, 'md5', args.timeout, undefined, digestSignal),
+            (digestSignal) => hashRemoteFileMd5(args.alias, verificationRemotePath, args.timeout, digestSignal),
+            signal
+        )
         checks.md5 = remoteMd5 ? localMd5 === remoteMd5 : undefined
         return {
             expected: {
@@ -849,6 +875,46 @@ async function captureDeletionBaseline(
     }
 }
 
+async function computeRemoteSha256(
+    alias: string,
+    remotePath: string,
+    size: number,
+    control: DirectoryVerificationControl
+): Promise<string> {
+    const timeout = remainingVerificationTimeout(control)
+    const readCompleted = 'mcp-ssh:sha256-read-complete'
+    // 分别确认有界读取与摘要计算完成，管道末端的成功不能替代读取结果
+    const command =
+        `{ head -c ${size + 1} && printf '%s\\n' ${escapeShellArg(readCompleted)} >&2; } ` +
+        `< ${escapeShellArg(remotePath)} | sha256sum`
+    const result = await sessionManager.exec(alias, command, {
+        useLoginUser: true,
+        skipSessionEnv: true,
+        timeout,
+        signal: control.signal,
+        maxOutputSize: 512,
+    })
+    if (result.timedOut || result.failureKind === 'timeout') {
+        throw new SftpOperationTimeoutError(timeout)
+    }
+    remainingVerificationTimeout(control)
+    const digest = /^(?<digest>[0-9a-f]{64})[ \t]+-$/u.exec(result.stdout.trim())?.groups?.digest
+    if (
+        !result.success ||
+        result.stdoutTruncated ||
+        result.stderrTruncated ||
+        !digest ||
+        result.stderr.trim() !== readCompleted
+    ) {
+        throw new VerificationStageError(
+            'remote_hash',
+            'Remote SHA-256 requires a readable file, head -c and sha256sum',
+            false
+        )
+    }
+    return digest
+}
+
 async function buildSingleFileSyncVerification(
     args: z.infer<typeof syncSchema>,
     local: LocalPathProbe,
@@ -885,7 +951,7 @@ async function buildSingleFileSyncVerification(
     }
     let localSha256: string | undefined
     let remoteSha256: string | undefined
-    if (args.verify.sha256 && remote.exists && remote.isFile) {
+    if (args.verify.sha256 && remote.exists && remote.isFile && checks.size) {
         const maxBytes = Math.min(
             args.verify.maxFileBytes ?? DIRECTORY_VERIFY_DEFAULT_MAX_FILE_BYTES,
             args.verify.maxTotalBytes ?? DIRECTORY_VERIFY_DEFAULT_MAX_TOTAL_BYTES
@@ -893,30 +959,28 @@ async function buildSingleFileSyncVerification(
         if (local.size > maxBytes || remote.size > maxBytes) {
             return { kind: 'single_file', skipped: true, reason: 'file verification byte budget exceeded', maxBytes }
         }
-        ;[localSha256, remoteSha256] = await Promise.all([
-            Promise.resolve().then(() =>
+        ;[localSha256, remoteSha256] = await readVerificationDigests(
+            (signal) =>
                 fileOps.hashLocalFile(
                     local.resolvedPath,
                     'sha256',
                     remaining(),
                     { maxBytes, expectedSize: local.size },
-                    control.signal
-                )
-            ),
-            Promise.resolve().then(() =>
-                fileOps.hashRemoteFileDigest(
-                    args.alias,
-                    remotePath,
-                    'sha256',
-                    remaining(),
-                    {
-                        maxBytes,
-                        expectedSize: remote.size,
-                    },
-                    control.signal
-                )
-            ),
-        ])
+                    signal
+                ),
+            (signal) =>
+                args.verify?.sha256Method === 'remote'
+                    ? computeRemoteSha256(args.alias, remotePath, remote.size, { deadline: control.deadline, signal })
+                    : fileOps.hashRemoteFileDigest(
+                          args.alias,
+                          remotePath,
+                          'sha256',
+                          remaining(),
+                          { maxBytes, expectedSize: remote.size },
+                          signal
+                      ),
+            control.signal
+        )
         checks.sha256 = localSha256 === remoteSha256
         const after = await probeRemoteFile(args.alias, remotePath, remaining(), control.signal)
         if (
@@ -928,7 +992,7 @@ async function buildSingleFileSyncVerification(
         ) {
             throw new VerificationStageError('remote_probe', 'Remote file changed during sync verification', true)
         }
-    } else if (args.verify.sha256) {
+    } else if (args.verify.sha256 && !checks.file) {
         checks.sha256 = false
     }
     if (args.verify.aclSddl) {
@@ -956,7 +1020,11 @@ async function buildSingleFileSyncVerification(
         remotePath,
         localPath: local.expandedPath,
         local: { ...summarizeLocalPathProbe(local), sha256: localSha256 },
-        remote: { ...remote, sha256: remoteSha256 },
+        remote: {
+            ...remote,
+            sha256: remoteSha256,
+            sha256Method: remoteSha256 === undefined ? undefined : args.verify.sha256Method,
+        },
     }
 }
 
@@ -1237,6 +1305,7 @@ async function handleUpload(args: z.infer<typeof uploadSchema>, signal: AbortSig
         if (windowsTemporaryFile) {
             const shellPath = remoteShellPath(tempRemotePath, sessionManager.getRemotePathStyle(args.alias))
             await fileOps.prepareWindowsRemotePrivateFile(args.alias, tempRemotePath, args.timeout, shellPath, signal)
+            // noinspection JSUnusedAssignment -- the failure path removes the prepared file
             ownsTemporaryPath = true
             signal?.throwIfAborted()
         }
@@ -1700,6 +1769,22 @@ async function syncOnSession(
         args.remotePath = sftpPath(args.remotePath, remotePathStyle)
         const windows = sessionManager.getRemotePlatform(args.alias) === 'windows'
         if (
+            args.verify?.sha256Method === 'remote' &&
+            (!args.verify.sha256 ||
+                args.dryRun ||
+                windows ||
+                remotePathStyle !== 'posix' ||
+                !args.remotePath.startsWith('/') ||
+                sessionManager.getCommandShell(args.alias) !== 'posix')
+        ) {
+            return {
+                success: false,
+                transferSuccess: false,
+                code: 'UNSUPPORTED_SYNC_VERIFICATION',
+                error: 'verify.sha256Method="remote" requires sha256, a POSIX shell, an absolute remote path and a real transfer',
+            }
+        }
+        if (
             windows &&
             (args.verifyOwner !== undefined || args.verifyMode !== undefined || args.verify?.owner || args.verify?.mode)
         ) {
@@ -1876,6 +1961,14 @@ async function syncOnSession(
                 diagnostics,
             }
         }
+        if (sourceIsDirectory && args.verify?.sha256Method === 'remote') {
+            return {
+                success: false,
+                transferSuccess: false,
+                code: 'UNSUPPORTED_SYNC_VERIFICATION',
+                error: 'verify.sha256Method="remote" requires a single-file source',
+            }
+        }
         if (!sourceIsDirectory && (args.verify?.count || args.verify?.deletions || args.verify?.staleFiles)) {
             return {
                 success: false,
@@ -1958,6 +2051,7 @@ async function syncOnSession(
                 background?.onDispatch()
             },
         })
+        // noinspection JSUnusedAssignment -- retain the transfer result if later verification fails
         transportResult = syncResult
         const localAfter = fileOps.probeLocalPath(
             args.localPath,
@@ -2128,7 +2222,9 @@ export function registerFileTools(server: McpServer): void {
     server.registerTool(
         'ssh_read_file',
         {
-            description: '读取远程文件内容。文本读取只返回完整 UTF-8 字符；后续读取使用响应中的 next_offset。',
+            description:
+                '读取远程文件内容，文本页只返回完整字符；使用 next_offset 续读；' +
+                '遇到 invalid_text_encoding 时指定文件编码，或用 binary=true 读取原始字节。',
             inputSchema: readFileSchema,
         },
         (args) => handleReadFile(args)
