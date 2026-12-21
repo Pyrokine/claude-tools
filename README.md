@@ -58,11 +58,11 @@ Each subdirectory README includes source build instructions and client-specific 
 
 ## Module versions
 
-- mcp-claude-history 2.4.0: Paged source catalogs, Workflow agent sessions, and consistency checks for ordinary searches
+- mcp-claude-history 2.4.1: Paged source catalogs, Workflow agent sessions, and consistency checks for ordinary searches
 
-- mcp-chrome 4.0.0: Native file selection in controlled pages and a separate Chrome instance for DevTools diagnostics
+- mcp-chrome 4.1.0: Background tab capture, CDP screenshot files, and page load status on network idle timeouts
 
-- mcp-ssh 4.0.0: An explicit remote script staging directory, clearer text read errors, and remote SHA-256 verification
+- mcp-ssh 4.0.1: An explicit remote script staging directory, clearer text read errors, and remote SHA-256 verification
 
 - skill-elenchus 1.2.0: Diff, snapshot and design scopes, evidence levels, and shared review budgets
 
@@ -169,7 +169,7 @@ docker run --rm \
 
 ## Formatting
 
-Run `npm ci` in the repository root to install the locked Prettier 3.10.2 for both the IDE and command line:
+Run `npm ci` in the repository root to install the locked Prettier 3.10.3 for both the IDE and command line:
 
 ```bash
 npm ci
@@ -210,7 +210,7 @@ This delegates the text line-length rule while retaining file coverage, type che
 
 Install and enable a Prettier IDE plugin compatible with your JetBrains IDE build.
 The shared `.idea/prettier.xml` uses **Automatic configuration** and the root formatting rules; the root and module
-packages pin Prettier 3.10.2. It enables **Run on 'Reformat Code' action** (`Ctrl+Alt+L`) and **Run on save** for JS/TS,
+packages pin Prettier 3.10.3. It enables **Run on 'Reformat Code' action** (`Ctrl+Alt+L`) and **Run on save** for JS/TS,
 JSON, stylesheets, Vue/Astro, Markdown, HTML, YAML and `.prettierrc`. These settings are under **Settings → Languages &
 Frameworks → JavaScript → Prettier**.
 
@@ -255,9 +255,7 @@ gh workflow run npm-publish.yml \
 Publishing directly with a local `npm publish` is a separate operation requiring explicit authorization and local npm
 authentication.
 
-For a release, complete local validation, the module regression guides and package review, then obtain authorization
-for the candidate commit and remote operations. After the approved commit is on `main`, complete its non-publishing
-Release candidate run before enabling a publishing switch. The npm workflow requires a successful candidate for the
+For a release, follow the [preparation sequence](./.github/scripts/README.md#follow-the-release-preparation-sequence): complete local validation, module agent regressions and actual package review, then create complete local feature commits. Deliver the full candidate SHA, versions and declared limits before obtaining approval for pushes, remote validation and publication. After the approved SHA is pushed to `origin/main`, complete its non-publishing Release candidate run before enabling a publishing switch. The npm workflow requires a successful candidate for the
 same SHA when either publishing switch is enabled; the existing two-false OIDC validation remains available on its own.
 Enable only the publishing switches for the approved packages. The workflow publishes the checked tarballs, verifies
 registry `gitHead`, integrity, and `latest`, and does not create a repository tag or GitHub Release. Create the

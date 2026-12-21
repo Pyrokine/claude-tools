@@ -5,6 +5,31 @@
 Run the same checks locally and on GitHub Actions before publishing. The entry point is `validate.mjs`; exact toolchain
 versions and both matrices live in [`../validation.json`](../validation.json).
 
+## Follow the release preparation sequence
+
+Release preparation ends with local candidate commits and their full SHA. Pushes, remote validation and publication then follow the authorization for that candidate.
+
+1. Record the actual release baseline, complete changes and module versions. Prepare independent source, HOME, dependencies and build directories, and check the identities loaded by the MCP server and Extension.
+2. Use the shared entry point below for current Linux, minimum-toolchain Linux and native Windows checks. Keep separate setup and verify results.
+3. Follow each module guide's case IDs for agent acceptance. Check public responses, independent native observations, file or page effects and final resources. Reuse valid evidence when its inputs and conditions remain unchanged.
+4. Establish the stated prerequisites for conditional cases using available isolated environments. Record the specific missing prerequisite when a case remains unverified. Register long-term limits in the module appendix. Failures and unexplained skips block publication.
+5. Complete the applicable review, versions, bilingual guidance, actual package-content and privacy checks, then freeze the candidate. After repairs, repeat affected checks and retain valid unaffected evidence.
+6. Create local candidate commits by complete feature. Check final content and file modes against the accepted input, then deliver the actual SHA, commit list, versions, acceptance summary, unverified conditions and proposed remote operations. Stop here for external-operation approval.
+
+| Category                            | Scope                                                                                                                                                              | Entry point and decision                                                                                                                              |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Applicable checks for every release | Shared automated checks, required cases for changed modules, loaded identities, package contents and final resources                                               | This guide and the module guides below, with evidence bound to the actual candidate                                                                   |
+| Checks with stated prerequisites    | Networked official test mode, GUI/clipboard, particular Windows agents or rsync profiles, native debugger refusal, and the stated performance-measurement triggers | Follow each case's environment, actions and expectations; execute when the condition is available and record the specific unverified branch otherwise |
+| Failure investigation               | Upstream-source review, strace/handle tracing, isolated environment or launcher comparisons                                                                        | Triggered by an observed failure; retain the regression and reusable method after repair, with individual investigation runs in task records          |
+
+| Module                  | Reusable guide                                                       | Agent acceptance chain                                                                                                                                                                                                                                                                  |
+| ----------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chrome server/Extension | [mcp-chrome/TESTING.md](../../mcp-chrome/TESTING.md)                 | Isolated candidate Extension and CDP, public tools, native state and screenshots. Follow the guide for official CF script and cross-origin widget success, failure, reset, phase-confirmed cancellation and recovery; record production-site and official-test-mode results separately. |
+| SSH                     | [mcp-ssh/TESTING.md](../../mcp-ssh/TESTING.md)                       | Non-root loopback OpenSSH and native Windows, public synchronization, permissions and agents. Establish actual data dispatch before checking deadlines, cancellation, source/destination state, process exit and zero replay.                                                           |
+| History                 | [mcp-claude-history/TESTING.md](../../mcp-claude-history/TESTING.md) | Reproducible synthetic data, binary identity, queries and pagination, budgets, cancellation and resource release. Follow the guide's triggers for same-condition read-cost and memory measurements; private history needs its own data authorization.                                   |
+
+Record automated coverage, agent-driven public-interface acceptance and conditional native observations separately. Check the actual consumer's loaded version after finding installed or built files. Keep run-specific results outside the checkout and repeatable procedures in the module guides.
+
 ## Validate a local candidate
 
 Use a checkout inside an environment matching the selected profile. Each environment needs its own source copy,
@@ -60,10 +85,26 @@ Linux containers share their host kernel. Record the actual OS, compiler and ins
 coverage runs on the configured cloud hosts. Agent-driven MCP and browser acceptance remains defined in each module's
 `TESTING.md` and includes the actual loaded build identity and end-to-end result.
 
-## Produce a candidate before publishing
+## Create and deliver local candidate commits
 
-After local acceptance and authorization for the candidate commit, push and remote validation, run the non-publishing
-Release workflow on that approved `main` commit:
+After applicable acceptance, review, actual package and documentation checks, group the corresponding source, tests and documentation into complete local feature commits. Use public author/committer identities and check sensitive information and the actual staged changes before committing.
+
+Retain the baseline and recovery information before reorganizing commits. Compare final content and file modes with the accepted input afterward. Keep the primary worktree on `main` under the maintenance convention, integrate independent candidate-branch commits locally, and preserve existing user content and staged state.
+
+Record the full candidate SHA and baseline, then inspect the commits and final worktree state:
+
+```bash
+git log --oneline "$BASE_SHA"..HEAD
+git rev-parse HEAD
+git diff --stat "$BASE_SHA"..HEAD
+git status --short
+```
+
+Set `BASE_SHA` to the actual release baseline recorded for this preparation. Deliver both full SHAs, module versions, valid acceptance and unverified conditions, and the proposed destination branch and publishing operations. Reuse functional checks when final content and modes match. CI, package `gitHead` and publishing inputs must bind to the actual resulting commit. Preparation stops after delivering the local candidate commits.
+
+## Validate the same-SHA remote candidate after push approval
+
+After push and remote-validation approval for this candidate SHA, push that commit to `origin/main`, then run the non-publishing Release workflow:
 
 ```bash
 gh workflow run release.yml \

@@ -1,5 +1,97 @@
 # Changelog
 
+## v1.23.0 - 2026-12-18
+
+## Versions
+
+- mcp-claude-history: 2.4.0 → 2.4.1
+- mcp-chrome Server and Extension: 4.0.0 → 4.1.0
+- mcp-ssh: 4.0.0 → 4.0.1
+
+## What's Changed
+
+### mcp-claude-history
+
+- chore: Update `rmcp` to 3.16.0 and `tokio` to 1.54.2. Source builds still support Rust 1.89
+
+### mcp-chrome
+
+- feat: Use `output` with `manage` to save a `Page.captureScreenshot` image directly to a file, including on a controlled `about:blank` page. Omit `output` to get the original Base64 response
+- fix: Check PNG, JPEG and WebP file structure before saving a screenshot. Keep the existing file if the check fails
+- fix: When Windows cannot verify private file permissions, report the reason without printing the PowerShell command
+- feat: Analyze custom performance tracks with `performance_analyze_custom_track` in Chrome DevTools MCP 1.17.0. Use Chrome 159 or the current stable release for `execute_webmcp_tool`; Chrome 158 uses an older WebMCP protocol
+- fix: Capture a background tab when Chrome has a frame available, without changing the active tab or window focus. Report an unconfirmed capture when Chrome does not reply in time
+- fix: Count short requests during `networkidle` waits and restart the idle interval when the document changes. Report page load status on timeout and pending requests when available
+- fix: Identify unloaded tabs and explain when the Extension cannot verify the document before navigation
+- fix: Correct click counts and focus order for synthetic clicks. Report a completed click separately from an unmet page condition
+- fix: Report DOM nodes returned from iframe scripts as non-serializable instead of returning an empty object
+- chore: Update the MCP SDK, `ws`, TypeScript and Vite
+
+### mcp-ssh
+
+- fix: Preserve nonzero exit codes in PowerShell. When Windows rejects a cancellation because the process identity does not match, keep the task's actual result
+- fix: Preserve ordinary cmd text containing a closing parenthesis, explicit command groups and exit codes
+- fix: Transfer directories with distinct names through Windows UNC shares that cannot report case sensitivity. Stop before writing if names differ only by case and the directory flag is unavailable
+- fix: Resolve explicit Windows rsync paths in cmd sessions and preserve UNC program paths when starting a transfer
+- fix: Use the selected PowerShell for native-win32 rsync preflight and transfers even when Windows OpenSSH defaults to cmd
+- docs: Document the remote UNC limitation in nuket/rsync-windows 3.5.0-gdeeda96f and the available SFTP paths
+- fix: Give asynchronous Cygwin rsync processes a valid stdin pipe on Windows
+- fix: Start Windows MSYS2 and Cygwin rsync with a binary stdout pipe, preserving native arguments and exit codes
+- fix: End local Windows MSYS2/Cygwin rsync and SSH descendants on timeout or cancellation, preserving a successful rsync exit observed before stopping and reporting startup preparation failures before dispatch
+- fix: With `preserveOwnerGroup=false`, assign Windows Cygwin downloads to the local executing account so received files remain accessible, including directory and unchanged-file ownership updates
+- chore: Update the MCP SDK to 1.32.3 and the TypeScript compiler to 7.1.2
+
+### Repository validation
+
+- chore: Update Prettier to 3.10.3, ESLint to 10.17.0 and `softprops/action-gh-release` to v3.0.6
+
+---
+
+## 版本
+
+- mcp-claude-history：2.4.0 → 2.4.1
+- mcp-chrome Server 和 Extension：4.0.0 → 4.1.0
+- mcp-ssh：4.0.0 → 4.0.1
+
+## 更新内容
+
+### mcp-claude-history
+
+- chore: 将 `rmcp` 升级到 3.16.0，`tokio` 升级到 1.54.2，源码构建仍支持 Rust 1.89
+
+### mcp-chrome
+
+- feat: 用 `manage` 调用 `Page.captureScreenshot` 时可通过 `output` 直接保存图片，受控的 `about:blank` 页也支持，省略该参数时仍返回原始 Base64
+- fix: 保存截图前检查 PNG、JPEG 和 WebP 的文件结构，检查失败时保留原文件
+- fix: Windows 无法验证私有文件权限时，只提示失败原因，省去整段 PowerShell 命令
+- feat: 升级到 Chrome DevTools MCP 1.17.0，可用 `performance_analyze_custom_track` 分析自定义性能轨道；Chrome 158 使用旧版 WebMCP 协议，调用 `execute_webmcp_tool` 时请使用 Chrome 159 或当前稳定版
+- fix: 后台页有可用画面时直接截图，保持活动页和窗口焦点不变；Chrome 未在期限内返回截图时，明确报告采集结果未知
+- fix: `networkidle` 等待计入短请求，文档更新后重新计时；超时时报告页面加载状态，能取得在途请求数时一并返回
+- fix: 标明尚未加载的标签页，导航前无法核验文档时说明原因
+- fix: 修正合成单击的点击次数与聚焦顺序，区分点击已完成和页面未达到预期状态
+- fix: iframe 脚本返回 DOM 节点时报告结果无法序列化，避免误报为空对象
+- chore: 更新 MCP SDK、`ws`、TypeScript 和 Vite
+
+### mcp-ssh
+
+- fix: 保留 PowerShell 外部命令的非零退出码，Windows 因进程身份不符拒绝取消时，按任务实际结果报告状态
+- fix: 修正 cmd 普通文本中的右括号被额外分组误解析的问题，保留显式命令分组与退出码
+- fix: Windows UNC 共享不支持查询目录大小写标志时，可双向传输名称互异的目录项；名称仅大小写不同时，在写入前停止
+- fix: cmd 会话按显式路径查找 Windows rsync，传输启动时保留 UNC 程序路径的网络前缀
+- fix: native-win32 rsync 选定 PowerShell 后，预检和传输均使用该外壳，兼容 Windows OpenSSH 默认使用 cmd 的主机
+- docs: 说明 nuket/rsync-windows 3.5.0-gdeeda96f 的远端 UNC 限制及现有 SFTP 使用方式
+- fix: Windows 异步启动 Cygwin rsync 时提供有效的标准输入管道
+- fix: 为 Windows MSYS2／Cygwin rsync 提供二进制标准输出管道，保留原生参数和退出码
+- fix: Windows MSYS2／Cygwin 同步超时或取消时结束本地 rsync 与 SSH 后代进程，停止前已观察到 rsync 成功退出则保留 completed，启动准备失败明确报告未派发
+- fix: 设置 `preserveOwnerGroup=false` 时，Windows Cygwin 下载使用本机执行账户作为属主，恢复接收文件的普通访问，目录及内容未变化文件的属主也按此规则更新
+- chore: 将 MCP SDK 升级到 1.32.3，TypeScript 编译器升级到 7.1.2
+
+### 仓库验收
+
+- chore: 将 Prettier 升级到 3.10.3，ESLint 升级到 10.17.0，`softprops/action-gh-release` 升级到 v3.0.6
+
+**Full Changelog**: https://github.com/Pyrokine/claude-tools/compare/v1.22.0...v1.23.0
+
 ## v1.22.0 - 2026-12-11
 
 ## Versions

@@ -58,11 +58,11 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 
 ## 子模块版本
 
-- mcp-claude-history 2.4.0：分页查看来源目录、读取 Workflow 子会话、检查普通搜索的来源一致性
+- mcp-claude-history 2.4.1：分页查看来源目录、读取 Workflow 子会话、检查普通搜索的来源一致性
 
-- mcp-chrome 4.0.0：在受控页原生选文件，使用独立 Chrome 进行 DevTools 诊断
+- mcp-chrome 4.1.0：在后台截取受控页画面，直接保存 CDP 截图，查看等待网络空闲超时时的页面加载状态
 
-- mcp-ssh 4.0.0：指定远端脚本暂存目录、区分文本读取错误、在远端计算 SHA-256 进行校验
+- mcp-ssh 4.0.1：指定远端脚本暂存目录、区分文本读取错误、在远端计算 SHA-256 进行校验
 
 - skill-elenchus 1.2.0：差异、完整快照和设计范围，证据分级与共享评审预算
 
@@ -149,7 +149,7 @@ docker run --rm \
 
 ## 格式化
 
-在仓库根目录执行 `npm ci`，为 IDE 和命令行安装同一份锁定的 Prettier 3.10.2：
+在仓库根目录执行 `npm ci`，为 IDE 和命令行安装同一份锁定的 Prettier 3.10.3：
 
 ```bash
 npm ci
@@ -186,7 +186,7 @@ cargo fmt --manifest-path mcp-claude-history/Cargo.toml --check
 该参数将文本行长规则交给格式化器，保留文件覆盖、类型检查和其他质量检查
 
 在 JetBrains IDE 中安装并启用与其 build 兼容的 Prettier 插件
-共享的 `.idea/prettier.xml` 使用 **Automatic configuration** 和根格式规则，根目录与模块包均锁定 Prettier 3.10.2
+共享的 `.idea/prettier.xml` 使用 **Automatic configuration** 和根格式规则，根目录与模块包均锁定 Prettier 3.10.3
 项目设置启用 **Run on 'Reformat Code' action**（`Ctrl+Alt+L`）和 **Run on save**，
 覆盖 JS/TS、JSON、样式文件、Vue/Astro、Markdown、HTML、YAML 和 `.prettierrc`
 设置位置为 **Settings → Languages & Frameworks → JavaScript → Prettier**
@@ -228,8 +228,8 @@ gh workflow run npm-publish.yml \
 
 本机直接执行 `npm publish` 属于单独明确授权的操作，仍需本机 npm 鉴权
 
-正式发版前，完成本地验收、各模块回归和包内容检查，取得候选提交及远端操作的授权
-批准的提交到达 `main` 后，完成同一 SHA 的非发布 Release 候选运行，再开启已获授权的发布开关；任一发布开关为 `true` 时，npm 工作流检查该成功候选，两个开关均为 `false` 的既有 OIDC 验证可独立使用
+正式发版前，按[完整准备顺序](./.github/scripts/README_zh.md#每次发版的执行顺序)完成本地验收、模块 agent 回归和实际包检查，生成按功能组织的本地候选提交，交付完整 SHA、版本和声明限制后，等待推送、远端验证及发布的当次确认
+取得相应授权并将该 SHA 推送到 `origin/main` 后，完成同一 SHA 的非发布 Release 候选运行，再开启已获授权的发布开关；任一发布开关为 `true` 时，npm 工作流检查该成功候选，两个开关均为 `false` 的既有 OIDC 验证可独立使用
 工作流发布已核对的 tarball，并验证 registry 的 `gitHead`、integrity 和 `latest`，不会创建仓库 tag 或 GitHub Release
 
 npm 发布及验证完成后再创建仓库 release tag；发布或 registry 验证失败时，先检查 registry 中的实际版本，再决定重试，
