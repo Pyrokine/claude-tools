@@ -353,9 +353,11 @@ file's encoding or use `binary=true` to read the original bytes.
 Set `remotePlatform="windows"` on connections to a Windows host. The default is `posix` , regardless of the client's
 OS.
 Use `commandShell="powershell"` (default on Windows) or `"cmd"`, and set `remotePathStyle="win32"` (default) or
-`"sftp-posix"` if the server exposes `/C:/...` paths. `cwd` and `env` are grouped with the command in the selected
-shell; unsupported cmd expansion in injected values is rejected. `ssh_quick_exec` also accepts `remotePlatform`,
-`commandShell`, and `agent`. Windows `runAs`, `ssh_exec_as_user`, and `ssh_exec_sudo` return
+`"sftp-posix"` if the server exposes `/C:/...` paths. `cwd` and `env` are applied before the complete command in the
+selected shell. Cmd preserves closing parentheses in ordinary text, explicit command groups and exit codes.
+Without a configured `cwd` or connection/request environment values, cmd commands require only `cmd.exe`; with
+those settings, Windows PowerShell applies the values before invoking cmd. `ssh_quick_exec` also accepts
+`remotePlatform`, `commandShell`, and `agent`. Windows `runAs`, `ssh_exec_as_user`, and `ssh_exec_sudo` return
 `unsupported_remote_platform` before issuing a remote command.
 
 ```text
@@ -393,11 +395,12 @@ and verify private DACLs before they contain data. Windows scripts and atomic up
 through SFTP, verify its DACL, then write content; cleanup uses SFTP. Script preparation, ACL checks, and directory
 name checks work with the default Windows OpenSSH `cmd` shell. The checks require PowerShell on the remote host and
 send large name lists separately from the command line. If Windows PowerShell cannot compile the filename checker in
-its temporary directory, the name check fails before transfer. Windows tracked operations report the PID and creation time.
-Cancellation checks the process command line for its random marker and creation time before
-`taskkill /T /F`; `cancellationStatus` reports `requested`, `unknown`, or `unsupported` without treating a closed SSH
-channel as proof of cancellation. Windows ACL and process behavior need a native Windows or Windows SSH host for
-end-to-end verification.
+its temporary directory, the name check fails before transfer.
+
+PowerShell commands and tracked operations preserve the exit code of the final native command. Windows tracked
+operations report the PID and creation time. Cancellation checks the process marker and creation time before
+`taskkill /T /F`. If the identity check fails, `cancellationStatus` is `unknown` or `unsupported`. The task continues
+to report its own result when it exits. A closed SSH channel alone does not confirm cancellation.
 
 `ssh_read_file` reads `lineRange` through SFTP and supports CRLF and UTF-8, UTF-16LE/BE, or GBK. With `encoding="auto"`,
 the tool checks for a UTF-16 BOM at the start of the file and uses UTF-8 when there is no UTF-16 BOM. Specify the
@@ -416,18 +419,37 @@ transferring data to replace an existing target; unsupported or unverified repla
 `ssh_sync` uses `rsyncProfile` (`posix`, `native-win32`, `msys2`, `cygwin`) and optional `rsyncExecutable` on the
 remote. A Windows local client or remote host requires an explicit profile for rsync; unavailable probes use SFTP with
 `selectedTransport` and `decisionReason` reported. Transfer errors after rsync starts do not imply the remote state is
-known.
+known. `rsyncExecutable` accepts drive, UNC, and relative paths with spaces or Unicode. With `commandShell="cmd"`,
+explicit paths are inspected as literal paths through Windows PowerShell; an unqualified command name keeps cmd's
+PATH lookup. Windows MSYS2 and Cygwin transfers use Windows PowerShell 5.1 to start rsync, preserving drive,
+relative, and UNC program paths, argument boundaries, binary output, and the program's exit code. With
+`rsyncProfile="native-win32"` and `commandShell="powershell"`, rsync runs in PowerShell even when the SSH server
+defaults to cmd. Bare program names, including the default `rsync`, use PowerShell's PATH lookup.
+The native SSH preflight verifies the same startup command before starting a transfer. Cancellation and the requested operation
+deadline apply throughout the transfer. On a Windows client, stopping an MSYS2 or Cygwin transfer also ends its
+local rsync and SSH descendants. A successful rsync exit observed before stopping remains completed. Startup
+preparation failures report that no transfer was dispatched; an unconfirmed transfer keeps its unknown state.
+
+With nuket/rsync-windows 3.5.0-gdeeda96f, use drive paths for the remote rsync endpoint: its server mode fails to open
+remote UNC sources and destinations. Local UNC paths remain usable. For remote UNC files, use the SFTP tools
+`ssh_upload` or `ssh_download`. For directory sync, use a Windows connection without `rsyncProfile` so `ssh_sync`
+selects SFTP before transfer.
 
 Before either upload transport starts, Windows directory sync checks source names after `exclude` and `followSymlinks`
-are applied. Potential collisions are compared using Windows ordinal case rules and the existing destination parent
-directory's case-sensitive flag. A confirmed collision returns `windows_filename_collision`; a missing parent,
+are applied. Potential collisions are compared using Windows ordinal case rules. Distinct names can be uploaded to
+UNC shares without querying a directory flag. Names that match when case is ignored require the existing destination
+parent directory's case-sensitive flag. A confirmed collision returns `windows_filename_collision`; a missing parent,
 unavailable shell, timeout, or incomplete query returns `case_semantics_unverified` before any upload or directory
 creation, including in dry-run mode. Already-existing case-sensitive directories can keep case-distinct names. The
 check
 does not infer rules for new directories from their ancestors. No candidate means no additional PowerShell or exec
-requirement, so SFTP-only uploads remain supported; POSIX uploads retain their name semantics. Local Windows
-SFTP download name checks stop on cancellation before writing into the directory being checked. Directory previews
-reject a non-regular target for a regular file, just as downloads do.
+requirement, so SFTP-only uploads remain supported; POSIX uploads retain their name semantics.
+
+When downloading a directory to Windows over SFTP, `ssh_sync` compares incoming and existing names using Windows
+ordinal rules. If all distinct names remain different when case is ignored, the download works even on UNC shares
+that cannot report the directory's case-sensitive flag. If a pair differs only by case and Windows cannot verify the
+flag, the check returns `case_semantics_unverified` before writing to that directory. Cancelling the check also stops
+the download before writing. Directory previews reject a non-regular target for a regular file, just as downloads do.
 
 ## Usage Examples
 
@@ -980,7 +1002,12 @@ Use `verify.owner` and `verify.mode` for files and directory manifests. Verifica
 replacing an existing local regular file preserves its `rwx` bits. These permissions can differ from the source even
 when content and owner match, so a requested mode check can fail after a completed transfer. Rsync preserves
 source owner and group by default where the receiving account has permission. Set `preserveOwnerGroup=false` to
-use destination-side ownership rules; this does not assign an owner or change how `verify.owner` compares metadata.
+use destination-side ownership rules. For Cygwin downloads on a Windows client, rsync sets the owner to the local
+executing account and leaves group selection to the destination. This also applies to directories and files whose
+contents are unchanged. The tool derives the account's UID with the same local rsync executable, within the shared
+preflight budget. A failed or timed-out identity check reports `rsync_receiver_identity_unavailable` or
+`rsync_receiver_identity_timeout` when using SFTP on the current session. `verify.owner` continues to compare the
+source and destination owners.
 
 For direct ssh2 sessions with a validated key path or usable SSH agent, rsync uses the live connection’s peer address
 and verified host key. OpenSSH uses a private configuration for that identity and skips the local SSH configuration.

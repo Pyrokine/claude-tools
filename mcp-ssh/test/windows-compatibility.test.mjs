@@ -192,6 +192,7 @@ test('S2/S3: POSIX, PowerShell, cmd grouping and privilege restrictions come fro
     assert.match(cmdScript, /Set-Location -LiteralPath 'C:\\My Work'/)
     assert.match(cmdScript, /\$env:VAR = 'value with spaces'/)
     assert.match(cmdScript, /& cmd\.exe \/D \/V:OFF \/S \/C 'echo %VAR% & echo done'/)
+    assert.equal(buildRemoteCommand('echo trailing)', 'cmd', undefined, {}), 'cmd.exe /D /V:OFF /S /C "echo trailing)"')
     const percent = buildRemoteCommand('echo %VAR%', 'cmd', undefined, { VAR: '%PATH%' })
     assert.match(Buffer.from(percent.split(' ').at(-1), 'base64').toString('utf16le'), /\$env:VAR = '%PATH%'/)
     const exclamation = buildRemoteCommand('echo %VAR%', 'cmd', undefined, { VAR: 'a!b' })
@@ -228,6 +229,71 @@ test('S2/S3: POSIX, PowerShell, cmd grouping and privilege restrictions come fro
     )
     assert.equal(executed, 0)
     manager.disconnect('windows')
+})
+
+test('S2: native cmd preserves command output and exit codes through the complete default shell dispatch', (t) => {
+    if (process.platform !== 'win32') {
+        t.skip('cmd.exe needs a native Windows runner')
+        return
+    }
+    const cases = [
+        { command: 'echo trailing)', stdout: 'trailing)\r\n', stderr: '', status: 0 },
+        { command: 'echo first & echo second', stdout: 'first \r\nsecond\r\n', stderr: '', status: 0 },
+        { command: 'if 1==1 (echo grouped)', stdout: 'grouped\r\n', stderr: '', status: 0 },
+        {
+            command: 'echo stdout & echo stderr 1>&2 & exit /b 17',
+            stdout: 'stdout \r\n',
+            stderr: 'stderr  \r\n',
+            status: 17,
+        },
+        { command: 'echo %USERNAME% & echo %CMDCMDLINE%', stdout: /cmd\.exe/i, stderr: '', status: 0 },
+    ]
+    for (const expected of cases) {
+        const wrapped = buildRemoteCommand(expected.command, 'cmd', undefined, {})
+        for (const command of [expected.command, wrapped]) {
+            const result = spawnSync('cmd.exe', ['/c', `"${command}"`], {
+                env: getWindowsPowerShellEnv(),
+                encoding: 'utf8',
+                timeout: 10000,
+                windowsVerbatimArguments: true,
+            })
+            assert.ifError(result.error)
+            assert.equal(result.status, expected.status, `${command}: ${result.stderr}`)
+            assert.equal(result.stderr, expected.stderr, command)
+            if (typeof expected.stdout === 'string') {
+                assert.equal(result.stdout, expected.stdout, command)
+            } else {
+                assert.match(result.stdout, expected.stdout, command)
+            }
+        }
+    }
+})
+
+test('S2/S6: PowerShell preserves the final native exit code across command scopes', (t) => {
+    if (process.platform !== 'win32') {
+        t.skip('Windows PowerShell requires a native Windows runner')
+        return
+    }
+    const cwd = fixture(t)
+    for (const [command, expected] of [
+        [encodedPowershell("throw 'operation marker mismatch'"), 1],
+        [encodedPowershell('exit 31'), 31],
+        ['cmd.exe /D /C exit 23 # trailing comment', 23],
+        ['cmd.exe /D /C exit 23; Write-Output $env:FIXTURE_VALUE', 0],
+        ["Write-Error 'failed'", 1],
+        ['exit 17', 17],
+    ]) {
+        const wrapped = buildRemoteCommand(command, 'powershell', cwd, { FIXTURE_VALUE: 'space value' })
+        const result = spawnSync('powershell.exe', wrapped.split(' ').slice(1), {
+            env: getWindowsPowerShellEnv(),
+            encoding: 'utf8',
+            timeout: 10000,
+        })
+        assert.equal(result.status, expected, result.stderr)
+        if (expected === 0) {
+            assert.equal(result.stdout.trim(), 'space value')
+        }
+    }
 })
 
 test('S2: cmd applies injected env and cwd before expanding the user command on Windows', (t) => {
@@ -408,6 +474,84 @@ test('S8/S9: rsync profile paths and remote Win32/SFTP path grammars remain sepa
     const probe = await checkRsync('win-probe', 1000, 'C:\\Program Files\\rsync.exe', 'powershell')
     assert.equal(probe.available, true)
     assert.match(commands[0], /Get-Command/)
+})
+
+test('S7: cmd rsync probes preserve explicit paths and keep bare names on PATH', async (t) => {
+    const alias = 'cmd-rsync-paths'
+    const commands = []
+    t.mock.method(sessionManager, 'exec', async (_alias, command, options) => {
+        commands.push({ command, options })
+        return { success: true, stdout: 'available\n', stderr: '', exitCode: 0 }
+    })
+    t.after(() => clearRsyncCache(alias))
+    for (const executable of [
+        'rsync',
+        'rsync.exe',
+        'C:\\Rsync Tools\\rsync.exe',
+        'C:/工具/rsync.exe',
+        '\\\\server\\share folder\\rsync.exe',
+        '.\\相对路径\\rsync.exe',
+        "C:\\O'Neil & %PATH% [x]\\rsync.exe",
+    ]) {
+        const probe = await checkRsync(alias, 1250, executable, 'cmd')
+        assert.equal(probe.available, true)
+        const { command, options } = commands.at(-1)
+        assert.equal(options.timeout, 1250)
+        assert.equal(options.useLoginUser, true)
+        if (executable === 'rsync' || executable === 'rsync.exe') {
+            assert.equal(command, `where.exe "${executable}"`)
+        } else {
+            assert.match(command, /^powershell\.exe -NoProfile -NonInteractive -EncodedCommand /)
+            const script = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
+            assert.ok(script.includes(`Get-Item -LiteralPath '${executable.replace(/'/g, "''")}'`))
+            assert.match(script, /if \(\$file\.PSIsContainer\) \{ exit 1 }; \$file\.FullName$/)
+        }
+    }
+    assert.equal(commands.length, 7)
+})
+
+test('S7: native cmd resolves an explicit executable and rejects missing paths and directories', async (t) => {
+    if (process.platform !== 'win32') {
+        t.skip('cmd and Windows PowerShell require a native Windows runner')
+        return
+    }
+    const directory = fixture(t)
+    const executable = path.join(directory, "rsync 例 & %PATH% [x]'s.exe")
+    fs.copyFileSync(process.execPath, executable)
+    const originalExec = sessionManager.exec
+    for (const mode of ['body', 'default-shell']) {
+        await t.test(mode, async (child) => {
+            const alias = `cmd-rsync-native-${mode}`
+            child.after(() => clearRsyncCache(alias))
+            child.mock.method(sessionManager, 'exec', async (_alias, command, options) => {
+                const prefix = 'cmd.exe /D /V:OFF /S /C '
+                const wrapped = buildRemoteCommand(command, 'cmd', undefined, {})
+                assert.ok(wrapped.startsWith(prefix))
+                const args =
+                    mode === 'body'
+                        ? ['/D', '/V:OFF', '/S', '/C', wrapped.slice(prefix.length)]
+                        : ['/c', `"${wrapped}"`]
+                const result = spawnSync('cmd.exe', args, {
+                    env: getWindowsPowerShellEnv(),
+                    encoding: 'utf8',
+                    timeout: options.timeout,
+                    windowsVerbatimArguments: true,
+                })
+                assert.ifError(result.error)
+                return {
+                    success: result.status === 0,
+                    exitCode: result.status,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    failureKind: result.status === 0 ? undefined : 'remote_command',
+                }
+            })
+            assert.equal((await checkRsync(alias, 10000, executable, 'cmd')).available, true)
+            assert.equal((await checkRsync(alias, 10000, path.join(directory, 'missing.exe'), 'cmd')).available, false)
+            assert.equal((await checkRsync(alias, 10000, directory, 'cmd')).available, false)
+        })
+        assert.equal(sessionManager.exec, originalExec)
+    }
 })
 
 test('S11/S12: Windows private ACL script and SSH config quoted paths preserve slashes and spaces', (t) => {
@@ -721,17 +865,34 @@ test(
             manualClose: false,
         })
         t.after(() => manager.operationManager.close())
-        const operation = await manager.operationStart('win', 'Start-Sleep 30')
-        const outer = Buffer.from(commandSent.split(' ').at(-1), 'base64').toString('utf16le')
-        const innerEncoded = outer.match(
-            /powershell\.exe -NoProfile -NonInteractive -EncodedCommand (?<encoded>[A-Za-z0-9+/=]+)/
-        )?.[1]
-        const inner = Buffer.from(innerEncoded, 'base64').toString('utf16le')
-        const marker = inner.match(/\$operationMarker = '(?<marker>[a-f0-9]+)'/)?.[1]
-        assert.ok(marker)
-        stream.stderr.emit('data', Buffer.from(`__MCP_SSH_OPERATION__:${marker}:4321:0:123456789\n`))
-        assert.equal(manager.operationStatus(operation.operationId).processCreatedAt, '123456789')
+        const start = async () => {
+            const { operationId } = await manager.operationStart('win', 'Start-Sleep 30')
+            const outer = Buffer.from(commandSent.split(' ').at(-1), 'base64').toString('utf16le')
+            const innerEncoded = outer.match(
+                /powershell\.exe -NoProfile -NonInteractive -EncodedCommand (?<encoded>[A-Za-z0-9+/=]+)/
+            )?.[1]
+            const inner = Buffer.from(innerEncoded, 'base64').toString('utf16le')
+            const marker = inner.match(/\$operationMarker = '(?<marker>[a-f0-9]+)'/)?.[1]
+            assert.ok(marker)
+            stream.stderr.emit('data', Buffer.from(`__MCP_SSH_OPERATION__:${marker}:4321:0:123456789\n`))
+            assert.equal(manager.operationStatus(operationId).processCreatedAt, '123456789')
+            return { operationId, marker }
+        }
         const originalExec = manager.exec
+        t.after(() => {
+            manager.exec = originalExec
+        })
+        const first = await start()
+        manager.exec = async () => ({ success: false, stdout: '', stderr: 'operation marker mismatch', exitCode: 1 })
+        const rejected = await manager.operationCancel(first.operationId)
+        assert.equal(rejected.success, false)
+        assert.equal(rejected.cancelRequested, false)
+        assert.equal(rejected.cancellationStatus, 'unknown')
+        stream.emit('close', 0)
+        assert.equal(manager.operationStatus(first.operationId).status, 'completed')
+        manager.exec = originalExec
+        const operation = await start()
+        const { marker } = operation
         manager.exec = async (_alias, command) => {
             const encodedScript = Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
             assert.match(encodedScript, /Get-CimInstance Win32_Process/)
@@ -740,9 +901,6 @@ test(
             assert.ok(encodedScript.includes(marker))
             return { success: true, stdout: '', stderr: '', exitCode: 0 }
         }
-        t.after(() => {
-            manager.exec = originalExec
-        })
         const cancelled = await manager.operationCancel(operation.operationId)
         assert.equal(cancelled.success, true)
         assert.equal(cancelled.cancelRequested, true)
@@ -1282,8 +1440,17 @@ test(
         const source = path.join(dir, 'source.txt')
         const argsFile = path.join(dir, 'rsync-arguments.txt')
         fs.writeFileSync(source, 'data')
-        fs.writeFileSync(path.join(bin, 'ssh'), '#!/bin/sh\nexit 0\n')
-        fs.writeFileSync(path.join(bin, 'rsync'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$MCP_TEST_RSYNC_ARGS"\n')
+        fs.writeFileSync(
+            path.join(bin, 'ssh'),
+            '#!/bin/sh\nprintf "%s\\n" "$@" >> "${MCP_TEST_RSYNC_ARGS}.ssh"\nexit 0\n'
+        )
+        fs.writeFileSync(
+            path.join(bin, 'rsync'),
+            '#!/bin/sh\n' +
+                'test -p /dev/stdin || test -S /dev/stdin || exit 42\n' +
+                'test "$(wc -c)" -eq 0 || exit 43\n' +
+                'printf "%s\\n" "$@" > "$MCP_TEST_RSYNC_ARGS"\n'
+        )
         fs.chmodSync(path.join(bin, 'ssh'), 0o755)
         fs.chmodSync(path.join(bin, 'rsync'), 0o755)
         const oldPath = process.env.PATH
@@ -1330,15 +1497,202 @@ test(
                 process.env.MCP_TEST_RSYNC_ARGS = oldArgs
             }
         })
+        const checkRemoteCommand = (command, executable, resolveWithPowerShell = false) => {
+            const match =
+                /^powershell\.exe -NoProfile -NonInteractive -Command "& \(\[scriptblock\]::Create\(\[Text\.Encoding\]::Unicode\.GetString\(\[Convert\]::FromBase64String\('(?<script>[A-Za-z0-9+/=]+)'\)\)\)\); #"$/.exec(
+                    command
+                )
+            assert.ok(match, 'Windows runtime rsync must use a binary stdout pipe')
+            const script = Buffer.from(match.groups.script, 'base64').toString('utf16le')
+            const quotedExecutable = `'${executable.replaceAll("'", "''")}'`
+            const expectedExecutable = resolveWithPowerShell
+                ? `(Get-Command -ErrorAction Stop -Name ${quotedExecutable}).Source`
+                : quotedExecutable
+            assert.ok(
+                script.includes(`$startInfo.FileName = ${expectedExecutable}`),
+                'Remote executable must preserve selected-shell lookup'
+            )
+            assert.ok(script.includes('[Environment]::GetCommandLineArgs()'))
+            assert.ok(script.includes('for ($index = 5; $index -lt $arguments.Length; ++$index)'))
+            assert.ok(script.includes('$startInfo.UseShellExecute = $false'))
+            assert.ok(script.includes('$startInfo.RedirectStandardOutput = $true'))
+            assert.ok(script.includes('$process.StandardOutput.BaseStream.CopyTo([Console]::OpenStandardOutput())'))
+            assert.ok(script.includes('$exitCode = $process.ExitCode'))
+            assert.ok(script.includes('exit $exitCode'))
+            assert.ok(script.includes('$process.Dispose()'))
+            assert.doesNotMatch(script, /RedirectStandard(?:Input|Error)\s*=/)
+            assert.doesNotMatch(script, /ReadToEnd|Out-String|Write-Output/)
+            return script
+        }
         const result = await syncFiles('windows-rsync', source, 'C:\\Remote Files\\target.txt', 'upload')
-        assert.equal(result.success, true)
+        assert.equal(result.success, true, JSON.stringify(result))
         assert.equal(result.selectedTransport, 'rsync')
         const args = fs.readFileSync(argsFile).toString('utf8').split('\n').filter(Boolean)
         assert.ok(args.includes('--protect-args'))
-        assert.ok(args.some((arg) => arg.includes("--rsync-path=& 'C:\\Rsync Tools\\rsync.exe'")))
+        checkRemoteCommand(
+            args.find((arg) => arg.startsWith('--rsync-path=')).slice('--rsync-path='.length),
+            'C:\\Rsync Tools\\rsync.exe'
+        )
         assert.ok(args.includes('tester@mcp-ssh-rsync:/c/Remote Files/target.txt'))
+        const capability = await sessionManager.getExternalTransferCapability('windows-rsync')
+        for (const [rsyncProfile, shells] of [
+            ['msys2', ['cmd', 'powershell']],
+            ['cygwin', ['cmd', 'powershell']],
+            ['native-win32', ['powershell']],
+        ]) {
+            for (const commandShell of shells) {
+                for (const [executable, cmdExecutable, powershellExecutable] of [
+                    ['C:\\Rsync Tools\\rsync.exe', 'C:\\Rsync Tools\\rsync.exe', 'C:\\Rsync Tools\\rsync.exe'],
+                    ['.\\Rsync Tools\\rsync.exe', '.\\Rsync Tools\\rsync.exe', '.\\Rsync Tools\\rsync.exe'],
+                    [
+                        "C:\\Rsync Tools\\owner's rsync.exe",
+                        "C:\\Rsync Tools\\owner's rsync.exe",
+                        "C:\\Rsync Tools\\owner's rsync.exe",
+                    ],
+                    [
+                        '\\\\server\\share 例\\rsync.exe',
+                        '\\\\server\\share 例\\rsync.exe',
+                        '\\\\server\\share 例\\rsync.exe',
+                    ],
+                    ['rsync', 'rsync', 'rsync'],
+                    ['rsync.exe', 'rsync.exe', 'rsync.exe'],
+                    [undefined, 'rsync', 'rsync'],
+                ]) {
+                    sessionManager.getExternalTransferCapability = () => ({
+                        ...capability,
+                        commandShell,
+                        rsyncProfile,
+                        rsyncExecutable: executable,
+                    })
+                    const transfer = await syncFiles('windows-rsync', source, 'C:\\Remote Files\\target.txt', 'upload')
+                    assert.equal(transfer.success, true, JSON.stringify(transfer))
+                    const command = fs.readFileSync(argsFile).toString('utf8').split('\n').filter(Boolean)
+                    const remoteCommands = command.filter((arg) => arg.startsWith('--rsync-path='))
+                    assert.equal(remoteCommands.length, 1)
+                    const remoteCommand = remoteCommands[0].slice('--rsync-path='.length)
+                    const expectedExecutable = commandShell === 'cmd' ? cmdExecutable : powershellExecutable
+                    checkRemoteCommand(
+                        remoteCommand,
+                        expectedExecutable,
+                        rsyncProfile === 'native-win32' &&
+                            path.win32.basename(expectedExecutable) === expectedExecutable
+                    )
+                    const probes = fs.readFileSync(`${argsFile}.ssh`, 'utf8').split('\n').filter(Boolean)
+                    assert.ok(probes.includes(`${remoteCommand} --version`))
+                    assert.ok(command.includes('--protect-args'))
+                    const prefix =
+                        rsyncProfile === 'native-win32' ? 'C:' : rsyncProfile === 'cygwin' ? '/cygdrive/c' : '/c'
+                    assert.ok(command.includes(`tester@mcp-ssh-rsync:${prefix}/Remote Files/target.txt`))
+                }
+            }
+        }
+        for (const [rsyncProfile, commandShell, executable, expected] of [
+            ['native-win32', 'cmd', 'C:\\Rsync Tools\\rsync.exe', '"C:\\Rsync Tools\\rsync.exe"'],
+            ['msys2', 'posix', '/opt/Rsync Tools/rsync', "'/opt/Rsync Tools/rsync'"],
+            ['cygwin', 'posix', undefined, undefined],
+            ['posix', 'posix', undefined, undefined],
+        ]) {
+            sessionManager.getExternalTransferCapability = () => ({
+                ...capability,
+                commandShell,
+                rsyncProfile,
+                rsyncExecutable: executable,
+            })
+            const remote = commandShell === 'posix' ? '/srv/target.txt' : 'C:\\Remote Files\\target.txt'
+            const transfer = await syncFiles('windows-rsync', source, remote, 'upload')
+            assert.equal(transfer.success, true, JSON.stringify(transfer))
+            const command = fs.readFileSync(argsFile).toString('utf8').split('\n').filter(Boolean)
+            assert.deepEqual(
+                command.filter((arg) => arg.startsWith('--rsync-path=')),
+                expected === undefined ? [] : [`--rsync-path=${expected}`]
+            )
+        }
+        const probes = fs.readFileSync(`${argsFile}.ssh`, 'utf8').split('\n').filter(Boolean)
+        assert.equal(
+            probes.some((command) => command.includes('--blocking-io')),
+            false
+        )
     }
 )
+
+test('S8: Windows rsync startup preserves native arguments, binary streams and exit status', async (t) => {
+    if (process.platform !== 'win32') {
+        t.skip('Requires Windows PowerShell 5.1 and native Windows argument parsing')
+        return
+    }
+    const { windowsRsyncCommand } = await import('../dist/remote-platform.js')
+    const dir = fixture(t)
+    const probe = path.join(dir, "rsync probe 例's.mjs")
+    const receipt = path.join(dir, 'arguments.json')
+    fs.writeFileSync(
+        probe,
+        "import fs from 'node:fs'\n" +
+            'fs.writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)))\n' +
+            'fs.writeSync(1, fs.readFileSync(0))\n' +
+            "fs.writeSync(2, 'rsync-stderr-marker')\n" +
+            'process.exitCode = 17\n'
+    )
+    const expected = [
+        '--server',
+        '-svntprze.iLsfxCIvu',
+        '--option=value',
+        'with spaces',
+        '中文',
+        "owner's file",
+        'embedded"quote',
+        'backslash\\"quote',
+        'trailing\\',
+        'two trailing\\\\',
+        '',
+    ]
+    const quoteArgument = (value) => `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`
+    const input = Buffer.from(Array.from({ length: 131_072 }, (_, index) => index % 256))
+    const pathEnv = { ...process.env }
+    const pathKey = Object.keys(pathEnv).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH'
+    pathEnv[pathKey] = `${path.dirname(process.execPath)}${path.delimiter}${pathEnv[pathKey] ?? ''}`
+    for (const [name, executable, withJob, resolveWithPowerShell] of [
+        ['remote cmd', process.execPath, false, false],
+        ['local Job Object', process.execPath, true, false],
+        ['PowerShell PATH', path.basename(process.execPath), false, true],
+    ]) {
+        await t.test(name, () => {
+            const launch = windowsRsyncCommand(executable, withJob, undefined, resolveWithPowerShell)
+            const command = `${launch.shellCommand} ${[probe, receipt, ...expected].map(quoteArgument).join(' ')}`
+            fs.rmSync(receipt, { force: true })
+            const result = withJob
+                ? spawnSync('powershell.exe', [...launch.args, probe, receipt, ...expected], {
+                      input,
+                      timeout: 10_000,
+                      windowsHide: true,
+                      env: getWindowsPowerShellEnv(),
+                  })
+                : spawnSync('cmd.exe', ['/D', '/V:OFF', '/S', '/C', command], {
+                      input,
+                      timeout: 10_000,
+                      windowsHide: true,
+                      windowsVerbatimArguments: true,
+                      env: resolveWithPowerShell ? pathEnv : undefined,
+                  })
+            assert.ifError(result.error)
+            assert.equal(result.signal, null)
+            assert.equal(result.status, 17, result.stderr?.toString())
+            assert.deepEqual(JSON.parse(fs.readFileSync(receipt, 'utf8')), expected)
+            assert.deepEqual(result.stdout, input)
+            assert.equal(result.stderr.toString(), 'rsync-stderr-marker')
+        })
+    }
+    const failed = windowsRsyncCommand(path.join(dir, 'missing.exe'), true, 'fixture-rsync')
+    const result = spawnSync('powershell.exe', failed.args, {
+        input: '',
+        timeout: 10_000,
+        windowsHide: true,
+        env: getWindowsPowerShellEnv(),
+    })
+    assert.ifError(result.error)
+    assert.notEqual(result.status, 0)
+    assert.ok(result.stderr.toString().includes('\x1efixture-rsync:failed\x1f'))
+    assert.equal(result.stderr.toString().includes('\x1efixture-rsync:started\x1f'), false)
+})
 
 test('S8: remote shell mismatch falls back before rsync transfers data', async (t) => {
     if (process.platform === 'win32') {
@@ -1704,13 +2058,16 @@ test(
         for (const name of names) {
             fs.mkdirSync(path.join(nativeCollision, name), { recursive: true })
         }
-        const query = encodedPowershell(windowsCaseSemanticsScript(directory)).split(' ').at(-1)
-        const nativeQuery = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', query], {
-            env: getWindowsPowerShellEnv(),
-            input: `${Buffer.from(JSON.stringify(names)).toString('base64')}\n`,
-            encoding: 'utf8',
-            timeout: 10000,
-        })
+        const query = (script, entries) => {
+            const encoded = encodedPowershell(script).split(' ').at(-1)
+            return spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+                env: getWindowsPowerShellEnv(),
+                input: `${Buffer.from(JSON.stringify(entries)).toString('base64')}\n`,
+                encoding: 'utf8',
+                timeout: 10000,
+            })
+        }
+        const nativeQuery = query(windowsCaseSemanticsScript(directory), names)
         assert.equal(
             collision.success,
             false,
@@ -1727,6 +2084,19 @@ test(
         const semantics = JSON.parse(nativeQuery.stdout)
         assert.equal(semantics.caseSensitive, false)
         assert.deepEqual(new Set(semantics.collision), new Set(names))
+        await t.test('Windows names need a case flag only for an ordinal match', () => {
+            const script = windowsCaseSemanticsScript(directory).replace(
+                '[McpCaseSemantics]::DirectoryFlags($parent)',
+                "$(throw 'unsupported case flag')"
+            )
+            const distinct = query(script, ['child folder', 'top item.txt', '目录'])
+            assert.equal(distinct.status, 0, distinct.stderr)
+            assert.equal(distinct.stdout.trim(), 'distinct')
+            const ambiguous = query(script, ['Å.txt', 'å.txt'])
+            assert.equal(ambiguous.status, 1)
+            assert.match(ambiguous.stderr, /unsupported case flag/)
+            assert.equal(ambiguous.stdout.trim(), '')
+        })
         names = ['Exact']
         const exactTarget = path.join(directory, 'exact')
         fs.mkdirSync(path.join(exactTarget, 'Exact'), { recursive: true })
@@ -1956,6 +2326,8 @@ test(
             { names: ['a.txt', 'A.txt'], nested: true, collision: ['A.txt', 'a.txt'] },
             { names: ['å.txt', 'Å.txt'], collision: ['å.txt', 'Å.txt'] },
             { names: ['中.txt', 'other.txt'], writes: 2 },
+            { names: ['中.txt', 'other.txt'], stdout: 'distinct\n', writes: 2 },
+            { names: ['中.txt', 'other.txt'], stdout: 'distinct\n', reply: { timedOut: true }, unverified: true },
             {
                 names: ['a.txt', 'A.txt'],
                 reply: { success: false, exitCode: 1, stderr: 'parent missing' },

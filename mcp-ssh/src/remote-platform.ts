@@ -65,7 +65,133 @@ export function encodedPowershell(script: string): string {
     )
 }
 
+export function windowsRsyncCommand(
+    executable: string,
+    withJob = false,
+    marker?: string,
+    resolveWithPowerShell = false
+): { shellCommand: string; args: string[] } {
+    // 独立 stdout 管道提供 Cygwin 非阻塞写入所需的属性查询权限
+    const script = [
+        "$ErrorActionPreference = 'Stop'",
+        '$started = $false',
+        'try {',
+        ...(withJob
+            ? [
+                  `Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class McpRsyncJob {
+    [StructLayout(LayoutKind.Sequential)] public struct BasicLimits {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct IoCounters {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct ExtendedLimits {
+        public BasicLimits BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(IntPtr job, int informationClass, ref ExtendedLimits limits, uint length);
+    [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+    public static IntPtr Create() {
+        var job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        var limits = new ExtendedLimits();
+        limits.BasicLimitInformation.LimitFlags = 0x2000;
+        if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(ExtendedLimits))) ||
+            !AssignProcessToJobObject(job, GetCurrentProcess())) {
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(job);
+            throw new Win32Exception(error);
+        }
+        return job;
+    }
+}
+'@
+# 句柄由启动器退出时关闭，保留实际退出码并结束本地后代
+$job = [McpRsyncJob]::Create()`,
+              ]
+            : []),
+        '$arguments = [Environment]::GetCommandLineArgs()',
+        '$quotedArguments = for ($index = 5; $index -lt $arguments.Length; ++$index) {',
+        '    $argument = $arguments[$index]',
+        `    $value = [regex]::Replace([string]$argument, '(\\\\*)"', '$1$1\\"')`,
+        `    '"' + [regex]::Replace($value, '(\\\\+)$', '$1$1') + '"'`,
+        '}',
+        '$startInfo = New-Object System.Diagnostics.ProcessStartInfo',
+        `$startInfo.FileName = ${
+            resolveWithPowerShell && path.win32.basename(executable) === executable
+                ? `(Get-Command -ErrorAction Stop -Name ${quotePowershell(executable)}).Source`
+                : quotePowershell(executable)
+        }`,
+        "$startInfo.Arguments = $quotedArguments -join ' '",
+        '$startInfo.UseShellExecute = $false',
+        '$startInfo.RedirectStandardOutput = $true',
+        '$process = New-Object System.Diagnostics.Process',
+        '$process.StartInfo = $startInfo',
+        '$exitCode = 1',
+        'try {',
+        '    $started = $process.Start()',
+        "    if (-not $started) { throw 'The child process did not start' }",
+        ...(marker ? [`    [Console]::Error.Write(${quotePowershell(`\x1e${marker}:started\x1f`)})`] : []),
+        ...(withJob
+            ? [
+                  '    $copy = $process.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())',
+                  '    $process.WaitForExit()',
+                  '    $exitCode = $process.ExitCode',
+                  ...(marker
+                      ? [`    [Console]::Error.Write(${quotePowershell(`\x1e${marker}:exit:`)} + $exitCode + [char]31)`]
+                      : []),
+                  '    $null = $copy.GetAwaiter().GetResult()',
+              ]
+            : [
+                  '    $process.StandardOutput.BaseStream.CopyTo([Console]::OpenStandardOutput())',
+                  '    $process.WaitForExit()',
+                  '    $exitCode = $process.ExitCode',
+              ]),
+        '} finally {',
+        '    if ($started -and -not $process.HasExited) {',
+        '        $process.Kill()',
+        '        $process.WaitForExit()',
+        '    }',
+        '    $process.Dispose()',
+        '}',
+        ...(withJob ? ['[GC]::KeepAlive($job)'] : []),
+        '} catch {',
+        ...(marker
+            ? [`    if (-not $started) { [Console]::Error.Write(${quotePowershell(`\x1e${marker}:failed\x1f`)}) }`]
+            : []),
+        '    throw',
+        '}',
+        'exit $exitCode',
+    ].join('\n')
+    const encoded = Buffer.from(script, 'utf16le').toString('base64')
+    // 原生 argv 负责参数边界，命令尾部按注释处理
+    const command = `& ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encoded}')))); #`
+    return {
+        shellCommand: `powershell.exe -NoProfile -NonInteractive -Command "${command}"`,
+        args: ['-NoProfile', '-NonInteractive', '-Command', command],
+    }
+}
+
 export function windowsCaseSemanticsScript(parent: string): string {
+    // SMB shares can reject FileCaseSensitiveInfo even when ordinal comparison already rules out a collision.
     return (
         "$ErrorActionPreference = 'Stop'\n" +
         "Add-Type -TypeDefinition @'\n" +
@@ -126,18 +252,23 @@ export function windowsCaseSemanticsScript(parent: string): string {
         '\n' +
         "if (-not [System.IO.Directory]::Exists($parent)) { throw 'candidate " +
         "parent directory does not exist' }\n" +
-        '$caseSensitive = ([McpCaseSemantics]::DirectoryFlags($parent) -band 1) ' +
-        '-ne 0\n' +
         '$names = [string[]](ConvertFrom-Json ' +
         '([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(' +
         '[Console]::In.ReadLine()))))\n' +
-        '$collision = $null\n' +
-        'if (-not $caseSensitive) { $collision = ' +
-        '[McpCaseSemantics]::Collision($names) }\n' +
+        '$collision = [McpCaseSemantics]::Collision($names)\n' +
+        "if ($null -eq $collision) { return 'distinct' }\n" +
+        '$caseSensitive = ([McpCaseSemantics]::DirectoryFlags($parent) -band 1) ' +
+        '-ne 0\n' +
+        'if ($caseSensitive) { $collision = $null }\n' +
         '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n' +
         '@{ caseSensitive = $caseSensitive; collision = $collision } | ' +
         'ConvertTo-Json -Compress'
     )
+}
+
+export function powershellCommandBlock(command: string): string {
+    // Windows PowerShell 5.1 resets $? when a script block returns to its caller.
+    return `& { ${command}\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n}`
 }
 
 export function buildRemoteCommand(
@@ -157,11 +288,11 @@ export function buildRemoteCommand(
             ...(cwd ? [`Set-Location -LiteralPath ${quotePowershell(cwd)}; if (-not $?) { throw 'cwd failed' }`] : []),
             ...Object.entries(env).map(([key, value]) => `$env:${key} = ${quotePowershell(value)}`),
         ]
-        return encodedPowershell(`& { ${setup.join('; ')}; & { ${command} }; if (-not $?) { exit 1 } }`)
+        return encodedPowershell([...setup, powershellCommandBlock(command)].join('; '))
     }
     if (shell === 'cmd') {
         if (!cwd && Object.keys(env).length === 0) {
-            return `cmd.exe /D /V:OFF /S /C "(${command})"`
+            return `cmd.exe /D /V:OFF /S /C "${command}"`
         }
         const setup = [
             ...(cwd ? [`Set-Location -LiteralPath ${quotePowershell(cwd)}`] : []),

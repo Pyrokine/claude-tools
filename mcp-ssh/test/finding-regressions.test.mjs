@@ -16,9 +16,10 @@ import test from 'node:test'
 import { clearTimeout } from 'node:timers'
 import { OperationManager } from '../dist/operation-manager.js'
 import { PtyManager } from '../dist/pty-manager.js'
-import { SessionManager, sessionManager } from '../dist/session-manager.js'
+import { SessionChangedError, SessionManager, sessionManager } from '../dist/session-manager.js'
 import {
     clearRsyncCache,
+    convertRsyncPath,
     createEmptyRemoteFile,
     downloadFile,
     getFileInfo,
@@ -1099,6 +1100,7 @@ test('SSH-08: real sync consumer counts complete rsync streams beyond preview li
             return spawn(command, args, options)
         }
         const child = new EventEmitter()
+        child.stdin = new PassThrough()
         child.stdout = new PassThrough()
         child.stderr = new PassThrough()
         child.kill = () => true
@@ -1132,6 +1134,397 @@ test('SSH-08: real sync consumer counts complete rsync streams beyond preview li
         assert.equal(result.filesTransferred, 12000)
         assert.equal(result.outputTruncated, true)
         assert.equal(result.output.length, 200000)
+    }
+})
+
+test('WRSYNC-008: Cygwin download derives receiver ownership before dispatch', async (t) => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    t.after(() => Object.defineProperty(process, 'platform', platform))
+    for (const scenario of [
+        { name: 'current UID', stdout: '197608\n', uid: '197608' },
+        { name: 'real zero UID', stdout: '0\r\n', uid: '0' },
+        { name: 'multiple records', stdout: '197608\n197609\n' },
+        { name: 'extra empty record', stdout: '197608\n\n' },
+        { name: 'nondecimal UID', stdout: '197608x\n' },
+        { name: 'negative UID', stdout: '-1\n' },
+        { name: 'illegal UID', stdout: '4294967295\n' },
+        { name: 'overflow UID', stdout: '4294967296\n' },
+        { name: 'truncated stdout', stdout: '1'.repeat(200001) },
+        { name: 'failed query', stdout: '197608\n', status: 1 },
+        { name: 'unverified owner', identity: 'usable\nwrong-owner\n' },
+        { name: 'preflight deadline', timeout: true },
+        { name: 'cancelled query', cancel: true },
+        { name: 'default ownership', preserveOwnerGroup: undefined, unchanged: true },
+        { name: 'explicit source ownership', preserveOwnerGroup: true, unchanged: true },
+        { name: 'other runtime', profile: 'msys2', unchanged: true },
+        { name: 'upload', direction: 'upload', unchanged: true },
+    ]) {
+        await t.test(scenario.name, async (t) => {
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            const target = path.join(root, 'target')
+            const executable = path.join(root, 'runtime 例', 'rsync.exe')
+            fs.writeFileSync(source, 'source content')
+            fs.writeFileSync(target, 'target content')
+            const controller = new AbortController()
+            let queries = 0
+            let dispatched = 0
+            let transfers = 0
+            let probe
+            let unused
+            let childEnv
+            const alias = 'receiver-owner-fixture'
+            sftpSession(t, sftpFixture())
+            patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: 'rsync', stderr: '' }))
+            patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+                host: 'example.com',
+                username: 'fixture',
+                port: 22,
+                rsyncEligible: true,
+                rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+                decisionReason: 'fixture',
+                commandShell: 'posix',
+                rsyncProfile: scenario.profile ?? 'cygwin',
+                agent: 'none',
+            }))
+            if (scenario.timeout) {
+                t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            }
+            let running
+            patch(t, childProcess, 'spawnSync', (command) => {
+                assert.equal(command, 'taskkill.exe')
+                running.kill()
+                return { status: 0 }
+            })
+            patch(t, childProcess, 'spawn', (program, argv, options) => {
+                let command = program
+                let args = argv
+                let marker
+                if (program === 'powershell.exe' && argv[2] === '-Command') {
+                    const encoded = /FromBase64String\('([^']+)'\)/.exec(argv[3])[1]
+                    const script = Buffer.from(encoded, 'base64').toString('utf16le')
+                    assert.ok(script.includes('CreateJobObjectW(IntPtr.Zero, null)'))
+                    assert.ok(script.includes('limits.BasicLimitInformation.LimitFlags = 0x2000'))
+                    assert.ok(script.includes('AssignProcessToJobObject(job, GetCurrentProcess())'))
+                    assert.ok(script.includes('BaseStream.CopyToAsync([Console]::OpenStandardOutput())'))
+                    command = /^\$startInfo.FileName = '((?:[^']|'')*)'$/m.exec(script)[1].replaceAll("''", "'")
+                    args = argv.slice(4)
+                    marker = /mcp-rsync-[a-f0-9]+/.exec(script)[0]
+                    assert.equal(
+                        Object.keys(options.env).some((name) => name.toLowerCase() === 'psmodulepath'),
+                        false
+                    )
+                }
+                const child = new EventEmitter()
+                running = child
+                child.stdin = new PassThrough()
+                child.stdout = new PassThrough()
+                child.stderr = new PassThrough()
+                child.exitCode = null
+                child.kill = () => {
+                    child.exitCode = 1
+                    child.stdout.end()
+                    child.stderr.end()
+                    child.emit('exit', 1)
+                    child.emit('close', 1)
+                    return true
+                }
+                setImmediate(() => {
+                    child.emit('spawn')
+                    let status = 0
+                    if (marker) {
+                        for (const byte of Buffer.from(`\x1e${marker}:started\x1f`)) {
+                            child.stderr.write(Buffer.from([byte]))
+                        }
+                    }
+                    if (command === 'where' || command === 'which') {
+                        child.stdout.write(`${executable}\r\n${path.join(root, 'unused-rsync.exe')}\r\n`)
+                    } else if (command === 'powershell.exe') {
+                        const script = Buffer.from(args.at(-1), 'base64').toString('utf16le')
+                        if (script.includes("WriteLine('owned')")) {
+                            assert.ok(script.includes('$acl.SetOwner($identity)'))
+                            assert.ok(script.includes('$owner -cne $identity.Value'))
+                            probe = /^\$path = '((?:[^']|'')*)'$/m.exec(script)[1].replaceAll("''", "'")
+                            unused = path.join(path.dirname(probe), 'receiver-owner-unused')
+                            assert.ok(script.includes("Get-Command -ErrorAction Stop -Name 'rsync.exe'"))
+                            assert.ok(script.includes('[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)'))
+                            child.stdout.write(scenario.identity ?? `usable\r\nowned\r\n${executable}\r\n`)
+                        } else {
+                            child.stdout.write(script.includes("Write('verified')") ? 'verified' : 'usable')
+                        }
+                    } else if (command === executable && args.includes('--out-format=%U')) {
+                        ++queries
+                        childEnv = options.env
+                        assert.deepEqual(args.slice(0, -2), [
+                            '--dry-run',
+                            '--numeric-ids',
+                            '--owner',
+                            '--out-format=%U',
+                            '--',
+                        ])
+                        assert.deepEqual(args.slice(-2), [
+                            convertRsyncPath(probe, 'cygwin'),
+                            convertRsyncPath(unused, 'cygwin'),
+                        ])
+                        assert.equal(fs.statSync(probe).isFile(), true)
+                        assert.equal(fs.statSync(probe).size, 0)
+                        assert.equal(fs.existsSync(unused), false)
+                        assert.equal(unused.endsWith('/'), false)
+                        assert.equal(options.stdio[0], 'pipe')
+                        assert.equal(child.stdin.writableEnded, true)
+                        child.stdout.write(scenario.stdout ?? '197608\n')
+                        if (scenario.timeout) {
+                            t.mock.timers.tick(51)
+                            return
+                        }
+                        if (scenario.cancel) {
+                            controller.abort(new Error('fixture cancellation'))
+                            return
+                        }
+                        status = scenario.status ?? 0
+                    } else if (command === executable || command === 'rsync') {
+                        ++transfers
+                        if (scenario.unchanged) {
+                            assert.equal(command, 'rsync')
+                            assert.equal(
+                                args.some((arg) => arg.startsWith('--chown=')),
+                                false
+                            )
+                            assert.equal(args.includes('--super'), false)
+                        } else {
+                            assert.equal(command, executable)
+                            assert.deepEqual(options.env, childEnv)
+                            assert.equal(options.env.SSH_AUTH_SOCK, undefined)
+                            assert.ok(args.includes(`--chown=${scenario.uid}`))
+                            assert.ok(args.includes('--super'))
+                            assert.equal(args.at(args.indexOf(`--chown=${scenario.uid}`) + 1), '--no-group')
+                            assert.ok(args.includes('--dry-run'))
+                        }
+                    } else {
+                        assert.equal(command, 'ssh')
+                    }
+                    child.exitCode = status
+                    child.stdout.end()
+                    child.stderr.end()
+                    child.emit('exit', status)
+                    child.emit('close', status)
+                })
+                return child
+            })
+            syncBuiltinESMExports()
+            t.after(() => {
+                syncBuiltinESMExports()
+                clearRsyncCache(alias)
+            })
+            const pending = syncFiles(alias, target, source, scenario.direction ?? 'download', {
+                dryRun: true,
+                preserveOwnerGroup: Object.hasOwn(scenario, 'preserveOwnerGroup') ? scenario.preserveOwnerGroup : false,
+                signal: controller.signal,
+                preflightTimeout: scenario.timeout ? 50 : 5000,
+                operationTimeout: 10000,
+                onDispatch: () => ++dispatched,
+            })
+            if (scenario.cancel) {
+                await assert.rejects(pending, /cancel/i)
+            } else {
+                const result = await pending
+                assert.equal(result.success, true, JSON.stringify(result))
+                if (scenario.uid || scenario.unchanged) {
+                    assert.equal(result.selectedTransport, 'rsync')
+                    assert.equal(transfers, 1)
+                    assert.equal(dispatched, 1)
+                } else {
+                    assert.equal(result.transport, 'sftp')
+                    assert.equal(result.method, 'sftp')
+                    assert.equal(
+                        result.fallbackReason,
+                        scenario.timeout ? 'rsync_receiver_identity_timeout' : 'rsync_receiver_identity_unavailable'
+                    )
+                    assert.match(result.output, /Rsync receiver identity preparation failed/)
+                    if (scenario.timeout) {
+                        assert.equal(result.phaseStatus.capabilityPreflight, 'failed')
+                    }
+                }
+            }
+            if (!scenario.uid && !scenario.unchanged) {
+                assert.equal(transfers, 0)
+                assert.equal(dispatched, 0)
+            }
+            assert.equal(queries, scenario.unchanged || scenario.identity ? 0 : 1)
+            if (probe) {
+                assert.equal(fs.existsSync(probe), false)
+                assert.equal(fs.existsSync(unused), false)
+                assert.equal(fs.existsSync(path.dirname(probe)), false)
+            }
+            assert.equal(fs.readFileSync(source, 'utf8'), 'source content')
+            assert.equal(fs.readFileSync(target, 'utf8'), 'target content')
+        })
+    }
+})
+
+test('WRSYNC-009: Windows Job startup and inherited output keep the actual dispatch and exit state', async (t) => {
+    const { getWindowsPowerShellEnv } = await import('../dist/windows-acl.js')
+    assert.deepEqual(
+        getWindowsPowerShellEnv({
+            PATH: 'fixture-path',
+            pSmOdUlEpAtH: 'fixture-modules',
+            SSH_AUTH_SOCK: 'fixture.sock',
+        }),
+        { PATH: 'fixture-path', SSH_AUTH_SOCK: 'fixture.sock' }
+    )
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    t.after(() => Object.defineProperty(process, 'platform', platform))
+    for (const scenario of [
+        { name: 'normal success', exit: 0 },
+        { name: 'normal failure', exit: 17 },
+        { name: 'initialization failure', preparationFailed: true },
+        { name: 'cancel before startup acknowledgement', unconfirmed: true, cancel: true },
+        { name: 'copy failure after child success', exit: 0, copyFailed: true },
+        { name: 'success then inherited output cancellation', exit: 0, hold: true, cancel: true },
+        { name: 'success then inherited output deadline', exit: 0, hold: true },
+        { name: 'success then inherited output session change', exit: 0, hold: true, sessionChanged: true },
+        { name: 'failure then inherited output cancellation', exit: 17, hold: true, cancel: true },
+        { name: 'failure then inherited output deadline', exit: 17, hold: true },
+        { name: 'running process cancellation', hold: true, cancel: true },
+        { name: 'running process deadline', hold: true },
+    ]) {
+        await t.test(scenario.name, async (t) => {
+            const root = temporary(t)
+            const source = path.join(root, 'source')
+            fs.writeFileSync(source, 'source content')
+            const controller = new AbortController()
+            let dispatched = 0
+            let owned
+            let stopped = 0
+            sftpSession(t, sftpFixture())
+            patch(t, sessionManager, 'exec', async () => ({ success: true, exitCode: 0, stdout: 'rsync', stderr: '' }))
+            patch(t, sessionManager, 'getExternalTransferCapability', () => ({
+                host: 'example.com',
+                username: 'fixture',
+                port: 22,
+                rsyncEligible: true,
+                rsyncTarget: { address: '127.0.0.1', hostPublicKey: 'ssh-ed25519 fixture-public-key' },
+                decisionReason: 'fixture',
+                commandShell: 'posix',
+                rsyncProfile: 'msys2',
+            }))
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+            patch(t, childProcess, 'spawnSync', (command, args) => {
+                assert.equal(command, 'taskkill.exe')
+                assert.deepEqual(args, ['/PID', '424242', '/T', '/F'])
+                ++stopped
+                owned.kill()
+                return { status: 0 }
+            })
+            patch(t, childProcess, 'spawn', (command, args, options) => {
+                const child = new EventEmitter()
+                child.stdin = new PassThrough()
+                child.stdout = new PassThrough()
+                child.stderr = new PassThrough()
+                child.exitCode = null
+                child.kill = () => {
+                    child.exitCode = 1
+                    child.stdout.end()
+                    child.stderr.end()
+                    child.emit('exit', 1)
+                    child.emit('close', 1)
+                    return true
+                }
+                setImmediate(() => {
+                    child.emit('spawn')
+                    if (command === 'powershell.exe' && args[2] === '-Command') {
+                        owned = child
+                        child.pid = 424242
+                        assert.equal(dispatched, 0)
+                        const script = Buffer.from(/FromBase64String\('([^']+)'\)/.exec(args[3])[1], 'base64').toString(
+                            'utf16le'
+                        )
+                        const marker = /mcp-rsync-[a-f0-9]+/.exec(script)[0]
+                        assert.ok(script.indexOf('[McpRsyncJob]::Create()') < script.indexOf('$process.Start()'))
+                        assert.ok(
+                            script.indexOf('$exitCode = $process.ExitCode') <
+                                script.indexOf('$copy.GetAwaiter().GetResult()')
+                        )
+                        assert.ok(script.includes('$null = $copy.GetAwaiter().GetResult()'))
+                        assert.equal(options.stdio[0], 'pipe')
+                        const diagnostic = 'stderr fixture 例'
+                        const control = scenario.preparationFailed ? 'failed' : 'started'
+                        const initial = diagnostic + (scenario.unconfirmed ? '' : `\x1e${marker}:${control}\x1f`)
+                        for (const byte of Buffer.from(initial)) {
+                            child.stderr.write(Buffer.from([byte]))
+                        }
+                        if (scenario.preparationFailed) {
+                            child.kill()
+                            return
+                        }
+                        if (scenario.exit !== undefined) {
+                            for (const byte of Buffer.from(`\x1e${marker}:exit:${scenario.exit}\x1f`)) {
+                                child.stderr.write(Buffer.from([byte]))
+                            }
+                        }
+                        if (scenario.hold || scenario.unconfirmed) {
+                            if (scenario.sessionChanged) {
+                                controller.abort(new SessionChangedError('job-fixture'))
+                            } else if (scenario.cancel) {
+                                controller.abort(new Error('fixture cancellation'))
+                            } else {
+                                t.mock.timers.tick(10001)
+                            }
+                            return
+                        }
+                        const status = scenario.copyFailed ? 1 : scenario.exit
+                        child.exitCode = status
+                        child.stdout.end()
+                        child.stderr.end()
+                        child.emit('exit', status)
+                        child.emit('close', status)
+                    } else {
+                        assert.ok(['where', 'which', 'ssh', 'powershell.exe'].includes(command))
+                        if (command === 'powershell.exe') {
+                            child.stdout.write('verified')
+                        }
+                        child.exitCode = 0
+                        child.stdout.end()
+                        child.stderr.end()
+                        child.emit('exit', 0)
+                        child.emit('close', 0)
+                    }
+                })
+                return child
+            })
+            syncBuiltinESMExports()
+            t.after(() => {
+                syncBuiltinESMExports()
+                clearRsyncCache('job-fixture')
+            })
+            const result = await syncFiles('job-fixture', source, path.join(root, 'target'), 'upload', {
+                signal: controller.signal,
+                operationTimeout: 10000,
+                onDispatch: () => ++dispatched,
+            })
+            assert.equal(result.transport, 'rsync')
+            assert.equal(dispatched, scenario.preparationFailed ? 0 : 1)
+            assert.equal(stopped, scenario.hold || scenario.unconfirmed ? 1 : 0)
+            if (scenario.preparationFailed) {
+                assert.equal(result.success, false)
+                assert.equal(result.failureStage, 'rsync_spawn')
+                assert.equal(result.operationStatus, 'failed')
+            } else if (scenario.exit === 0 && !scenario.copyFailed) {
+                assert.equal(result.success, true, JSON.stringify(result))
+                assert.equal(result.operationStatus, 'completed')
+            } else {
+                assert.equal(result.success, false, JSON.stringify(result))
+                assert.equal(result.operationStatus, 'unknown')
+                assert.equal(result.retryable, !scenario.cancel)
+                if (!scenario.cancel) {
+                    assert.ok(result.output.includes('stderr fixture 例'))
+                }
+            }
+            assert.equal(result.output.includes('mcp-rsync-'), false)
+            assert.equal(fs.readFileSync(source, 'utf8'), 'source content')
+        })
     }
 })
 
@@ -1172,6 +1565,7 @@ test('I009/I051/N234/N251/N255 rsync separates progress and verification from th
             return spawn(command, args, options)
         }
         const child = new EventEmitter()
+        child.stdin = new PassThrough()
         child.stdout = new PassThrough()
         child.stderr = new PassThrough()
         child.kill = () => true
@@ -4520,6 +4914,7 @@ test('R-10 Windows SSH and its rsync command share the original preflight deadli
             t.after(() => controller.abort(new Error('fixture finished')))
             patch(t, childProcess, 'spawn', (command, args) => {
                 const child = new EventEmitter()
+                child.stdin = new PassThrough()
                 child.stdout = new PassThrough()
                 child.stderr = new PassThrough()
                 child.kill = () => {
@@ -4920,13 +5315,20 @@ test('F-06 rsync exposes the same settled background status in stdout and status
         ['disconnected', 'unknown', 'unknown'],
         ['timed-out', 'unknown', 'unknown'],
         ['completed', 'completed', 'completed'],
+        ['closed-stdin', 'completed', 'completed'],
         ['cancelled-after-exit', 'completed', 'completed'],
         ['timed-out-after-exit', 'completed', 'completed'],
+        ['cancelled-after-failed-exit', 'unknown', 'unknown'],
+        ['timed-out-after-failed-exit', 'unknown', 'unknown'],
+        ['cancelled-during-exit', 'unknown', 'unknown'],
+        ['timed-out-during-exit', 'unknown', 'unknown'],
     ]) {
         await t.test(scenario, { timeout: 5000 }, async (t) => {
             const timedOut = scenario.startsWith('timed-out')
             const cancelled = scenario.startsWith('cancelled')
-            const interruptedAfterExit = scenario.endsWith('after-exit')
+            const interruptedAfterExit = scenario.includes('-after-')
+            const exitingAfterStop = scenario.endsWith('during-exit')
+            const inheritedPipes = interruptedAfterExit || exitingAfterStop
             if (timedOut) {
                 t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
             }
@@ -4963,15 +5365,30 @@ test('F-06 rsync exposes the same settled background status in stdout and status
             let stops = 0
             patch(t, childProcess, 'spawn', (command) => {
                 const child = new EventEmitter()
+                child.stdin =
+                    scenario === 'closed-stdin'
+                        ? new Writable({
+                              write(_chunk, _encoding, callback) {
+                                  callback(Object.assign(new Error('fixture stdin is closed'), { code: 'EPIPE' }))
+                              },
+                          })
+                        : new PassThrough()
                 child.stdout = new PassThrough()
                 child.stderr = new PassThrough()
                 child.exitCode = null
                 child.kill = () => {
                     ++stops
-                    if (child.exitCode === 0) {
+                    if (child.exitCode !== null) {
                         return false
                     }
-                    setImmediate(() => child.emit('close', null))
+                    setImmediate(() => {
+                        if (exitingAfterStop) {
+                            child.exitCode = 17
+                            child.emit('exit', 17, null)
+                        } else {
+                            child.emit('close', null)
+                        }
+                    })
                     return true
                 }
                 setImmediate(() => {
@@ -4983,7 +5400,7 @@ test('F-06 rsync exposes the same settled background status in stdout and status
                             return
                         }
                         child.emit('spawn')
-                        if (interruptedAfterExit) {
+                        if (inheritedPipes) {
                             let closed = 0
                             for (const stream of [child.stdout, child.stderr]) {
                                 stream.once('close', () => {
@@ -4993,9 +5410,11 @@ test('F-06 rsync exposes the same settled background status in stdout and status
                                 })
                             }
                             child.stdout.write('*deleting stale.txt\n>f+++++++++ fixture.txt')
-                            child.exitCode = 0
-                            child.emit('exit', 0, null)
-                        } else if (scenario === 'completed') {
+                            if (interruptedAfterExit) {
+                                child.exitCode = scenario.includes('-failed-') ? 17 : 0
+                                child.emit('exit', child.exitCode, null)
+                            }
+                        } else if (scenario === 'completed' || scenario === 'closed-stdin') {
                             child.stdout.write('>f+++++++++ fixture.txt\n')
                             child.emit('close', 0)
                         }
@@ -5035,12 +5454,13 @@ test('F-06 rsync exposes the same settled background status in stdout and status
                     } else {
                         assert.equal(sessionManager.disconnect(alias), true)
                     }
-                    if (interruptedAfterExit) {
+                    if (inheritedPipes) {
+                        await new Promise((resolve) => setImmediate(resolve))
                         assert.equal(child.stdout.destroyed, true)
                         assert.equal(child.stderr.destroyed, true)
                     }
                 } finally {
-                    if (interruptedAfterExit) {
+                    if (inheritedPipes) {
                         child.stdout.destroy()
                         child.stderr.destroy()
                     }
@@ -5055,8 +5475,8 @@ test('F-06 rsync exposes the same settled background status in stdout and status
             assert.equal(result.operationStatus, transferStatus)
             assert.equal(result.phaseStatus.operation, transferStatus)
             assert.equal(result.transferSuccess, transferStatus === 'completed')
-            assert.equal(result.cancelled, scenario === 'cancelled' ? true : undefined)
-            assert.equal(result.timedOut, scenario === 'timed-out' ? true : undefined)
+            assert.equal(result.cancelled, cancelled && transferStatus === 'unknown' ? true : undefined)
+            assert.equal(result.timedOut, timedOut && transferStatus === 'unknown' ? true : undefined)
             assert.equal(payloads, 1)
             assert.equal(stops, Number(transferStatus === 'unknown' || interruptedAfterExit))
             if (scenario === 'launch-failed') {
@@ -5071,7 +5491,7 @@ test('F-06 rsync exposes the same settled background status in stdout and status
                 assert.equal(result.filesTransferred, 1)
                 assert.equal(result.stats.added, 1)
             }
-            if (interruptedAfterExit) {
+            if (interruptedAfterExit && transferStatus === 'completed') {
                 assert.equal(result.stats.deleted, 1)
                 assert.equal(result.outputTruncated, true)
             }
@@ -5221,6 +5641,7 @@ test(
                 calls.push(args)
             }
             const child = new EventEmitter()
+            child.stdin = new PassThrough()
             child.stdout = new PassThrough()
             child.stderr = new PassThrough()
             child.kill = () => true

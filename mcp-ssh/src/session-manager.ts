@@ -21,7 +21,13 @@ import { HostKeyError, type HostKeyTrust, KnownHosts } from './known-hosts.js'
 import { OpenSshConnection, OpenSshError } from './openssh.js'
 import { OperationManager } from './operation-manager.js'
 import { PtyManager } from './pty-manager.js'
-import { buildRemoteCommand, encodedPowershell, quotePowershell, remotePathStyle } from './remote-platform.js'
+import {
+    buildRemoteCommand,
+    encodedPowershell,
+    powershellCommandBlock,
+    quotePowershell,
+    remotePathStyle,
+} from './remote-platform.js'
 import { sanitizeKeyError, validateKeyFile } from './security.js'
 import { escapeShellArg, expandTilde } from './tools/utils.js'
 import {
@@ -1417,16 +1423,13 @@ export class SessionManager {
                 this.requirePosixPrivilege(alias)
             }
             const execution =
-                session.config.commandShell === 'cmd'
-                    ? `& cmd.exe /D /C ${quotePowershell(command)}`
-                    : `& { ${command} }`
+                session.config.commandShell === 'cmd' ? `& cmd.exe /D /C ${quotePowershell(command)}` : command
             const script = [
                 `$operationMarker = ${quotePowershell(marker)}`,
                 '$created = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks',
                 '[Console]::Error.WriteLine("__MCP_SSH_OPERATION__:{0}:{1}:0:{2}", ' +
                     '$operationMarker, $PID, $created)',
-                execution,
-                'if (-not $?) { exit 1 }',
+                powershellCommandBlock(execution),
             ].join('; ')
             fullCommand = this.buildCommand(encodedPowershell(script), session, options)
         } else if (runAs) {

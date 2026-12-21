@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { exec as execCallback, execFile as execFileCallback } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -87,13 +88,15 @@ function pendingConnect(manager, alias, port) {
 }
 
 test('MH-SSH-03 real ssh2 channel closure retains unknown or known exit metadata', async (t) => {
-    const key = ssh2.utils.generateKeyPairSync('ed25519')
+    const key = /** @type {import('node:crypto').KeyObject} */ (
+        generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey
+    ).export({ type: 'sec1', format: 'pem' })
     for (const code of [undefined, 0, 7]) {
         await t.test(String(code), async (t) => {
             const { manager } = createManager(t)
             const peers = new Set()
             const errors = []
-            const server = new ssh2.Server({ hostKeys: [key.private] }, (peer) => {
+            const server = new ssh2.Server({ hostKeys: [key] }, (peer) => {
                 peers.add(peer)
                 peer.on('close', () => peers.delete(peer))
                 peer.on('error', (error) => errors.push(error))

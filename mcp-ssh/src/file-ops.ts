@@ -25,6 +25,7 @@ import {
     remotePathModule,
     remoteShellPath,
     windowsCaseSemanticsScript,
+    windowsRsyncCommand,
 } from './remote-platform.js'
 import { SessionChangedError, sessionManager } from './session-manager.js'
 import {
@@ -98,7 +99,17 @@ function runLocalProcess(
     connection?: OpenSshConnection,
     onStdout?: (chunk: string, final?: boolean) => void,
     signal?: AbortSignal,
-    { killTree = true, input, onSpawn }: { killTree?: boolean; input?: string; onSpawn?: () => void } = {}
+    {
+        killTree = true,
+        input,
+        onSpawn,
+        windowsJob = false,
+    }: {
+        killTree?: boolean
+        input?: string
+        onSpawn?: () => void
+        windowsJob?: boolean
+    } = {}
 ): Promise<LocalProcessResult> {
     return new Promise((resolve) => {
         let stdout = ''
@@ -110,14 +121,22 @@ function runLocalProcess(
         let cancelled = false
         let sessionChanged = false
         let spawned = false
+        let launcherSpawned = false
+        let startupFailed = false
+        let childExitCode: number | undefined
+        let stderrTail = ''
+        const marker =
+            process.platform === 'win32' && windowsJob ? `mcp-rsync-${randomBytes(16).toString('hex')}` : undefined
+        const launcher = marker ? windowsRsyncCommand(command, true, marker) : undefined
+        let exited = false
         let completedBeforeStop = false
         let processError: Error | undefined
         throwIfAborted(signal)
         let killTimer: NodeJS.Timeout | undefined
         connection?.assertCurrent()
-        const child = spawn(command, args, {
+        const child = spawn(launcher ? 'powershell.exe' : command, launcher ? [...launcher.args, ...args] : args, {
             stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-            env: env ?? process.env,
+            env: launcher ? getWindowsPowerShellEnv(env) : (env ?? process.env),
             windowsHide: true,
             detached: process.platform !== 'win32',
         })
@@ -145,18 +164,27 @@ function runLocalProcess(
                 child.kill(signal)
             }
         }
+        const closeOutput = (): void => {
+            // 子进程退出后，后代仍可能持有输出管道，停止请求需关闭本地读取端
+            stdoutTruncated ||= !child.stdout!.readableEnded
+            child.stdout!.destroy()
+            child.stderr!.destroy()
+        }
+        child.once('exit', () => {
+            exited = true
+            if (killTimer) {
+                closeOutput()
+            }
+        })
         const stop = (): void => {
             if (settled || killTimer) {
                 return
             }
-            completedBeforeStop = child.exitCode === 0
+            completedBeforeStop = (childExitCode ?? child.exitCode) === 0
             kill('SIGTERM')
             if (!settled) {
-                if (completedBeforeStop) {
-                    // A successful exit can precede the closure of inherited output pipes.
-                    stdoutTruncated ||= !child.stdout!.readableEnded
-                    child.stdout!.destroy()
-                    child.stderr!.destroy()
+                if (exited || completedBeforeStop) {
+                    closeOutput()
                 }
                 killTimer = setTimeout(() => kill('SIGKILL'), 5000)
             }
@@ -166,7 +194,7 @@ function runLocalProcess(
                 return
             }
             if (signal?.reason instanceof SessionChangedError) {
-                sessionChanged = child.exitCode !== 0
+                sessionChanged = (childExitCode ?? child.exitCode) !== 0
             } else {
                 timedOut ||= signal?.reason instanceof SftpOperationTimeoutError
                 cancelled ||= !timedOut
@@ -197,22 +225,51 @@ function runLocalProcess(
                 stdout = appendLimitedOutput(stdout, text)
             }
         }
+        const markSpawned = (): void => {
+            if (!spawned) {
+                spawned = true
+                onSpawn?.()
+            }
+        }
+        const stderrDecoder = new StringDecoder('utf8')
+        const controlPattern = marker
+            ? new RegExp(`\x1e${marker}:(started|failed|exit:-?\\d{1,10})\x1f`, 'g')
+            : undefined
+        const consumeStderr = (text: string, final = false): void => {
+            stderrTail += text
+            if (controlPattern) {
+                stderrTail = stderrTail.replace(controlPattern, (_match, state: string) => {
+                    if (state === 'started') {
+                        markSpawned()
+                    } else if (state === 'failed') {
+                        startupFailed = true
+                    } else {
+                        childExitCode = Number(state.slice('exit:'.length))
+                    }
+                    return ''
+                })
+            }
+            const available = Math.max(0, stderrTail.length - (final || !marker ? 0 : marker.length + 20))
+            stderr = appendLimitedOutput(stderr, stderrTail.slice(0, available))
+            stderrTail = stderrTail.slice(available)
+        }
         child.stdout!.on('data', (chunk: Buffer) => consumeStdout(stdoutDecoder.write(chunk)))
-        child.stderr!.on('data', (chunk: Buffer) => {
-            stderr = appendLimitedOutput(stderr, chunk.toString('utf-8'))
-        })
+        child.stderr!.on('data', (chunk: Buffer) => consumeStderr(stderrDecoder.write(chunk)))
         child.on('error', (error) => {
             processError ??= error
         })
         child.once('spawn', () => {
-            spawned = true
-            onSpawn?.()
+            if (launcher) {
+                launcherSpawned = true
+            } else {
+                markSpawned()
+            }
         })
         if (input !== undefined) {
             child.stdin!.on('error', (error) => {
                 processError ??= error
             })
-            child.stdin!.end(input)
+            child.stdin!.end(input || undefined)
         }
         child.on('close', (status) => {
             if (settled) {
@@ -225,8 +282,16 @@ function runLocalProcess(
                 clearTimeout(killTimer)
             }
             consumeStdout(stdoutDecoder.end(), true)
+            consumeStderr(stderrDecoder.end(), true)
+            if (launcherSpawned && !startupFailed) {
+                // 启动器中止且缺少回执时，保留已派发的未知状态
+                markSpawned()
+            }
             resolve({
-                status,
+                status:
+                    childExitCode !== undefined && (completedBeforeStop || timedOut || cancelled || sessionChanged)
+                        ? childExitCode
+                        : status,
                 spawned,
                 stdout,
                 stderr,
@@ -2385,7 +2450,12 @@ export async function checkRsync(
                     : `test -x ${escapeShellArg(executable)} && printf '%s\\n' ${escapeShellArg(executable)}`
                 : shell === 'powershell'
                   ? `(Get-Command -ErrorAction Stop -Name '${executable.replace(/'/g, "''")}').Source`
-                  : `where.exe "${executable.replace(/"/g, '""')}"`
+                  : /[\\/:]/.test(executable)
+                    ? encodedPowershell(
+                          `$file = Get-Item -LiteralPath '${executable.replace(/'/g, "''")}' -ErrorAction Stop; ` +
+                              'if ($file.PSIsContainer) { exit 1 }; $file.FullName'
+                      )
+                    : `where.exe "${executable.replace(/"/g, '""')}"`
         const result = await sessionManager.exec(alias, probeCommand, {
             timeout,
             signal,
@@ -2554,6 +2624,9 @@ async function readSyncDownloadSource(alias: string, remotePath: string, options
 }
 
 function parseWindowsCaseSemantics(output: string, names: string[]): string[] | null {
+    if (output.trim() === 'distinct') {
+        return null
+    }
     const semantics = JSON.parse(output)
     if (
         typeof semantics?.caseSensitive !== 'boolean' ||
@@ -2904,6 +2977,7 @@ async function syncFilesOnSession(
                 rsyncProbe.status === 'error' ||
                 result.fallbackReason === 'local_rsync_preflight_timeout' ||
                 result.fallbackReason === 'rsync_identity_preflight_timeout' ||
+                result.fallbackReason === 'rsync_receiver_identity_timeout' ||
                 result.fallbackReason === 'remote_rsync_command_timeout' ||
                 (result.fallbackReason === 'rsync_connect_timeout' &&
                     (capability.commandShell === 'cmd' || capability.commandShell === 'powershell'))
@@ -3093,6 +3167,98 @@ async function writeRsyncHostPin(
     return process.platform === 'win32' ? config.replaceAll('\\', '/') : config
 }
 
+async function getCygwinReceiverIdentity(
+    directory: string,
+    env: NodeJS.ProcessEnv,
+    deadline: number,
+    signal?: AbortSignal
+): Promise<{ uid: string; executable: string }> {
+    const probe = path.join(directory, 'receiver-owner')
+    const target = path.join(directory, 'receiver-owner-unused')
+    await fs.promises.writeFile(probe, '', { flag: 'wx', mode: 0o600 })
+    try {
+        // 同一 SID 的普通文件让 rsync 返回当前 runtime 的有效 UID
+        const script =
+            windowsAclScript(probe, true) +
+            [
+                "if ($item -isnot [IO.FileInfo] -or $item.Length -ne 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'An empty regular probe file is required' }",
+                "if (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))).DriveFormat -eq 'NFS') { throw 'Receiver UID cannot be derived from NFS file metadata' }",
+                '$acl.SetOwner($identity)',
+                'Set-Acl -LiteralPath $path -AclObject $acl',
+                '$owner = (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value',
+                "if ($owner -cne $identity.Value) { throw 'Probe owner does not match the current Windows user' }",
+                "[Console]::WriteLine('owned')",
+                '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
+                "[Console]::WriteLine((Get-Command -ErrorAction Stop -Name 'rsync.exe').Source)",
+            ].join('\n')
+        const encoded = encodedPowershell(script).split(' ').at(-1)!
+        const identity = await runLocalProcess(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            remainingSftpTimeout(deadline, signal)!,
+            getWindowsPowerShellEnv(env),
+            undefined,
+            undefined,
+            signal,
+            { killTree: false }
+        )
+        remainingSftpTimeout(deadline, signal)
+        if (identity.timedOut) {
+            throw new SftpOperationTimeoutError(0)
+        }
+        const [acl, owner, executable, ...extra] = identity.stdout.trim().split(/\r?\n/)
+        if (
+            identity.error ||
+            identity.status !== 0 ||
+            identity.stdoutTruncated ||
+            acl !== 'usable' ||
+            owner !== 'owned' ||
+            extra.length ||
+            !executable ||
+            !path.isAbsolute(executable)
+        ) {
+            throw new Error('The receiver UID probe owner or local rsync executable could not be verified')
+        }
+        const result = await runLocalProcess(
+            executable,
+            [
+                '--dry-run',
+                '--numeric-ids',
+                '--owner',
+                '--out-format=%U',
+                '--',
+                convertRsyncPath(probe, 'cygwin'),
+                convertRsyncPath(target, 'cygwin'),
+            ],
+            remainingSftpTimeout(deadline, signal)!,
+            env,
+            undefined,
+            undefined,
+            signal,
+            { input: '', windowsJob: true }
+        )
+        remainingSftpTimeout(deadline, signal)
+        if (result.timedOut) {
+            throw new SftpOperationTimeoutError(0)
+        }
+        const uid = /^(0|[1-9][0-9]*)(?:\r?\n)?$/.exec(result.stdout)
+        if (
+            result.error ||
+            result.status !== 0 ||
+            result.stdoutTruncated ||
+            !uid ||
+            uid[0] !== result.stdout ||
+            Number(uid[1]) >= 0xffff_ffff ||
+            fs.existsSync(target)
+        ) {
+            throw new Error('The local rsync receiver UID probe did not return one valid UID')
+        }
+        return { uid: uid[1], executable }
+    } finally {
+        await Promise.all([fs.promises.rm(probe, { force: true }), fs.promises.rm(target, { force: true })])
+    }
+}
+
 async function transferWithRsync(
     alias: string,
     localPath: string,
@@ -3216,13 +3382,20 @@ async function transferWithRsync(
     ) {
         throw new Error('Invalid remote rsync executable')
     }
-    const remoteCommand = executable
-        ? capability.commandShell === 'powershell'
-            ? `& '${executable.replace(/'/g, "''")}'`
-            : capability.commandShell === 'cmd'
-              ? `"${executable}"`
-              : escapeShellArg(executable)
-        : 'rsync'
+    const windowsLauncher =
+        profile === 'msys2' || profile === 'cygwin'
+            ? capability.commandShell === 'cmd' || capability.commandShell === 'powershell'
+            : profile === 'native-win32' && capability.commandShell === 'powershell'
+    // Windows 预检和传输共用显式启动器，保留原始字节流
+    const remoteCommand = windowsLauncher
+        ? windowsRsyncCommand(executable ?? 'rsync', false, undefined, profile === 'native-win32').shellCommand
+        : executable
+          ? capability.commandShell === 'powershell'
+              ? `& '${executable.replace(/'/g, "''")}'`
+              : capability.commandShell === 'cmd'
+                ? `"${executable.startsWith('\\\\') ? executable.replaceAll('\\', '/') : executable}"`
+                : escapeShellArg(executable)
+          : 'rsync'
     assertCurrentRsyncGeneration(alias, generation)
     const connectStartedAt = Date.now()
     const needsRemoteCommandProbe = capability.commandShell === 'cmd' || capability.commandShell === 'powershell'
@@ -3313,6 +3486,38 @@ async function transferWithRsync(
         }
     }
 
+    const normalizeReceiverOwner =
+        process.platform === 'win32' &&
+        profile === 'cygwin' &&
+        direction === 'download' &&
+        options.preserveOwnerGroup === false
+    let localExecutable = 'rsync'
+    if (normalizeReceiverOwner) {
+        try {
+            const identity = await measureSyncPhase(timings, 'capabilityPreflight', () =>
+                getCygwinReceiverIdentity(path.dirname(sshConfig!), childEnv, preflightDeadline, options.signal)
+            )
+            assertCurrentRsyncGeneration(alias, generation)
+            localExecutable = identity.executable
+            args.push('--super', `--chown=${identity.uid}`, '--no-group')
+        } catch (error) {
+            remainingSftpTimeout(options.deadline, options.signal)
+            assertCurrentRsyncGeneration(alias, generation)
+            const fallbackReason =
+                error instanceof SftpOperationTimeoutError || Date.now() >= preflightDeadline
+                    ? 'rsync_receiver_identity_timeout'
+                    : 'rsync_receiver_identity_unavailable'
+            const fallback = await fallbackToSftp(fallbackReason)
+            return {
+                ...fallback,
+                connectDuration,
+                connectStatus: 'completed',
+                fallbackReason,
+                output: `Rsync receiver identity preparation failed: ${error instanceof Error ? error.message : String(error)}\n${fallback.output ?? ''}`.trim(),
+            }
+        }
+    }
+
     const sshCmd = ['ssh', ...sshOptions].map((arg) => quoteRsyncSshArg(arg, profile)).join(' ')
     const rsyncLocalPath =
         options.sourceIsDirectory && direction === 'upload' && !localRsyncPath.endsWith('/')
@@ -3324,7 +3529,7 @@ async function transferWithRsync(
             : remoteRsyncPath
     // remoteSpec 作为单独 argv 元素，不经 shell 解析
     const remoteSpec = `${destination}:${rsyncRemotePath}`
-    if (executable) {
+    if (executable || windowsLauncher) {
         args.push(`--rsync-path=${remoteCommand}`)
     }
     if (connection || (capability.commandShell !== 'posix' && capability.commandShell !== undefined)) {
@@ -3401,12 +3606,27 @@ async function transferWithRsync(
             }
         }
         const result = await measureSyncPhase(timings, 'operation', () =>
-            runLocalProcess('rsync', rsyncArgs, operationTimeout, childEnv, connection, collectStats, options.signal, {
-                onSpawn: options.onDispatch,
-            })
+            runLocalProcess(
+                localExecutable,
+                rsyncArgs,
+                operationTimeout,
+                childEnv,
+                connection,
+                collectStats,
+                options.signal,
+                {
+                    // Cygwin rsync needs a valid stdin handle when started asynchronously.
+                    input: '',
+                    onSpawn: options.onDispatch,
+                    windowsJob: profile === 'msys2' || profile === 'cygwin',
+                }
+            )
         )
         if (!result.spawned) {
-            const reason = result.error?.message ?? (result.timedOut ? 'startup timed out' : 'process did not start')
+            const reason =
+                result.error?.message ||
+                result.stderr.trim() ||
+                (result.timedOut ? 'startup timed out' : 'process did not start')
             return {
                 success: false,
                 method: 'rsync',

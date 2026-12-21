@@ -298,9 +298,9 @@ SFTP 上传失败时，脚本不会执行，回执包含 `failureStage`、服务
 
 连接 Windows 主机时设置 `remotePlatform="windows"`；默认值始终是 `posix`，与客户端操作系统无关；Windows 默认使用
 `commandShell="powershell"` 和 `remotePathStyle="win32"`；远端 SFTP 若使用 `/C:/...`，设置
-`remotePathStyle="sftp-posix"`；还可选择 `commandShell="cmd"`，`cwd` 和 `env`
-与完整命令放在同一个 shell 命令组中，cmd 注入值含无法安全处理的展开字符时会拒绝；`ssh_quick_exec` 同样支持
-`remotePlatform`、`commandShell` 和 `agent`；Windows 的 `runAs`、`ssh_exec_as_user` 和 `ssh_exec_sudo` 在发送命令前返回
+`remotePathStyle="sftp-posix"`；还可选择 `commandShell="cmd"`，在所选 shell 中设置 `cwd` 和 `env` 后执行完整命令
+cmd 保留普通文本中的右括号、显式命令分组和退出码；未配置 `cwd` 或连接／请求级环境值时仅需 `cmd.exe`，配置这些值时使用 Windows PowerShell 设置后调用 cmd
+`ssh_quick_exec` 同样支持 `remotePlatform`、`commandShell` 和 `agent`；Windows 的 `runAs`、`ssh_exec_as_user` 和 `ssh_exec_sudo` 在发送命令前返回
 `unsupported_remote_platform`
 
 ```text
@@ -334,9 +334,9 @@ ssh_read_file(
 
 脚本准备、ACL 校验和目录名称检查支持 Windows OpenSSH 默认的 `cmd` shell，这些检查需要远端 PowerShell，较长的名称列表不经过命令行传递；若 Windows PowerShell 无法在临时目录编译名称检查程序，传输在预检阶段停止
 
-Windows tracked operation 返回 PID 与创建时间；取消时检查进程命令行中的随机 marker 和创建时间，匹配后才执行
-`taskkill /T /F`；`cancellationStatus` 分别返回 `requested`、`unknown` 或 `unsupported`，关闭 SSH
-channel 不代表取消成功；DACL 和进程行为仍需原生 Windows 环境验收
+PowerShell 命令和后台任务保留最后一个外部命令的退出码
+Windows 后台任务返回 PID 与创建时间；取消时检查进程命令行中的随机标记和创建时间，匹配后才执行 `taskkill /T /F`
+身份检查失败时，`cancellationStatus` 返回 `unknown` 或 `unsupported`，任务结束后按实际执行结果报告状态；仅 SSH 通道关闭时，取消结果仍待核实
 
 `ssh_read_file.lineRange` 通过 SFTP 扫描，支持 CRLF、UTF-8、UTF-16LE/BE 和 GBK；`encoding="auto"` 从文件开头识别 UTF-16 BOM，无 UTF-16 BOM 时使用 UTF-8；读取没有 BOM 的 UTF-16 文件时须指定编码
 `binary=true` 将原始字节以 base64 返回在 `content` 和 `content_base64` 中；偏移按远端文件的字节计数；GBK 文件使用 `lineRange` 或 `binary=true`
@@ -349,14 +349,24 @@ channel 不代表取消成功；DACL 和进程行为仍需原生 Windows 环境�
 `rsyncProfile`（`posix`、`native-win32`、`msys2`、`cygwin`）和远端
 `rsyncExecutable`；本机或远端为 Windows 时须显式设置 profile 才探测 rsync；预检失败时改用 SFTP 并返回
 `selectedTransport` 与 `decisionReason`；rsync 传输开始后失败时远端状态标为未知，不自动重新传输
+`rsyncExecutable` 支持含空格或 Unicode 的盘符、UNC 和相对路径；`commandShell="cmd"` 对显式路径通过 Windows PowerShell 按字面检查，裸命令名保留 cmd 的 PATH 查找，传输预检仍会在启动 rsync 前验证程序可执行
+Windows 上的 MSYS2／Cygwin 传输通过 Windows PowerShell 5.1 启动 rsync，保留盘符、相对和 UNC 程序路径、参数边界、二进制输出及程序退出码；设置 `rsyncProfile="native-win32"` 和 `commandShell="powershell"` 后，即使 SSH 服务器默认使用 cmd，rsync 也在选定的 PowerShell 中执行，默认 `rsync` 和显式裸程序名按 PowerShell 的 PATH 查找；原生 SSH 预检在传输前验证相同的启动命令，传输全程支持取消并遵守请求的操作期限
+Windows 客户端停止 MSYS2／Cygwin 传输时，也会结束本次本地 rsync 和 SSH 后代进程；停止前已观察到 rsync 成功退出的请求保留 completed，启动准备失败时明确报告未派发，传输结果未确认时保持 unknown
+
+使用 nuket/rsync-windows 3.5.0-gdeeda96f 时，远端 rsync 使用盘符路径，该成品的 server 模式无法打开远端 UNC 源或目标，本机 UNC 路径仍可使用
+远端 UNC 单文件使用 SFTP 工具 `ssh_upload` 或 `ssh_download`；目录同步使用未配置 `rsyncProfile` 的 Windows 连接，让 `ssh_sync` 在传输前选择 SFTP
 
 Windows 目录上传会在两种传输开始前，按 `exclude` 和 `followSymlinks` 筛选后的源名称检查候选碰撞；名称比较使用 Windows
-ordinal 大小写规则，并查询已存在目标父目录的大小写敏感标志；确认碰撞返回
+ordinal 大小写规则；忽略大小写后名称互异时，UNC 共享无须查询目录标志即可上传；名称存在潜在碰撞时，继续查询已存在目标父目录的大小写敏感标志，确认碰撞返回
 `windows_filename_collision`，父目录不存在、shell 不可用、查询超时或响应不完整则返回
 `case_semantics_unverified`，此时没有上传或创建目录，dry-run 也不写入；已存在且启用大小写敏感的目录允许保留仅大小写不同的名称，不从祖先目录推断新目录的规则；没有候选时不增加
 PowerShell 或
 exec 要求，普通 SFTP-only 上传继续可用，POSIX 上传保留其名称语义
-下载到本地 Windows 目录时，名称检查收到取消后停止，不写入正在检查的目录；当普通文件的目标被非普通文件占用时，目录预览与实际下载均返回失败
+
+通过 SFTP 将目录下载到 Windows 时，`ssh_sync` 按 Windows 原生规则比较待下载名称和本地已有名称
+忽略大小写后各名称仍能区分时，即使 UNC 共享不支持查询目录的大小写标志，也能下载
+若两个名称仅大小写不同且无法核实目录标志，工具在写入该目录前返回 `case_semantics_unverified`；名称检查收到取消请求时也会在写入前停止
+当普通文件的目标被非普通文件占用时，目录预览与实际下载均返回失败
 
 ## 使用示例
 
@@ -841,7 +851,10 @@ MiB、总哈希字节 1 GiB，可通过 `verify.maxEntries`、`verify.maxFileByt
 文件和目录逐项校验均可使用 `verify.owner` 和 `verify.mode`
 校验不会自动执行 chown/chmod，SFTP 新目录使用目标端默认权限，新下载文件使用
 `0600`，覆盖既有本地普通文件保留其 rwx；请求 mode 校验后，权限不同会令已完成的传输返回校验失败
-rsync 默认在接收方有权限时保留源属主和属组，设置 `preserveOwnerGroup=false` 后使用目标端的归属规则，不指定目标属主，`verify.owner` 仍比较源和目标的属主
+rsync 默认在接收方有权限时保留源属主和属组，设置 `preserveOwnerGroup=false` 后使用目标端的归属规则
+Windows 客户端的 Cygwin 下载将目标属主设为本机执行账户，属组沿用目标端规则，目录和内容未变化的文件也适用
+工具在共用预检期限内，使用同一本机 rsync 程序取得执行账户的 UID；身份检查失败或超时后在当前会话改用 SFTP 时，分别报告 `rsync_receiver_identity_unavailable` 或 `rsync_receiver_identity_timeout`
+`verify.owner` 仍比较源和目标的属主
 
 对于具有已校验 key path 或可用 SSH agent 的 ssh2 直连，rsync 使用该连接已验证的远端地址和主机密钥，OpenSSH 使用本次专用配置，跳过本机 SSH 配置
 无法确认同一端点时，在当前会话使用 SFTP，并报告 `rsync_session_identity_unavailable`；password、inline key 和 jump host 使用 SFTP，OpenSSH master 会话复用原连接，不改用 SFTP

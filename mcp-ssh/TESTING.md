@@ -1,6 +1,6 @@
 # mcp-ssh 回归测试用例
 
-每次发版前，agent 在 CC 会话内按章节顺序执行所有必跑用例，只有全部 PASS 或已登记为 KNOWN-LIMIT 才能发版
+每次发版前，agent 按本文件的执行层级完成自动回归、公开 MCP 调用与适用原生用例，逐项记录 PASS、条件 SKIP、KNOWN-LIMIT 或未完成状态；必验项目完成后，再按仓库发布流程准备候选
 
 本文件只维护可复用的测试指导、用例定义、验收标准和长期限制，不记录单次执行结果、日期化回归记录或发版日志
 
@@ -11,6 +11,7 @@
 - 有可写测试目录（远端 /tmp，本地 /tmp/mcp-ssh-test/）
 - 使用系统 OpenSSH／rsync 的用例，将整个 MCP 进程置于自有隔离容器，或为每次系统 `ssh` 调用显式指定私有 `-F` 配置、`UserKnownHostsFile` 和 `GlobalKnownHostsFile`，所有配置与信任记录指向本次自有目录
 - POSIX OpenSSH 按登录账户的 passwd home 解析默认用户配置与 `~` 路径，测试同时隔离这些路径，私有 HOME／USERPROFILE 继续用于 MCP 自身状态
+- 本文的 HOME、`~/.ssh/config`、临时路径和账户均指本次隔离环境；构建副本的 `dist` 为本次独占目录，依赖与构建输出按对应平台要求隔离
 
 **记号约定**：
 
@@ -37,6 +38,139 @@ runner 在导入 singleton 前设置私有 HOME/USERPROFILE 与 `SSH_MCP_TEST_HO
 验证正在使用的构建时，将模块源码和测试复制到自有目录，链接既有依赖，在副本构建和执行测试，保留实际源码路径与命令结果 Linux
 OpenSSH 夹具只建立本次测试自己的 loopback sshd 和 master，退出时关闭自身进程；较长 TMPDIR 可通过
 `SSH_MCP_TEST_SOCKET_DIR` 指定本次测试的短 socket 目录，保持该目录位于获准范围
+
+### 执行层级与结果依据
+
+| 层级           | 执行范围                                                                                         | 完成依据                                                                                             |
+| -------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| 每次发版必验   | 共用入口的 Linux 常规、最低工具链和 Windows 原生组合；本文件未声明条件的公开用例                 | 实际候选身份、命令、自动报告及公开响应；同一输入、参数、工具链和环境的有效结果可复用                 |
+| 满足前提时验收 | 两个真实 UID、Windows agent、NTFS、各 rsync runtime／UNC、大小写敏感目录及其他标有前置条件的子项 | 先在自有环境取得前提，再执行对应原生链路；前提确实缺失时，记录具体子项和缺少的条件，其余子项继续执行 |
+| 故障调查       | 原生命令对照、供应者源码调查、旧构建反向对照、继承管道与自然 PID／CIM 条件调查                   | 仅在对应失败、变更或证据缺项时执行，保留原失败及后继结果；历史调查批次不作为每次发版的重复步骤       |
+
+自动入口中的 mock、真实协议 peer、原生进程和公开 stdio 结果分别记录，Windows 分支模拟与真实 NTFS／PowerShell 的结果分别判断
+每个原生项目至少保存：候选源码与 `dist/index.js` 身份、`initialize` 返回的 name/version、`tools/list` schema、实际 Node／SSH／rsync 路径与版本、调用参数、响应、独立文件／进程观察及清理结果
+执行结果写入仓外结果目录，原 FAIL、未派发、观察缺项与后续完成结果分别保留
+
+在已准备的独立仓库副本根目录，按共用入口执行同一候选；`linux-minimum` 使用另一份源码、HOME、依赖和结果目录
+
+```bash
+SHA=$(git rev-parse HEAD)
+RESULT_DIR=$(mktemp -d)
+npm run validate -- --profile linux-current --expected-commit "$SHA" \
+  --allow-dirty --phase setup --output "$RESULT_DIR/setup.json"
+# 在已准备且关闭外部网络的环境执行 verify
+CARGO_NET_OFFLINE=true npm run validate -- --profile linux-current --expected-commit "$SHA" \
+  --allow-dirty --phase verify --output "$RESULT_DIR/verify.json"
+```
+
+已提交的 clean 候选省略 `--allow-dirty`，工具版本读取 `.github/validation.json`；verify 报告要求 `complete=true`、`status="passed"`，每个必需步骤的实际状态继续逐项核对，setup 报告单独保留
+`npm test` 已包含本模块全部注册测试；定向命令用于检查受影响行为，不替代应执行的完整组合
+
+### 公开 MCP 独立客户端
+
+原生验收使用独立 stdio MCP，入口为候选副本的 `mcp-ssh/dist/index.js`，日用 MCP 保持原状态
+需要脚本驱动时，将以下内容保存到自有可读驱动目录的 `mcp-call.mjs`，沿用仓内 `test/openssh.test.mjs` 的 SDK Client 与 StdioClientTransport，不安装额外框架
+第一个参数是候选模块绝对路径，后面是 MCP 启动命令及参数；stdin 每行是一条 `{ "name": "ssh_exec", "arguments": {...} }`，响应保留 MCP 原始 content，EOF 关闭本次客户端
+
+```javascript
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+const [moduleRoot, command, ...args] = process.argv.slice(2)
+const require = createRequire(path.join(moduleRoot, 'package.json'))
+const { Client } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/client')))
+const { StdioClientTransport } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/client/stdio.js')))
+const client = new Client({ name: 'ssh-native-acceptance', version: '1' })
+const transport = new StdioClientTransport({ command, args, env: process.env, stderr: 'pipe' })
+transport.stderr.on('data', bytes => process.stderr.write(bytes))
+try {
+    await client.connect(transport)
+    console.log(JSON.stringify({ pid: transport.pid, node: process.execPath, nodeVersion: process.version,
+        initialize: client.getServerVersion(), tools: await client.listTools() }))
+    for await (const line of createInterface({ input: process.stdin })) {
+        if (!line.trim()) continue
+        const request = JSON.parse(line)
+        const response = await client.callTool(request, undefined, { timeout: 120000 })
+        console.log(JSON.stringify({ name: request.name, response }))
+    }
+} finally {
+    await client.close()
+}
+```
+
+先设置私有 HOME／USERPROFILE 和测试路径策略，再启动客户端；保持 stdin 打开，以便复用会话并查询 operation
+工具名和参数取当次 `tools/list`，下文 `ssh_connect(...)` 等记法转换为相应的 name／arguments
+`ssh_sync(background=true)` 的最终业务 JSON 位于 `ssh_operation_read` 返回的 stdout 中，外层查询成功和内层传输成功分别判断
+
+### Linux 两账户原生准备
+
+对应 `connect-02`、`exec-script-01`、`operation-lifecycle-01`、`openssh-reuse-only-01` 和 `openssh-lifecycle-01`
+使用自有离线容器，包含已准备的源码／构建、Node、OpenSSH client/server、rsync、strace、setpriv 与账户管理工具；容器的 passwd、root HOME 和两个测试 HOME 均与宿主隔离，网络仅保留 loopback
+共用镜像的依赖准备见 `.github/scripts/Dockerfile.validation`，镜像工具版本仍按当前 profile 选择
+
+以下命令只在该容器内的准备账户执行，两个名称和 UID 须尚未占用；`MODULE` 为候选模块副本，`DRIVER` 为上面的可读驱动文件，均须能由两个测试 UID 读取
+
+```bash
+set -euo pipefail
+umask 077
+T=$(mktemp -d /tmp/mcp-ssh-native.XXXXXX)
+PORT=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')
+for item in mcpa:2101 mcpb:2102; do
+  u=${item%:*}; uid=${item#*:}
+  if getent passwd "$u" >/dev/null || getent passwd "$uid" >/dev/null; then
+    printf '%s\n' 'Fixture account or UID already exists' >&2
+    exit 1
+  fi
+  useradd --uid "$uid" --create-home --home-dir "/home/$u" --shell /bin/bash "$u"
+  passwd --delete "$u"
+  chmod 700 "/home/$u"
+  install -d -m 700 -o "$u" -g "$u" "/home/$u/.ssh" "/home/$u/scripts"
+  setpriv --reuid="$uid" --regid="$uid" --clear-groups \
+    ssh-keygen -q -t ed25519 -N '' -f "/home/$u/.ssh/identity"
+  install -m 600 -o "$u" -g "$u" "/home/$u/.ssh/identity.pub" "/home/$u/.ssh/authorized_keys"
+done
+ssh-keygen -q -t ed25519 -N '' -f "$T/host-key"
+install -d -m 755 /run/sshd
+printf '%s\n' "Port $PORT" 'ListenAddress 127.0.0.1' "HostKey $T/host-key" \
+  "PidFile $T/sshd.pid" 'AuthorizedKeysFile .ssh/authorized_keys' 'AllowUsers mcpa mcpb' \
+  'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitEmptyPasswords no' \
+  'UsePAM no' 'StrictModes yes' 'LogLevel VERBOSE' 'Subsystem sftp internal-sftp' > "$T/sshd_config"
+/usr/sbin/sshd -t -f "$T/sshd_config"
+/usr/sbin/sshd -D -e -f "$T/sshd_config" > "$T/sshd.log" 2>&1 &
+SSHD_PID=$!
+read -r key_type key_blob ignored < "$T/host-key.pub"
+for u in mcpa mcpb; do
+  printf '[127.0.0.1]:%s %s %s\n' "$PORT" "$key_type" "$key_blob" > "/home/$u/.ssh/known_hosts"
+  chown "$u:$u" "/home/$u/.ssh/known_hosts"
+  chmod 600 "/home/$u/.ssh/known_hosts"
+done
+```
+
+等待该 PID 仍存活且日志出现 `Server listening` 后，再建立客户端
+分别以 UID 2101 和 2102 启动两个长期存活的客户端；下例为 A，B 同时替换 UID、HOME 和用户名
+
+```bash
+setpriv --reuid=2101 --regid=2101 --clear-groups env -i \
+  PATH="$PATH" HOME=/home/mcpa USERPROFILE=/home/mcpa USER=mcpa LOGNAME=mcpa LC_ALL=C.UTF-8 \
+  node "$DRIVER" "$MODULE" node "$MODULE/dist/index.js"
+```
+
+从 `/proc/<MCP-pid>/status` 核对实际 Node 的 real/effective/saved/fs UID 均为所属 UID，passwd home 与 MCP 的 HOME 同时核对
+需要 `strace` 的主连接拒绝子项时，在 MCP 启动命令前加入 `strace -f -qq -e trace=connect,unlink,unlinkat -o <本账户trace>`，输出与私有 HOME 同属该 UID
+
+### Linux 两账户调用与断言
+
+1. A、B 各自调用 `ssh_connect(host="127.0.0.1", port=<PORT>, user=<本账户>, keyPath="/home/<本账户>/.ssh/identity", agent="none", alias=<本账户>)`，再执行 `ssh_exec(command='id -u; id -un; printf "%s\\n" "$HOME" "$SSH_CONNECTION"', loadProfile=false)`；UID、用户名、HOME 和两端 loopback／端口与实际账户一致，sshd 日志出现各自的 `Accepted publickey`
+2. 等 A 的 `/home/mcpa/.ssh-mcp-pro/sessions.json` 实际含当前 alias 后，记录目录 0700、文件 0600、UID、inode、摘要；以 B 的 Node 直接 read／unlink 应返回 EACCES，以 B UID 配置 A 的 HOME／USERPROFILE 启动第三个 MCP 应在初始化失败且无新增认证；A 的原字节、inode、mode 和后继 exec 保持
+3. 各自调用 `ssh_exec_script(remoteTempDir="/home/<本账户>/scripts", script='id -u; printf "%s\\n" "$0"; stat -c "%u:%a" "$0"')`，省略和显式 `keepScript=true` 分别执行；默认文件删除且响应省略 remotePath，保留分支返回实际路径，执行 UID／owner 为本账户、mode 为 0700
+4. B 对 A 保留的脚本依次调用 `ssh_read_file`、`ssh_write_file` 和 `ssh_exec(command="rm -- <A脚本>")`，再把 A 的私有 scripts 目录作为 B 的 remoteTempDir；全部拒绝，后者为 `failureStage="remote_prepare"`、`actionExecuted=false`，目录项及 A 文件的摘要、UID、mode、inode 保持；B 用自己的 key 登录 A、读取 A 的 keyPath 也分别拒绝，B 后继 exec 继续成功
+5. B 以普通非 root 登录调用 `ssh_exec_script(runAs="mcpa", remoteTempDir="/home/mcpb/scripts", script="<向自有marker写入的脚本>")`；chown／权限失败后 `actionExecuted=false`，marker 不存在，本次空临时文件清理，B 原目录项保持
+6. 跨 runAs 成功分支单独准备：在容器内生成专用合成 key，仅加入该容器 root 的 authorized_keys；私有 sshd 配置追加 root 到 AllowUsers，设置 `PermitRootLogin prohibit-password`，重启本次 sshd 并重新确认监听；本地 MCP 仍以 A UID 启动，远端专用 root 登录分别设置连接级 runAs=A、参数 runAs=B，暂存目录使用容器内 root 所有的 0755 目录；重复默认删除与显式保留，实际执行及脚本 owner 为目标非 root UID、mode 为 0700；root 身份通过 `useLoginUser=true` 单独确认
+7. A 启动 `ssh_operation_start(command="printf RUNNING; sleep 60; <写入自有marker>")`，等待 status 为 running、markerVerified=true 且已有实际输出；B 使用 A 的 operationId 取消，返回 `operation_not_tracked`、remoteProcessKnown=false，A 仍 running；A 自己取消后为 cancelled，后继 marker 不存在
+8. 为各账户的 `.ssh/config` 写入自己的 Host native、IdentityFile、`IdentityAgent none`、端口、私有 UserKnownHostsFile、私有空 GlobalKnownHostsFile、`StrictHostKeyChecking yes`、ControlPath；A 的 socket 放在容器内新建的 1777 sticky 目录，B 的放在自己的 `.ssh`，以所属 UID 执行 `ssh -F <config> -M -N -S <socket> native`，再以同 UID 执行 `ssh -F <config> -S <socket> -O check native` 确认 master 与 socket owner
+9. 两个 MCP 各自用 `ssh_connect(backend="openssh", configHost="native", alias=<自有master别名>)`，检查 masterReused 与远端 UID；B 用 A 的 controlPath 请求 foreign-master，返回 `invalid_control_socket`，B 无法 exec 该 alias、断开 A alias 或删除 A socket；strace 中该次无新增 AF_INET／AF_INET6 connect，sshd 无新增成功认证，两个自有 master 后继 exec 正常
+10. 两个 MCP 断开所属 alias、关闭 stdio 后，以各自 UID 再执行 `-O check`，自有 master 仍存活；随后由 fixture 对各自明确的 config／socket 执行 `-O exit`，停止本次 sshd；核对两个 UID 无剩余进程、端口可重新 bind、known_hosts 摘要及保留脚本未变化，再清理本次容器和合成密钥
 
 ### SSH-01 主机身份
 
@@ -901,12 +1035,15 @@ unit 原样返回；metadata 不发起额外远端读取
 
 ### file-sftp-timeout-01
 
-**步骤**：故障注入 SFTP 的 stat、readdir、read stream、write stream 或 rename callback 不返回，对任一文件工具传入短
-`timeout`
+**步骤**：传入短 `timeout`，分别在只读查询、上传前预检、写入和原子改名阶段确认请求已发出，再延迟对应的 SFTP 应答至超时
 
-**预期**：在指定时间后于响应顶层返回 `operationStatus="unknown"` 和
-`retryable=true`，包含上传前 stat 预检；预检失败保留 `diagnostics.remoteProbe` 的超时信息，迟到 callback 不得发布
-success，重试前检查实际远端或本地状态
+**预期**：按实际阶段检查响应顶层字段
+
+- `ssh_file_info` 的 stat、`ssh_list_dir` 的 readdir 或 `ssh_read_file` 的读取超时：`operationStatus="unknown"`、`retryable=true`
+- `ssh_upload` 在上传前等待 stat 超时：尚未开始写入，`operationStatus="failed"`、`failureStage="preflight"`、`acknowledgedBytes=0`、`retryable=true`；`diagnostics.remoteProbe.operationStatus="unknown"`，保留探测超时信息
+- 上传或写入已派发 OPEN、WRITE、CLOSE，或原子上传已派发 rename，未收到应答：`operationStatus="unknown"`、`retryable=false`，保留失败阶段和已确认字节数；rename 结果未知时 `targetReplaced=null`
+
+超时后再返回应答，确认迟到的回调不会把失败改为成功；重试前检查实际远端或本地状态
 
 ### file-read-limit-01
 
@@ -1055,12 +1192,14 @@ ssh_upload(
 
 ### upload-atomic-rename-01
 
-**步骤**：分别对已存在目标和不存在目标执行 `atomic=true` 上传；故障注入 rename
-API 同步抛错，以及 rename 请求发出后 callback 返回错误
+**步骤**：分别对已有目标和不存在的目标执行 `atomic=true` 上传，校验通过后模拟 rename API 同步抛错、服务端明确拒绝、改名已完成但回执丢失，以及超时后才返回成功；记录改名和删除请求，检查目标及临时路径的实际内容
 
-**预期**：已有目标使用 OpenSSH `posix-rename@openssh.com` 扩展，不存在目标使用标准 SFTP rename；同步抛错返回
-`operationStatus="failed"`、`targetReplaced=false`、`targetReplacementStatus="not_replaced"`，原目标不变；callback 错误返回
-`operationStatus="unknown"`、`targetReplaced=null`、`targetReplacementStatus="unknown"`，调用方需要检查目标后再重试；两种失败都尝试清理临时文件
+**预期**：已有目标使用 OpenSSH `posix-rename@openssh.com` 扩展，不存在的目标使用标准 SFTP rename
+
+以下失败均返回 `transferSuccess=true`、`failureStage="rename"`、`retryable=false`，已确认字节数等于上传文件大小
+
+- 请求未发出或服务端明确拒绝：`operationStatus="failed"`、`targetReplaced=false`、`targetReplacementStatus="not_replaced"`，目标保持原状，工具尝试删除本次上传的临时文件
+- 请求已发出，回执丢失或超时：`operationStatus="unknown"`、`targetReplaced=null`、`targetReplacementStatus="unknown"`，工具跳过删除并返回 `cleanupWarning`；迟到的成功回调不改变已返回的结果，重试前检查目标和临时路径
 
 ### download-01
 
@@ -1156,7 +1295,12 @@ SFTP 上传、下载和本地／远端／OpenSSH manifest 使用相同的目录�
 
 验收：目录上传、download 或 dryRun 请求使用 `verifyOwner`／`verifyMode` 时，在任何传输和远端探测前返回 `UNSUPPORTED_SYNC_VERIFICATION`、
 `transferSuccess=false`
-单文件 upload 继续执行所请求校验，目录使用 `verify.owner`／`verify.mode`；源读取或路径策略错误保留原错误与结构化 details，零传输
+单文件 upload 继续执行所请求校验，目录使用 `verify.owner`／`verify.mode`
+
+源读取失败或路径策略拒绝时，`error` 保留原错误信息，`diagnostics.localBefore` 提供本地源路径的检查结果，工具在远端探测和传输前停止
+
+- 源文件不存在：`diagnostics.localBefore.exists=false`
+- 源文件存在但不在允许的目录内：`diagnostics.localBefore.allowList` 中 `configured=true`、`matched=false`
 
 ### sync-follow-symlink-allowlist-01
 
@@ -1305,6 +1449,319 @@ Host evil
 `npm test`，覆盖公开工具注册、SessionManager、SFTP 和 shell 构造；Windows 原生验收必须在隔离的 Windows runner 或 Windows
 OpenSSH 测试端执行；Linux 上通过模拟分支不能标为原生 PASS
 
+### Windows 原生准备与注册入口
+
+1. 使用独立 Windows 源码、物理依赖副本、构建和结果目录，记录实际入口摘要及 initialize 版本；预先记录测试账户 SID、sshd／ssh-agent 服务状态、OpenSSH DefaultShell、机器 PATH、系统 sshd_config 摘要和原有 agent 注册表项
+2. 从 PowerShell 7 启动 Git Bash，再进入 Node；Node 派发 Windows PowerShell 5.1 权限／进程控制检查，公开原生驱动也从该 Node 派发的 Windows PowerShell 5.1 启动；逐层记录 PID、ParentProcessId、程序路径和版本，保留继承的 `PSModulePath`，生产检查由 `getWindowsPowerShellEnv` 处理模块隔离
+3. 在当前测试子进程设置私有 HOME、USERPROFILE、APPDATA、LOCALAPPDATA、TEMP、TMP 和 TMPDIR，创建相应目录；清除继承的 SSH_AUTH_SOCK、SSH_AGENT_PID、SSH_ASKPASS、模板和路径策略，再设置本次需要的值；经过 Git Bash 时使用 `MSYS2_ENV_CONV_EXCL=PSModulePath` 保留原父环境值，Windows 原生子进程环境移除本次 Git Bash 继承的 `*_POSIX_FD_STATE`，其他系统环境保留
+4. 使用自有 loopback sshd、合成 host key、合成授权 key、独立端口和配置，核对 `sshd -t -f <私有配置>`，以 `sshd.exe -D -e -f <私有配置>` 启动并记录 PID／创建时间；系统 sshd 与其默认 cmd 保持原配置
+5. 按共用入口执行 windows-native 的 setup，再 verify；需要定向检查 S2／S3／S7／S8 时，在已构建的模块副本及上述私有环境执行下面的连续测试，确保后继 S3 也参与同一阶段
+
+```powershell
+# 当前目录为独立仓库副本，Node、Git Bash 路径来自本次工具链记录
+$sha = (git rev-parse HEAD).Trim()
+$env:MSYS2_ENV_CONV_EXCL = 'PSModulePath'
+& $GitBash --noprofile --norc -c 'exec "$@"' validation $Node.Replace('\', '/') `
+  .github/scripts/validate.mjs --profile windows-native --expected-commit $sha `
+  --allow-dirty --phase setup --output $SetupJson
+if ($LASTEXITCODE -ne 0) { throw 'Windows setup failed' }
+& $GitBash --noprofile --norc -c 'exec "$@"' validation $Node.Replace('\', '/') `
+  .github/scripts/validate.mjs --profile windows-native --expected-commit $sha `
+  --allow-dirty --phase verify --output $VerifyJson
+if ($LASTEXITCODE -ne 0) { throw 'Windows verify failed' }
+# 定向复验在模块目录执行，复用相同构建和私有 HOME
+Push-Location mcp-ssh
+try {
+    & $Node --test '--test-name-pattern=S2|S3|S7|S8' test/windows-compatibility.test.mjs
+    if ($LASTEXITCODE -ne 0) { throw 'Windows continuous compatibility stage failed' }
+} finally {
+    Pop-Location
+}
+```
+
+`$SetupJson`、`$VerifyJson` 为仓外绝对路径
+原生 S8 的 `remote cmd`、`local Job Object`、`PowerShell PATH` 三个子项均须实际执行，核对复杂 argv、131072 字节 stdin／stdout、stderr marker、exit 17 和明确未启动；POSIX executable fixture 在 Windows 的条件 SKIP 单独保留
+
+公开调用也保留完整父链：将以下两段分别保存为自有驱动目录中的 `windows-parent.mjs`、`start-public.ps1`，复用上文 `mcp-call.mjs`
+
+```javascript
+import { spawnSync } from 'node:child_process'
+import path from 'node:path'
+const env = { ...process.env }
+for (const name of Object.keys(env)) {
+    if (name.endsWith('_POSIX_FD_STATE')) delete env[name]
+}
+const powershell = path.join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive',
+    '-File', ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
+if (result.error) throw result.error
+process.exitCode = result.status ?? 1
+```
+
+```powershell
+if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Expected Windows PowerShell 5.1 parent' }
+& $env:MCP_NODE $env:MCP_DRIVER $env:MCP_MODULE $env:MCP_NODE @args (Join-Path $env:MCP_MODULE 'dist/index.js')
+exit $LASTEXITCODE
+```
+
+在已设置私有环境的 PowerShell 7 中，将 `MCP_NODE`、`MCP_DRIVER`、`MCP_MODULE` 分别设为本次 Node、mcp-call.mjs 和候选模块绝对路径，然后执行
+
+```powershell
+& $GitBash --noprofile --norc -c 'exec "$@"' validation $Node.Replace('\', '/') `
+  (Join-Path $DriverRoot 'windows-parent.mjs') (Join-Path $DriverRoot 'start-public.ps1')
+```
+
+stdin 继续接受逐行公开调用；需要 SFTP／spawn 观察时，设置下文观察器的三个测试环境变量，并用所选 Node 将观察器绝对路径转换为 file URL，作为 `--import` 的单个参数传入，原候选入口保持
+
+```powershell
+$ObserverUrl = & $Node --input-type=module -e 'import { pathToFileURL } from "node:url"; console.log(pathToFileURL(process.argv[1]).href)' (Join-Path $DriverRoot 'observer.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Observer file URL conversion failed' }
+$ObserverUrl = $ObserverUrl.Trim()
+& $GitBash --noprofile --norc -c 'exec "$@"' validation $Node.Replace('\', '/') `
+  (Join-Path $DriverRoot 'windows-parent.mjs') (Join-Path $DriverRoot 'start-public.ps1') `
+  --import $ObserverUrl
+```
+
+准备 worker 的权限拒绝子项使用下述受限 token 启动自己的父链，普通矩阵沿原身份执行
+
+私有 Windows sshd 配置至少包含以下项目，替换端口、测试账户和文件路径，均位于本次 fixture；路径中的反斜杠在 sshd 配置中改为正斜杠
+
+```text
+AddressFamily inet
+ListenAddress 127.0.0.1
+Port <private-port>
+HostKey <fixture>/host_ed25519
+PidFile <fixture>/sshd.pid
+AuthorizedKeysFile <fixture>/authorized_keys
+AllowUsers <test-user>
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+LogLevel VERBOSE
+Subsystem sftp internal-sftp
+SetEnv "TEMP=<fixture>/remote-temp" "TMP=<fixture>/remote-temp"
+```
+
+`known_hosts` 由该 host key 的公钥生成 `[127.0.0.1]:<port> <type> <base64>`，写入本次 HOME 的 `.ssh` 并设置私有 DACL
+对 fixture 根、密钥、known_hosts 和私有目录，owner 为测试账户 SID，关闭继承，只允许该 SID、SYSTEM、Administrators；ACL 拒绝子项仅对其自有子目录增加下文指定规则
+私有 keyPath 位于本次允许根，`ssh_connect` 显式设置 host、port、user、remotePlatform=windows、remotePathStyle=win32 和 commandShell；`commandShell="cmd"` 与 `"powershell"` 使用不同 alias
+
+### Windows agent 的实际认证链路
+
+对应 `win-connect-shell-01`，每种 agent 均执行完整链路：独立 provider 就绪 → 公开 `ssh_connect(agent=...)` → sshd 实际公钥认证 → `ssh_exec(command="echo synthetic-agent-authenticated")` → `ssh_sync` SFTP 上传 → 独立读取目标内容 → disconnect
+agent 子项不设置 rsyncProfile，预期 `method="sftp"`；连接成功、进程存在或 named pipe 存在均须继续取得命令和传输结果
+
+| Agent                   | 准备与公开参数                                                                                                                                                                                       | 观测与清理                                                                                                            |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Git／MSYS／Cygwin agent | 在自有环境用对应 runtime 的 ssh-agent 和 ssh-add，仅载入合成 key；agent 参数使用实际 socket                                                                                                          | 核对 provider、实际认证与内容，关闭本次 provider，原有 agent 保持                                                     |
+| Pageant 窗口 API        | 使用签名及官方摘要核验的 Pageant、同版 PuTTYgen 创建的合成 PPK，先确认没有现有 Pageant 窗口；以 `pageant.exe -restrict-acl --openssh-config <私有配置> <合成PPK>` 启动，公开参数为 `agent="pageant"` | 等官方配置生成且 provider 存活，再完成全链路；最后按本次 PID／创建时间关闭 provider                                   |
+| Pageant OpenSSH pipe    | 读取上一步生成的 IdentityAgent，按其引用规则取得完整值，将 `/` 归一为 `\`，显式传入实际 `\\.\pipe\pageant...`                                                                                        | 使用另一个 alias 重复全链路，生成的 pipe 名单次有效，原样保存到本次结果                                               |
+| Microsoft OpenSSH pipe  | 在没有既有 `\\.\pipe\openssh-ssh-agent`、没有用户 agent key store 的独立环境，使用系统 OpenSSH 的自有 `ssh-agent.exe -d` 实例，公开参数为该真实 named pipe                                           | 当前受测版本的 debug 实例处理一次连接后退出，加载、取 identities、签名与清理分别准备自有实例；系统 SCM 服务保持原状态 |
+
+微软独立 agent 的顺序：启动 loader 并等 pipe → 系统 `ssh-add.exe <本次私钥>` → 等 loader 结束 → 准备取 identities／签名所需的独立 debug 实例 → 公开连接、exec、sync → 另备实例执行 `ssh-add.exe -d <本次公钥>` → 等或关闭所有自有实例
+使用前后核对 `HKCU:\Software\OpenSSH\Agent\Keys` 等原有状态，只删除本次创建且已空的项；`HKLM:\SOFTWARE\OpenSSH\Agent` 的 ProcessID 仅在等于本次 provider PID 时清理，其他注册表项保留
+provider 的单连接合同按实际版本的微软源码 `con_accept`／`agent_start` 核对，版本行为变化时重新检查；共用 pipe 或既有 key store 被占用时，保留该具体条件状态并继续其他 agent 子项
+
+### NTFS 自身权限拒绝
+
+对应 `win-connect-shell-01` 的 key ACL 与 `win-script-operation-01` 的脚本准备拒绝
+将「Get-Acl 不可读」「DACL 可读但文件内容不可读」「Set-Acl 被真实 NTFS 拒绝」分别记录
+前两项保留 key_acl_unverified、原文件和 DACL；脚本项按下面的真实拒绝条件执行，保留注册测试对受控失败的覆盖
+
+1. 在自有 Windows 环境创建独立 worker，使用 `OpenProcessToken` 取得父 token，`LookupPrivilegeValue` 取得 `SeRestorePrivilege` 和 `SeTakeOwnershipPrivilege` 两个 LUID，调用 `CreateRestrictedToken`，仅通过 PrivilegesToDelete 删除这两个权限，DisableSidCount 和 RestrictedSidCount 均为 0，再用 `CreateProcessAsUser` 启动自己的 PowerShell 7 worker；保留原 TokenUser、组 SID 和环境，原账户、系统服务与其他进程的 token 保持
+2. worker 及其派生的私有 sshd、Node、Windows PowerShell 5.1 必须继承该 token；先记录 `whoami /user`、`whoami /groups`、`whoami /priv`，确认 SID 未变、两个恢复权限已移除；`whoami /priv` 仍列出权限时停止该子项，disabled 权限仍须按原生行为判断
+3. worker 在私有根下创建 `denied-acl-temp`，先应用与其他 fixture 相同的私有 DACL，再加入以下仅对子文件继承的规则，并创建一个零字节普通 probe；保留管理父进程对自有根的清理能力
+
+```powershell
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$acl = Get-Acl -LiteralPath $DeniedDirectory
+$ownerRights = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+foreach ($sid in @($ownerRights, $identity.User)) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'ChangePermissions', 'ObjectInherit', 'InheritOnly', 'Deny'))
+}
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $ownerRights, 'ReadPermissions', 'ObjectInherit', 'InheritOnly', 'Allow'))
+Set-Acl -LiteralPath $DeniedDirectory -AclObject $acl
+[IO.File]::WriteAllBytes((Join-Path $DeniedDirectory 'native-acl-probe.txt'), [byte[]]::new(0))
+```
+
+4. 由候选 `dist/windows-acl.js` 导出的 `windowsAclScript(probe, true)` 生成真实控制脚本，交给该 worker 的 Windows PowerShell 5.1 执行；要求原生 Set-Acl 返回 UnauthorizedAccessException／PermissionDenied，probe 的 SDDL 与长度保持；此阶段仅改变本次 probe 的访问条件
+5. 用该 worker 的公开客户端连接私有 sshd，cmd／PowerShell 各调用一次 `ssh_exec_script(interpreter=<shell>, remoteTempDir=<DeniedDirectory>, timeout=12000, script=<写入自有marker>)`；预期 privacy_not_enforced_on_windows、actionExecuted=false、marker 不存在；实际 SFTP OPEN 创建空文件、正文 WRITE 为 0、本次空文件 unlink，目录项恢复原集合
+6. 清理父进程等 worker、sshd 与 MCP 终态，删除明确属于本次的 probe／空文件／目录，核对原账户、服务、DefaultShell、机器 PATH、系统 sshd_config 和原有 agent 状态保持；fixture 清理与产品拒绝分别记录
+
+上述 token API 的参数与句柄生命周期按微软 [CreateRestrictedToken](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken) 和 [CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw) 执行，测试 worker 结束后关闭其 process／thread／token 句柄
+只有自有 worker 无法取得该 API 前提时，记录 NTFS 真实自身拒绝子项未验证；现有源码 fixture 的通过结果保持其实际层次
+
+### rsync profile、程序与接收账户矩阵
+
+对应 `win-file-sync-01`、`win-path-permission-risk-01` 和 S8，先正常传输，再执行停止控制
+每个 profile 保留自己的完整 runtime 和原始可执行文件位置，MSYS2 的 rsync／SSH 使用同一 MSYS2 runtime，Cygwin 使用同一 Cygwin runtime；native-win32 核对实际选择的原生 rsync 与 Microsoft SSH
+在本次 Node 的 PATH 中选择本地 rsync 和 SSH，分别保存 `where.exe rsync`、`where.exe ssh`、`rsync --version`、`ssh -V` 以及实际程序摘要；`rsyncExecutable` 是远端程序参数，本地程序继续由 PATH 选择
+
+| 组合                                        | 公开连接与输入                                                                                                          | 实传与结果                                                                                                                            |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| native-win32／cmd、native-win32／PowerShell | Windows 服务默认 cmd 保持，连接分别设置 commandShell、rsyncProfile=native-win32，先指定真实远端盘符程序                 | 新目标上传、独立既有源下载、dryRun；method／selectedTransport 为 rsync，内容一致，dryRun 目标仍缺失或原字节保持                       |
+| MSYS2、Cygwin，各自 cmd／PowerShell         | 独立 runtime、rsyncProfile 及原程序路径，源名称含空格、中文、单引号、方括号                                             | 双向盘符、本机 UNC、远端 UNC、UNC 程序及 dryRun；传输路径按 profile 映射，Windows SFTP 路径规则单独核对                               |
+| 显式相对路径／UNC 程序                      | rsyncExecutable 分别为存在的 `.\...\rsync.exe` 和 `\\<自有主机>\<自有共享>\...\rsync.exe`                               | --version 预检和 --rsync-path 使用同一可执行程序，预检通过后继续真实双向传输；缺失程序或目录在业务派发前拒绝                          |
+| 裸程序名／省略程序名                        | 先通过所选远端 shell 查询实际 PATH：PowerShell 用 `Get-Command -ErrorAction Stop -Name rsync.exe`，cmd 用 `where rsync` | 查询确认程序可见后，省略 rsyncExecutable 与显式裸名分别重复上传、下载、dryRun；仅客户端 PATH 可见时，该公开矩阵记录缺少远端 PATH 条件 |
+
+每次准备新的本地与远端目标，先用 `ssh_file_info` 和独立内容检查确认远端下载源存在
+本机 UNC、远端盘符、远端 UNC、UNC 程序四个维度分别记录；共享使用自有 loopback 共享，权限不足时仅对应 UNC 条件未取得
+供应者的远端 UNC 失败时，用同一成品、SSH、参数和路径做独立原生对照，再按附录 A 判定；独立调用与 MCP 的失败、派发状态和目标内容分别保留
+native-win32 公开默认程序尚缺远端 PATH 可见性时，S8 的正常 PowerShell PATH 子项继续执行，并分别记录两个层次的结果
+
+Cygwin 的 `preserveOwnerGroup=false` 下载另执行以下接收归属步骤，保留默认／true、其他 profile 和上传对照
+
+1. 使用本次选中的同一个本地 Cygwin rsync 和原 runtime，创建空普通文件，独立读取 owner SID 并与当前 TokenUser 比较；以该文件为源，对不存在的目标执行 `--dry-run --numeric-ids --owner --out-format=%U`，只接受单条完整合法 UID，目标始终不创建
+2. 用省略 `--owner` 的命令作默认零对照，实际探测 UID 为 0 仍有效；记录两条真实输出，避免将默认零当作本机账户映射
+3. 在初态相同的新盘符／UNC 目标，分别下载新文件、覆盖已有文件、目录和内容未变化条目；核对 owner 为本机执行账户，并以普通文件读取和写回相同内容验证可用性，源的内容和属性保持
+4. `dryRun=true` 保留原目标内容与 owner；默认／显式 true、其他 profile 和上传保持原合同，公开 verify.owner 继续比较真实源目标归属
+5. 无效、截断、失败、超时和取消的探测由注册 `WRSYNC-008` 回归验证：业务派发前结束，消耗原共用预检期限；合法 SFTP 回退带具体原因，取消后零传输，临时 probe 清理
+
+### Windows 真实派发后的期限、取消与进程终态
+
+对应 `win-file-sync-01`、S8 与 `SSH-R8`，期限固定 `operationTimeout=45000`，保留默认 `preflightTimeout=10000` 和原宿主请求期限
+正常传输使用完整 runtime，停止用例按实际 profile 与命令链执行；资源耗尽、自然 PID 重用和全机权限变更仅用于明确问题调查，身份不符等注册故障注入继续覆盖原合同
+
+**准备与阶段确认**：
+
+1. 启动独立 MCP 与自己的 sshd，建立传输 alias 和另一个 keep alias；再启动一个独立于 MCP／rsync 进程树的自有 sentinel，记录 PID、创建时间，等待 ready marker
+2. 单文件准备 8 MiB 随机源和含 `original` 的既有目标，记录两者 SHA-256；目录源另使用新目录、独立目标，保持同样期限，记录完整目录初态
+3. 开启下节的只观察记录，先执行一次自有 `ssh_write_file` 正向对照，确认观察器真实记录到 SFTP WRITE；随后单独标记每个停止用例，正向对照的写入不计入停止用例
+4. 用以下公开调用启动，每个子项使用新的 source／target 和 operationId
+
+```text
+ssh_connect(host="127.0.0.1", port=<private-port>, user=<test-user>, keyPath=<synthetic-key>,
+  agent="none", alias=<transfer-alias>, remotePlatform="windows", remotePathStyle="win32",
+  commandShell="powershell", rsyncProfile="native-win32", rsyncExecutable=<remote-rsync>)
+ssh_sync(alias=<transfer-alias>, localPath=<source>, remotePath=<target>, direction="upload",
+  background=true, operationTimeout=45000, bandwidthLimitKiBps=64, preserveOwnerGroup=false)
+ssh_operation_status(operationId=<returned-id>, waitMs=1000)
+```
+
+5. 循环观察原期限内的真实数据阶段：本地 rsync 与直接 SSH 子进程已启动，远端命令含 `--server` 且非 `--version` 的真实 rsync 存活，远端 PowerShell 父进程已取得，目标旁临时普通文件长度大于 0；每个进程保存正 PID、ParentProcessId、创建时间、程序路径和命令，临时文件保存路径和长度
+6. 期限分支在上述阶段已成立后，等待同一次请求原 45000 ms 自然到期；取消分支在同样阶段成立后，调用 `ssh_operation_cancel(operationId=...)`，要求 cancellationStatus=requested，再查询终态；start 响应、running 状态或单纯程序启动均须继续等真实 server 和非零 partial
+7. 若直到自然期限仍无数据派发证据，保留「准备阶段／未派发」及实际结果，停止子项未完成；目录取消未派发与单文件取消已派发分别记录，可按既有共用停止链采用单文件控制证据，目录特有名称预检继续独立验证
+
+**结算与观察**：
+
+1. `ssh_operation_status(waitMs=6000)` 等终态，用 `ssh_operation_read` 读取完整 stdout 并解析内层 JSON；预期 `method=selectedTransport=rsync`、operationStatus=unknown，期限分支 timedOut=true，取消分支 cancelled=true；已取消请求与远端传输结果分别保留，原进度、统计和错误继续返回
+2. 同一观察器分别保存「业务结算时」「fixture 清理前」「fixture 清理后」三份进程与文件快照；本地 rsync／SSH 应在 fixture 清理前退出；远端 rsync／PowerShell 按各 profile 的实际状态记录，native-win32／PowerShell 当前完整链路应在清理前结束，其他 profile 的远端受控残留须注明由 fixture 清理
+3. 逐项核对源摘要和原目标摘要保持、临时文件状态、SFTP WRITE／fastPut／createWriteStream 为 0，其他 alias 后继 exec 正常，sentinel 的 PID 与创建时间保持；观察器需同时记录本次实际数据派发和停止调用，fixture 后续 Stop-Process 的动作单独记录
+4. MSYS2／Cygwin 本地 Job 的正常与嵌套 Job、继承输出管道的退出 0／非零、停止途中退出、明确未启动、缺少启动回执分别执行既有 S8 和 `WRSYNC-009`／F-06 回归；成功退出后保留 completed，结果未确认时保留 unknown，状态与实际退出证据一致
+5. 结束后关闭本次 alias 和 stdio、终止自有 sentinel、agent 与 sshd，记录其最终身份及端口释放，再进行文件清理；执行资源管理脚本的 Node／PowerShell 自身也要有独立退出回执
+
+### Windows 进程与 SFTP 观察方法
+
+进程观察使用 `Get-CimInstance Win32_Process` 的 ProcessId、ParentProcessId、ExecutablePath、CommandLine 与 `CreationDate.ToUniversalTime().Ticks.ToString()`
+选择条件为本次本地／远端 rsync 的精确可执行路径、SSH 命令中规范化后的 fixture 路径和已登记的正 PID，路径比较统一 `/` 与 `\` 并忽略 Windows 大小写；`--server` 和父子关系继续单独检查
+以下片段在观察进程内使用，`$LocalRsync`、`$RemoteRsync`、`$Fixture` 均为本次绝对路径；`$Watched` 保存已经核实的 `{ pid, creationTicks }` 对，空列表直接保留 `@()`
+
+```powershell
+function Normalize-TestPath([string]$Value) {
+    return $Value.Replace('/', '\').ToLowerInvariant()
+}
+$ids = @($Watched | ForEach-Object {
+    if ($_.pid -le 0) { throw 'Expected an owned positive PID' }
+    [uint32]$_.pid
+})
+$all = @(Get-CimInstance Win32_Process)
+$rows = @($all | Where-Object {
+    $_.ProcessId -gt 0 -and (
+        ($_.ExecutablePath -and (
+            (Normalize-TestPath $_.ExecutablePath) -eq (Normalize-TestPath $LocalRsync) -or
+            (Normalize-TestPath $_.ExecutablePath) -eq (Normalize-TestPath $RemoteRsync))) -or
+        ($_.Name -ieq 'ssh.exe' -and $_.CommandLine -and
+            (Normalize-TestPath $_.CommandLine).Contains((Normalize-TestPath $Fixture))) -or
+        $_.ProcessId -in $ids)
+} | ForEach-Object {
+    $p = $_
+    $ticks = $p.CreationDate.ToUniversalTime().Ticks.ToString()
+    $old = @($Watched | Where-Object { $_.pid -eq $p.ProcessId })
+    if ($old.Count -eq 0 -or $old[0].creationTicks -ceq $ticks) {
+        [pscustomobject]@{
+            pid = $p.ProcessId; parentPid = $p.ParentProcessId
+            creationTicks = $ticks; name = $p.Name
+            executable = $p.ExecutablePath; commandLine = $p.CommandLine
+        }
+    }
+})
+ConvertTo-Json -InputObject $rows -Depth 4 -Compress
+```
+
+先在干净 fixture 对 `$Watched=@()` 自检，要求无 PID 0、无匹配运行进程且输出 `[]`
+对远端 rsync，沿 `$all` 中的 ParentProcessId 取得实际 PowerShell 父链，直到本次 sshd，保存各父进程创建时间；native-win32 的本地与远端副本可置于两个自有目录，以精确路径区分
+MSYS2／Cygwin 保留各自原 runtime 路径，通过 `--server`、SSH 的本地 rsync 直接父关系和远端 sshd 父链区分角色，观察器同时保留各自的程序版本、路径和创建时间
+清理前再次按 PID 查询，创建时间匹配才终止自有残留；同 PID 创建时间变化时保留新进程，原身份已结束
+
+SFTP 和 spawn 记录沿仓内现有测试的 `syncBuiltinESMExports` 方式，在本次 MCP 的 Node `--import <observer-file-URL>` 中观察，完整进程替身与故障注入结果单独保存
+将下面片段保存为本次 `observer.mjs`，只在测试子进程环境设置 `MCP_OBSERVE_MODULE` 为候选模块绝对路径、`MCP_OBSERVE_LOG` 为私有结果文件、`MCP_OBSERVE_CASE` 为预先创建的 caseId 文本文件；每个子项开始前更新 caseId
+按上文用 `pathToFileURL` 转换观察器绝对路径，再通过客户端启动 `node --import <observer-file-URL> <候选dist/index.js>`，片段原样转发参数、返回对象、流和错误，SFTP WRITE 正向对照完成后再判断停止用例中的零重传
+
+```javascript
+import cp from 'node:child_process'
+import { appendFileSync, readFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import path from 'node:path'
+const env = process.env
+const log = event => appendFileSync(env.MCP_OBSERVE_LOG, JSON.stringify({
+    time: Date.now(), caseId: readFileSync(env.MCP_OBSERVE_CASE, 'utf8').trim(), ...event,
+}) + '\n', { mode: 0o600 })
+const spawn = cp.spawn, spawnSync = cp.spawnSync
+let sequence = 0
+cp.spawn = function (...values) {
+    const id = ++sequence, child = spawn.apply(this, values)
+    log({ event: 'spawn', id, command: values[0], pid: child.pid, detached: values[2]?.detached })
+    child.once('exit', (exitCode, signal) => log({ event: 'exit', id, pid: child.pid, exitCode, signal }))
+    child.once('close', (exitCode, signal) => log({ event: 'close', id, pid: child.pid, exitCode, signal }))
+    return child
+}
+cp.spawnSync = function (...values) {
+    const id = ++sequence, result = spawnSync.apply(this, values)
+    log({ event: 'spawnSync', id, command: values[0], pid: result.pid,
+        args: path.win32.basename(values[0]).toLowerCase() === 'taskkill.exe' ? values[1] : undefined,
+        status: result.status, signal: result.signal, error: result.error?.message })
+    return result
+}
+syncBuiltinESMExports()
+const { sessionManager } = await import(pathToFileURL(path.join(env.MCP_OBSERVE_MODULE, 'dist/session-manager.js')))
+const getSftp = sessionManager.getSftp, watched = new WeakSet()
+sessionManager.getSftp = async function (...args) {
+    const sftp = await getSftp.apply(this, args)
+    if (!watched.has(sftp)) {
+        watched.add(sftp)
+        for (const name of ['open', 'write', 'close', 'unlink', 'fastPut', 'fastGet', 'createWriteStream']) {
+            const original = sftp[name]
+            if (typeof original !== 'function') continue
+            sftp[name] = function (...values) {
+                log({ event: 'sftp-' + name, alias: args[0],
+                    remotePath: ['open', 'unlink', 'createWriteStream'].includes(name) ? values[0] : undefined,
+                    bytes: name === 'write' ? values[3] : undefined })
+                return original.apply(this, values)
+            }
+        }
+    }
+    return sftp
+}
+log({ event: 'observer-ready', pid: process.pid })
+```
+
+该片段记录实际调用，完整的进程身份及数据阶段仍由 CIM、父子关系和非零 partial 确认；停止后 SFTP write／fastPut／createWriteStream 计数为 0，并与正向对照一起保存
+
+资源脚本已经生成 JSON，但其控制进程尚未退出时，先按 PID／创建时间检查，再只结束本次控制进程；保留该管理请求原退出状态，并用新的独立 terminal 查询验证已登记身份和自有资源终态
+管理请求退出 255 与后继 terminal 查询退出 0 分别记录，JSON 写入完成与进程正常退出分别判断
+
+### Windows PTY 字节的条件判断
+
+对应 `win-file-sync-01` 和 `pty-utf8-byte-limit-01`，准备写出非法／不完整 UTF-8 的合成 producer，先以无 PTY 的独立 SSH channel 接收 Buffer，确认 producer 实际写入的原字节
+再在 codepage 65001 与 1252 的真实 Windows PTY 执行 producer，保存独立 SSH channel 收到的 Buffer，并与公开 `ssh_pty_read(mode="raw", clear=false)` 的 dataBase64 解码结果逐字节比较，最后显式 close
+ConPTY 的 I/O 使用 UTF-8，producer 写出的非法字节经过控制台转换后，SSH 收到的字节可以已经改变；分别记录 producer 原字节、实际接收字节和公开保留结果
+实际收到合法 UTF-8 时，「实际接收字节保留」可完成，「非法接收字节」条件保持未触发；注册 Buffer 故障注入继续验证非法／不完整输入，不将其记成 ConPTY 原生已收到非法字节
+
 ### win-connect-shell-01（S1-S3、S11-S12）
 
 在 Windows 机器用可用的 OpenSSH named pipe、Pageant 和 Cygwin/MSYS
@@ -1316,6 +1773,8 @@ config 的 `IdentityFile`、`IdentityAgent` 覆盖引号、`~\\`、盘符、UNC 
 `cwd/env`、`&&`、分号、带空格值验证选定 shell 的命令分组；Windows `runAs`、`ssh_exec_as_user` 和 `ssh_exec_sudo`
 必须在发送远端命令前返回 `unsupported_remote_platform`
 
+保留 Windows OpenSSH 默认 `cmd`，用公开 `ssh_exec` 验证未配置 `cwd/env` 的普通右括号文本、复合输出、用户显式分组及 stdout/stderr 与非零退出码；普通命令的输出与退出码应与原生单层 cmd 一致，自省变量记录实际启动命令行；原生回归保留 `buildRemoteCommand` 的完整前缀，经默认 cmd 外层派发，覆盖 `echo trailing)`、顺序输出、`if` 分组和退出码 17；S7 显式程序路径同时验证单层 body 与完整默认 shell 派发，原生用例仅在非 Windows 环境条件 SKIP
+
 ### win-script-operation-01（S4、S6）
 
 在保留默认 `cmd` shell 的隔离 Windows OpenSSH 主机，分别建立 `commandShell="powershell"` 和 `commandShell="cmd"` 的连接，执行含空格路径、中文字符的
@@ -1325,16 +1784,29 @@ operation，读取 PID、创建时间、marker 校验状态；对正确身份取
 不符和进程元数据不可读分别故障注入；不得仅因关闭 SSH
 channel 就返回取消成功；无法验证身份时 `cancellationStatus` 应为 `unknown` 或 `unsupported`
 
+在独立任务首次取消时注入身份不符，核对 `success=false`、`cancelRequested=false`，让任务正常结束后 `status` 和 `read` 均返回 `completed`
+用 PowerShell 分别执行正常命令、抛出异常和明确返回非零退出码的子进程，比较直接执行、`ssh_exec` 和后台任务的退出码；前一个外部命令失败但最后一条命令成功时，以最后一条命令为准
+
 ### win-file-sync-01（S5、S7-S10、S13）
 
 通过仅支持 SFTP 的测试账号读取 UTF-8、带 BOM 的 UTF-16LE/BE、GBK 和 CRLF 文件的 `lineRange`；`binary=true`
 解码 base64 后与原文件逐字节相同；对目录 manifest 使用 `maxEntries/maxFileBytes/maxTotalBytes`
 测试有限结果，Windows 的 POSIX owner/mode 参数必须拒绝，`verify.aclSddl` 则验证根目录 DACL；对 native
 Win32、MSYS2、Cygwin 配置独立 rsync profile，用带空格的盘符及 UNC 双向同步，观察
-`-e`、远端 executable 和路径映射；本地或远端 rsync 不可用时应显示 SFTP
-fallback 原因；模拟 rsync 传输开始后失败，不应再启动 SFTP 重传；分别让 SFTP 服务支持和不支持
+`-e`、远端 executable 和路径映射；默认 cmd 会话分别指定盘符、UNC、相对 rsync 路径，名称包含空格、中文、单引号和方括号，核对实际存在的程序通过探测并完成实际同步、缺失路径及目录被拒绝，裸命令名继续使用 PATH，后续同步按能力选择 rsync；本地或远端 rsync 不可用时应显示 SFTP
+fallback 原因；Windows cmd／PowerShell 会话的 MSYS2／Cygwin 使用相同的启动命令完成原生 SSH `--version` 预检与 `--rsync-path` 传输，程序路径按字面保留 UNC 前缀、空格、中文和单引号；在原生 Windows PowerShell 5.1 执行实际生成的命令，以可控子进程核对带点的组合选项、等号选项、空格、中文、单双引号、反斜杠及空参数保持原边界，stdin/stdout 覆盖 0–255 全部字节且逐字节相同，stderr 标记与非零退出码原样返回；S8 原生命令用例仅在非 Windows 环境条件 SKIP；对照同步与异步启动，异步 rsync 应取得有效标准输入通道并及时收到 EOF，同端点及参数下的公开调用完成实际传输；程序关闭输入后正常退出时，空输入应直接发送 EOF，非空输入写入失败仍返回错误；子进程退出而后代仍持有输出管道时，分别在非零退出后和停止过程中施加超时或取消，核对原期限内的停止处理会结束等待并保留 unknown，成功退出后的停止仍保留 completed；实际启动命令增加远端进程时，继续在真实派发后验证原期限及取消，核对进程终态、目标内容和重传次数；模拟 rsync 传输开始后失败，不应再启动 SFTP 重传；分别让 SFTP 服务支持和不支持
 `posix-rename@openssh.com`，后者应在上传前拒绝覆盖旧文件；PTY 输出插入非 UTF-8 字节及不完整多字节序列，`dataBase64`
 解码结果必须与保留的原始字节相等；exec 超过输出字节预算时不得截断半个字符
+
+native-win32 选择 `commandShell="powershell"` 时，保留测试端默认 cmd，验证显式程序的原生预检、公开上传、下载和 dry-run 均使用选定的 PowerShell，实际传输为 rsync，内容匹配，dry-run 保持零写入；程序在远端 PowerShell PATH 可见时，再用省略 `rsyncExecutable` 及显式裸名称验证同一矩阵，裸名称使用 PowerShell 查找，盘符、显式相对及 UNC 程序路径保持字面值；原生 S8 以正常 PATH 中的可控程序验证参数、原始字节及退出码
+native-win32 的远端 UNC 兼容限制按附录 A 的具体成品记录；先用独立原生命令核实相同程序、参数和路径，分别记录本机 UNC、远端盘符和远端 UNC 的结果，远端源需独立确认存在，失败后的未知状态与不重传要求保持；其他成品与 MSYS2／Cygwin 仍按各自实际可用条件完成 UNC 双向要求
+
+Windows 本机 MSYS2／Cygwin 使用每次操作独占的 Job Object 管理本地进程，分别在正常与嵌套 Job 环境验证 argv、原始字节、stderr、正常 0／非零退出及句柄生命周期；启动准备失败必须在真实 rsync 派发前返回失败，缺少启动回执的停止保持 unknown，控制标记应从公开 stderr 中剔除
+在实际远端 marker、PID 和创建时间已核实后施加原期限或取消，分别记录结算时与 fixture 清理后的本地 rsync／SSH、远端程序、目标内容和重传次数，本地后代须在 fixture 清理前退出，其他 alias、外部 master 或独立 sentinel 保持；真实 rsync 已退出而后代仍持有 stdout／stderr 时，在停止前确认真实退出 0／非零，分别保留 completed／unknown，正常复制完成后再退出且无额外任务返回值写入 stdout
+
+Windows 本机 Cygwin 下载设置 `preserveOwnerGroup=false` 时，从同一预检选定程序取得接收 UID；探测文件为空普通文件，owner SID 必须等于 TokenUser，`--dry-run --numeric-ids --owner --out-format=%U` 只返回单条合法 UID，未创建的探测目标始终不存在，结束后清理临时文件；以省略 `--owner` 的默认零作对照，实际 UID 为零仍有效
+在初态相同的新盘符／UNC 下载目标上验证普通读取与原内容改写，覆盖新文件、原子替换、目录与内容未变化条目，源内容及属性保持，真实 dry-run 保持原目标；默认及显式 `preserveOwnerGroup=true`、其他 profile 和上传不采用本机接收账户映射
+无效、截断、失败、超时及取消的探测在业务 rsync 派发前结束，超时计入原共用预检期限，合法的 SFTP 回退报告具体原因，取消不继续传输；公开 `verify.owner` 仍比较实际源目标归属
 
 ### win-upload-case-preflight-01
 
@@ -1350,15 +1822,16 @@ followSymlinks、循环目录链接和 dry-run；故障注入父目录不存在�
 
 **预期**：传输和目录创建前完成共享预检；大小写不敏感目标出现实际碰撞时返回 `windows_filename_collision`
 且零传输，已存在的敏感目录可保留两个名称；候选语义无法验证时返回 `case_semantics_unverified`
-且零写入，不能转用其他传输继续；查询使用 Windows `GetFileInformationByHandleEx` 的 `FileCaseSensitiveInfo` 和
-`CompareStringOrdinal`，不能用本地 lowercase 作为最终证据；不从祖先推断尚不存在目录的标志，dry-run 不创建目录；exclude
+且零写入，不能转用其他传输继续；名称通过 Windows `CompareStringOrdinal` 比较，互异时可向不支持目录标志查询的 UNC 共享上传，存在潜在碰撞时继续使用 `GetFileInformationByHandleEx` 的 `FileCaseSensitiveInfo` 核实目录规则；不能用本地 lowercase 作为最终证据；不从祖先推断尚不存在目录的标志，dry-run 不创建目录；exclude
 和链接处理与上传一致；没有候选时不新增 exec/PowerShell
 要求，POSIX 名称语义不变
 
 ### win-path-permission-risk-01（S9、S11、S14）
 
 用本地和远端均含空格的 Win32/UNC 路径运行 list/mkdir、单文件与目录同步，检查最终
-basename、父目录与目标位置；下载中断和既有目标文件的锁定阻止替换时，应保留原文件并清理临时文件；检查 Windows
+basename、父目录与目标位置；在不支持 `FileCaseSensitiveInfo` 的 UNC 共享上双向传输含多个不同名称的目录，核对普通和 Unicode 名称及内容；加入仅大小写不同的名称时，应在写入该目录前返回 `case_semantics_unverified`
+
+下载中断和既有目标文件的锁定阻止替换时，应保留原文件并清理临时文件；检查 Windows
 会话产物及临时下载的 DACL 仅授权当前身份、SYSTEM 与 Administrators；分别运行无害
 `grep -R secret`、普通 Python/Node、cmd 的 `taskkill /F`、PowerShell 的 `Remove-Item -Recurse`
 和包含凭据参数的命令，风险字段按 shell 区分
@@ -1504,9 +1977,14 @@ Windows 本机返回 `unsupported_backend`，`capability` 为 `local_platform`�
 
 ## 测试清理
 
-测试结束后删除本次创建的远端和本地测试目录，关闭本次创建的 forward、PTY、operation 和 SSH session
+1. 保存业务终态、文件摘要、临时文件清单及产品结算时的进程快照；operation 仍 running／starting 时按公开接口请求取消，unknown 保留实际远端未知状态，随后核对本次已登记的 PID、创建时间和 marker
+2. 关闭本次 forward、PTY 和 SSH alias，再关闭独立 stdio 客户端；OpenSSH master 用 `-O check` 确认仍存活，随后由创建它的 fixture 使用同一 config、socket 和 UID 执行 `-O exit`
+3. 在 fixture 清理前保存本地 rsync／SSH 与远端程序的状态，再按精确身份结束自有残留；原进程已退出或创建时间变化时，保留当前新进程，记录原身份已结束；检查其他 alias、master、terminal 和 sentinel 在产品停止时仍可用
+4. 关闭本次 sentinel、agent、sshd 及资源管理控制进程，等待各自退出并重新 bind／连接检查测试端口已释放；管理请求退出码与独立 terminal 复查结果分别保留
+5. 清理本次生成的私钥、PPK、agent 中的对应 key、本次新建且已空的 agent 状态、脚本、probe 和临时目录；显式 keepScript 的文件先完成 owner／mode／摘要断言，随后由所属账户清理；原文件、配置、账户、服务和现有 agent 保持
+6. 保存 fixture 清理后的进程、监听和文件清单，隔离容器／VM 按其已有授权正常结束；被权限系统拒绝的删除保留原路径与明确状态，其他自有资源继续完成清理
 
-命令超时后如果测试端口仍被监听，先按 PID、命令和测试工作目录确认进程确属本次测试，再终止该进程；无法确认时不得操作
+命令超时后测试端口仍被监听时，先核对 PID、创建时间、命令与测试工作目录，再只终止本次进程；身份未取得时记录具体未知资源
 
 ## 附录 A：已知限制 / KNOWN-LIMIT
 
@@ -1514,3 +1992,4 @@ Windows 本机返回 `unsupported_backend`，`capability` 为 `local_platform`�
 - path-whitelist-01（C.10 SSH_MCP_FILE_OPS_ALLOW_DIRS）：需重启 server 设置环境变量，CC 当前进程内无法直接执行
 - sync-shared-sftp-01（D.1）/ sync-parallel-01（D.7）：性能验证依赖深目录或大量文件，跳过
 - ssh-config 临时配置必须放 ~/.ssh/ 或 /etc/ssh/ 下（configPath 路径白名单生效，更严格保护已默认开启）
+- win-file-sync-01（native-win32，nuket/rsync-windows 3.5.0-gdeeda96f）：该成品的 server 模式无法使用远端 UNC 源或目标，正斜杠形式丢失网络前缀，反斜杠形式按当前目录中的相对名称处理；独立原生调用同样失败时，远端 UNC 子项记为 KNOWN-LIMIT，本机 UNC 与远端盘符双向传输仍须验收，MSYS2／Cygwin 及其他 native-win32 成品按各自条件验证；rsync 实际派发后失败保持 unknown，不自动转用 SFTP 重传，远端 UNC 的 SFTP 路径按原用例单独验证

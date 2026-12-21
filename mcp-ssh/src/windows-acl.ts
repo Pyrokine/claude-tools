@@ -3,8 +3,8 @@ import { encodedPowershell, quotePowershell } from './remote-platform.js'
 
 export type AclStatus = 'key_path_usable' | 'key_acl_insecure' | 'key_acl_unverified'
 
-export function getWindowsPowerShellEnv(): NodeJS.ProcessEnv {
-    return Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'))
+export function getWindowsPowerShellEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+    return Object.fromEntries(Object.entries(env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'))
 }
 
 export function windowsAclScript(filePath: string, apply: boolean): string {
