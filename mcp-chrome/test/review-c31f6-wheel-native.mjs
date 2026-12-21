@@ -115,6 +115,8 @@ const chrome = spawn(
     chromePath,
     [
         '--headless=new',
+        // 暂停页面虚拟时钟仍允许合成线程更新滚动位置，同阶段对照要求绘制前完成各合成阶段
+        ...(phaseControl ? ['--run-all-compositor-stages-before-draw'] : []),
         '--no-sandbox',
         '--window-size=1100,1000',
         '--disable-background-networking',
@@ -482,7 +484,7 @@ try {
         }
         throw new Error('Snap endpoint did not produce eight stable samples after 800ms')
     }
-    for (const options of wheelCases) {
+    for (const [index, options] of wheelCases.entries()) {
         const check = {
             kind: 'wheel',
             id: options.id,
@@ -490,12 +492,17 @@ try {
             ...(phaseControl ? { renderPhaseControl: 'virtual-time-paused-during-input' } : {}),
         }
         try {
-            await prepareWheelFrame(options)
+            // The two fixtures own different DOM trees and document-level wheel listeners.
+            if (index > 0 && wheelCases[index - 1].layoutMatrix !== options.layoutMatrix) {
+                check.fixtureDocuments = await navigateWheelDocument(options)
+            } else {
+                await prepareWheelFrame(options)
+            }
             if (options.layoutMatrix) {
-                if (wheelFrameId === 0) {
-                    await script('(() => {document.querySelector("#owned")?.remove();return true})()')
-                }
                 const rebuild = async () => {
+                    if (wheelFrameId === 0) {
+                        await script('(() => {document.querySelector("#owned")?.remove();return true})()')
+                    }
                     const configuration = {
                         ...options,
                         group: options.group === 'mixed-hidden' ? 'hidden' : options.group,
@@ -554,17 +561,13 @@ try {
                     assert.equal(check.documentAfter, check.documentBefore)
                 }
                 check.references = {}
+                check.referenceDocuments = {}
                 for (const referenceAxis of options.axis === 'both' ? ['x', 'y'] : ['both']) {
-                    // Display cases reuse a hit point across layouts. Isolate the native wheel state.
-                    if (options.axis === 'both' || options.group === 'display') {
-                        check.referenceDocuments ??= {}
-                        check.referenceDocuments[referenceAxis] = await navigateWheelDocument(options)
-                    }
+                    // A blocked horizontal wheel can suppress native scrolling even after the DOM is rebuilt.
+                    check.referenceDocuments[referenceAxis] = await navigateWheelDocument(options)
                     const reference = await rebuild()
-                    if (options.group === 'display') {
-                        assert.deepEqual(reference.point, check.layout.point)
-                        assert.deepEqual(reference.initial, check.layout.initial)
-                    }
+                    assert.deepEqual(reference.point, check.layout.point)
+                    assert.deepEqual(reference.initial, check.layout.initial)
                     ++result.nativeReferences
                     ++result.nativeWheelReferences
                     await send(
@@ -805,6 +808,13 @@ try {
             assert.equal(check.native.events.length, deltas.length)
             if (phaseControl) {
                 assert.equal(check.nativeRepeat.events.length, deltas.length)
+                assert.equal(check.tool.events[0].target, 'inner')
+                assert.equal(check.tool.events[0].trusted, false)
+                const trustedEvents = check.tool.events.map((event) => ({ ...event, trusted: true }))
+                for (const state of [check.native, check.nativeRepeat]) {
+                    assert.deepEqual(state.events, trustedEvents)
+                    assert.deepEqual(state.probes.find((probe) => probe.phase === 'wheel')?.position, initial.container)
+                }
                 assert.equal(
                     check.nativeControl.status,
                     'PASS',
@@ -827,6 +837,24 @@ try {
         }
     }
     const frameScript = (frameId, code) => evaluate(`c31f6.script(${tab.id},${frameId},${JSON.stringify(code)})`)
+    const mountGeometryFrame = (frameId, options) => {
+        const mount = ({ src, style, id = 'geometry', resetPage = false }) => {
+            if (resetPage) {
+                document.documentElement.style.cssText = ''
+            }
+            document.body.style.cssText = resetPage ? 'margin:0;min-height:2400px' : 'margin:0'
+            const frame = document.createElement('iframe')
+            frame.id = id
+            frame.src = src
+            frame.style.cssText = `position:absolute;${style}`
+            document.body.replaceChildren(frame)
+            if (resetPage) {
+                window.scrollTo(0, 0)
+            }
+            return true
+        }
+        return frameScript(frameId, `(${mount})(${JSON.stringify(options)})`)
+    }
     const record = async (kind, id, run) => {
         const check = { kind, id }
         try {
@@ -1033,32 +1061,16 @@ try {
         ]) {
             await record('geometry', options.id, async () => {
                 const source = (options.remote ? base.replace('127.0.0.1', 'localhost') : base) + '/child?' + options.id
-                await script(
-                    '(() => {document.documentElement.style.cssText' +
-                        "='';document.body.style.cssText='margin:0;" +
-                        "min-height:2400px';document.body.innerHTML=" +
-                        ('' +
-                            JSON.stringify(
-                                '<iframe id="geometry" src="' +
-                                    `${source}` +
-                                    '" style="position:absolute;left:100px;top:' +
-                                    `${options.scroll ? 1200 : 100}` +
-                                    'px;width:' +
-                                    `${options.zero ? 0 : 400}` +
-                                    'px;height:' +
-                                    `${options.zero ? 0 : 300}` +
-                                    'px;border:' +
-                                    `${options.border ?? (options.nested ? 11 : 0)}` +
-                                    'px solid;zoom:' +
-                                    `${options.zoom ?? 1}` +
-                                    ';transform-origin:' +
-                                    `${options.origin ?? '0 0'}` +
-                                    ';transform:' +
-                                    `${options.transform ?? (options.nested ? 'matrix(1.2,.2,-.1,1.1,0,0)' : 'none')}` +
-                                    '"></iframe>'
-                            )) +
-                        ';window.scrollTo(0,0);return true})()'
-                )
+                await mountGeometryFrame(0, {
+                    src: source,
+                    resetPage: true,
+                    style:
+                        `left:100px;top:${options.scroll ? 1200 : 100}px;` +
+                        `width:${options.zero ? 0 : 400}px;height:${options.zero ? 0 : 300}px;` +
+                        `border:${options.border ?? (options.nested ? 11 : 0)}px solid;zoom:${options.zoom ?? 1};` +
+                        `transform-origin:${options.origin ?? '0 0'};` +
+                        `transform:${options.transform ?? (options.nested ? 'matrix(1.2,.2,-.1,1.1,0,0)' : 'none')}`,
+                })
                 const frames = await poll(
                     () => evaluate(`c31f6.frames(${tab.id})`),
                     (values) => values.some((f) => f.parentFrameId === 0 && f.url === source)
@@ -1070,28 +1082,14 @@ try {
                         (options.innerRemote ? base.replace('127.0.0.1', 'localhost') : base) +
                         '/child?nested-' +
                         options.id
-                    await frameScript(
-                        first.frameId,
-                        "(() => {document.body.style.cssText='margin:0'" +
-                            ';document.body.innerHTML=' +
-                            ('' +
-                                JSON.stringify(
-                                    '<iframe id="geometry" src="' +
-                                        `${nestedSource}` +
-                                        '" style="position:absolute;left:' +
-                                        `${options.innerSimple ? 20 : 40}` +
-                                        'px;top:' +
-                                        `${options.innerSimple ? 20 : 50}` +
-                                        'px;width:240px;height:200px;border:' +
-                                        `${options.innerSimple ? 0 : 7}` +
-                                        'px solid;zoom:' +
-                                        `${options.innerZoom ?? 1}` +
-                                        ';transform-origin:0 0;transform:' +
-                                        `${options.innerSimple ? 'scale(.8)' : 'matrix(.8,.1,.2,.9,0,0)'}` +
-                                        '"></iframe>'
-                                )) +
-                            ';return true})()'
-                    )
+                    await mountGeometryFrame(first.frameId, {
+                        src: nestedSource,
+                        style:
+                            `left:${options.innerSimple ? 20 : 40}px;top:${options.innerSimple ? 20 : 50}px;` +
+                            `width:240px;height:200px;border:${options.innerSimple ? 0 : 7}px solid;` +
+                            `zoom:${options.innerZoom ?? 1};transform-origin:0 0;` +
+                            `transform:${options.innerSimple ? 'scale(.8)' : 'matrix(.8,.1,.2,.9,0,0)'}`,
+                    })
                     selected = (
                         await poll(
                             () => evaluate(`c31f6.frames(${tab.id})`),
@@ -1310,39 +1308,28 @@ try {
                     `${JSON.stringify(sessionId)}` +
                     ')'
             )
-        const frameScript = (frameId, code) => evaluate(`c31f6.script(${tab.id},${frameId},${JSON.stringify(code)})`)
         for (const remote of [false, true]) {
             const observation = { remote }
             const source = remote ? base.replace('127.0.0.1', 'localhost') : base
-            await script(
-                "(() => { document.body.style.cssText='margin:0" +
-                    "';document.body.innerHTML='<iframe " +
-                    'id="geometry" src="' +
-                    `${source}` +
-                    '/child" style="position:absolute;left:100px;' +
-                    'top:100px;width:300px;height:250px;' +
-                    'border:11px solid;transform-origin:0 0;' +
-                    'transform:matrix(1.2,.2,-.1,1.1,0,0)">' +
-                    "</iframe>';return true })()"
-            )
+            await mountGeometryFrame(0, {
+                src: source + '/child',
+                style:
+                    'left:100px;top:100px;width:300px;height:250px;border:11px solid;' +
+                    'transform-origin:0 0;transform:matrix(1.2,.2,-.1,1.1,0,0)',
+            })
             const frames = await poll(
                 () => evaluate(`c31f6.frames(${tab.id})`),
                 (values) => values.length === 2 && values.some((f) => f.url === source + '/child')
             )
             const child = frames.find((f) => f.frameId !== 0)
             observation.child = child
-            await frameScript(
-                child.frameId,
-                "(() => { document.body.style.cssText='margin:0" +
-                    "';document.body.innerHTML='<iframe " +
-                    'id="nested" src="' +
-                    `${base}` +
-                    '/child" style="position:absolute;left:40px;' +
-                    'top:50px;width:140px;height:120px;border:7px ' +
-                    'solid;transform-origin:0 0;' +
-                    'transform:matrix(.8,.1,.2,.9,0,0)"></iframe>\';' +
-                    'return true })()'
-            )
+            await mountGeometryFrame(child.frameId, {
+                id: 'nested',
+                src: base + '/child',
+                style:
+                    'left:40px;top:50px;width:140px;height:120px;border:7px solid;' +
+                    'transform-origin:0 0;transform:matrix(.8,.1,.2,.9,0,0)',
+            })
             await poll(
                 () => evaluate(`c31f6.frames(${tab.id})`),
                 (values) => values.length === 3

@@ -1,3 +1,4 @@
+import { sanitizeUrl } from '../../../src/tools/network-sanitizer.js'
 import type { TabInfo, WaitUntil } from '../types'
 import { ExpectedOperationError } from '../types/expected-errors'
 import { GoBackSchema, GoForwardSchema, NavigateSchema, ReloadSchema } from '../types/schemas'
@@ -24,13 +25,29 @@ function normalizeNavigationUrl(url: string | undefined): string | undefined {
     }
 }
 
-function navigationTimeout(actionExecuted: boolean): ExpectedOperationError {
+function navigationTimeout(
+    actionExecuted: boolean,
+    idle?: { loadObserved: boolean; pendingRequestCount: number; pendingUncertain: boolean }
+): ExpectedOperationError {
     return new ExpectedOperationError(
         JSON.stringify({
             error: {
                 code: 'TIMEOUT',
-                message: 'Navigation timeout',
-                context: { actionExecuted, actionStatus: actionExecuted ? 'unknown' : 'failed', retryable: false },
+                message: idle
+                    ? `Navigation timeout: networkidle，${idle.loadObserved ? '已' : '未'}观察到主文档加载完成`
+                    : 'Navigation timeout',
+                ...(idle
+                    ? {
+                          suggestion:
+                              '用 browse(action="list") 核对当前页面，按需等待目标元素；仅需文档加载时下次可用 wait="load"',
+                      }
+                    : {}),
+                context: {
+                    actionExecuted,
+                    actionStatus: actionExecuted ? 'unknown' : 'failed',
+                    retryable: false,
+                    ...(idle ? { waitUntil: 'networkidle', failureStage: 'navigation_wait', ...idle } : {}),
+                },
             },
         }),
         actionExecuted ? undefined : false
@@ -172,7 +189,7 @@ export class NavigationHandler {
         assertNavigationActive(context)
         remainingNavigationTimeout(deadline)
         const tabId = await this.waitForOperation(getTargetTabId(p.tabId), deadline, context)
-        await this.waitForOperation(assertManagedTab(tabId, context, 'reload'), deadline, context)
+        const before = await this.waitForOperation(assertManagedTab(tabId, context, 'reload'), deadline, context)
 
         if (p.waitUntil) {
             await this.runNavigationAction(
@@ -181,7 +198,8 @@ export class NavigationHandler {
                 deadline,
                 () => chrome.tabs.reload(tabId, { bypassCache: p.ignoreCache ?? false }),
                 undefined,
-                context
+                context,
+                before.url
             )
         } else {
             await this.waitForOperation(assertActionPage(context, tabId), deadline, context)
@@ -216,13 +234,9 @@ export class NavigationHandler {
 
         await new Promise<void>((resolve, reject) => {
             let settled = false
-            let idleSince: number | null = null
-            let idleTimer: ReturnType<typeof setTimeout> | null = null
             const cleanup = () => {
                 clearTimeout(timeoutId)
-                if (idleTimer !== null) {
-                    clearTimeout(idleTimer)
-                }
+                idle?.reset()
                 chrome.webNavigation.onCommitted.removeListener(onCommitted)
                 chrome.webNavigation.onDOMContentLoaded.removeListener(onDOMContentLoaded)
                 chrome.webNavigation.onCompleted.removeListener(onCompleted)
@@ -244,37 +258,7 @@ export class NavigationHandler {
                 cleanup()
                 reject(error)
             }
-            const checkIdle = () => {
-                if (settled) {
-                    return
-                }
-                if (idleTimer !== null) {
-                    clearTimeout(idleTimer)
-                    idleTimer = null
-                }
-                const remaining = deadline - Date.now()
-                if (remaining <= 0) {
-                    fail(navigationTimeout(true))
-                    return
-                }
-                const pending = this.logManager.getPending(tabId)
-                if (!this.logManager.isNetworkObserved(tabId)) {
-                    fail(new ExpectedOperationError('Network 观测已中断，无法判断 networkidle'))
-                    return
-                }
-                const hasPending = pending !== undefined && pending.size > 0
-                const uncertain = this.logManager.isPendingUncertain(tabId)
-                if (hasPending || uncertain) {
-                    idleSince = null
-                } else if (idleSince === null) {
-                    idleSince = Date.now()
-                }
-                if (!hasPending && !uncertain && idleSince !== null && Date.now() - idleSince >= 500) {
-                    done()
-                    return
-                }
-                idleTimer = setTimeout(checkIdle, Math.min(100, remaining))
-            }
+            const idle = waitUntil === 'networkidle' ? this.networkIdleWait(tabId, deadline, done, fail) : null
             const checkCurrentDocument = async () => {
                 if (settled) {
                     return
@@ -291,8 +275,9 @@ export class NavigationHandler {
                             currentDocumentId = frame.documentId
                         }
                     }
+                    const documentAtRead = currentDocumentId
                     const tab = await getExistingTab(tabId)
-                    if (settled) {
+                    if (settled || currentDocumentId !== documentAtRead) {
                         return
                     }
                     assertNavigationActive(context, actionExecuted)
@@ -314,8 +299,8 @@ export class NavigationHandler {
                         )
                     }
                     if (ready) {
-                        if (waitUntil === 'networkidle') {
-                            checkIdle()
+                        if (idle) {
+                            idle.start(true)
                         } else {
                             done()
                         }
@@ -331,6 +316,9 @@ export class NavigationHandler {
                 details.documentId === currentDocumentId
             const onCommitted = (details: { tabId: number; frameId: number; documentId?: string }) => {
                 if (details.tabId === tabId && details.frameId === 0 && typeof details.documentId === 'string') {
+                    if (details.documentId !== currentDocumentId) {
+                        idle?.reset()
+                    }
                     currentDocumentId = details.documentId
                 }
             }
@@ -346,14 +334,14 @@ export class NavigationHandler {
                     }
                     return
                 }
-                if (waitUntil === 'networkidle') {
-                    checkIdle()
+                if (idle) {
+                    idle.start(true)
                 } else {
                     done()
                 }
             }
             const onAbort = () => fail(navigationCancelled(actionExecuted))
-            const timeoutId = setTimeout(() => fail(navigationTimeout(true)), timeout)
+            const timeoutId = setTimeout(() => fail(idle?.timeout() ?? navigationTimeout(true)), timeout)
 
             chrome.webNavigation.onCommitted.addListener(onCommitted)
             chrome.webNavigation.onDOMContentLoaded.addListener(onDOMContentLoaded)
@@ -430,18 +418,73 @@ export class NavigationHandler {
         }
     }
 
+    private networkIdleWait(tabId: number, deadline: number, done: () => void, fail: (error: Error) => void) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let idleSince: number | undefined
+        let lastSequence: number | undefined
+        let loadObserved = false
+        const reset = () => {
+            clearTimeout(timer)
+            idleSince = undefined
+            loadObserved = false
+        }
+        const timeout = () =>
+            navigationTimeout(true, {
+                loadObserved,
+                pendingRequestCount: this.logManager.getPending(tabId)?.size ?? 0,
+                pendingUncertain:
+                    !this.logManager.isNetworkObserved(tabId) || this.logManager.isPendingUncertain(tabId),
+            })
+        const check = () => {
+            clearTimeout(timer)
+            const now = Date.now()
+            if (now >= deadline) {
+                fail(timeout())
+                return
+            }
+            if (!this.logManager.isNetworkObserved(tabId)) {
+                fail(new ExpectedOperationError('Network 观测已中断，无法判断 networkidle'))
+                return
+            }
+            if (this.logManager.getPending(tabId)?.size || this.logManager.isPendingUncertain(tabId)) {
+                idleSince = undefined
+            } else {
+                // 两次采样之间开始并结束的短请求也会中断静默窗口
+                const sequence = this.logManager.getNetwork(tabId).at(-1)?.sequence
+                if (idleSince === undefined || lastSequence !== sequence) {
+                    idleSince = now
+                    lastSequence = sequence
+                }
+                if (now - idleSince >= 500) {
+                    done()
+                    return
+                }
+            }
+            timer = setTimeout(check, Math.min(100, deadline - now))
+        }
+        return {
+            reset,
+            timeout,
+            start: (loaded: boolean) => {
+                loadObserved = loaded
+                check()
+            },
+        }
+    }
+
     private async runNavigationAction(
         tabId: number,
         waitUntil: WaitUntil,
         deadline: number,
         action: () => Promise<unknown>,
         expectedSameDocumentUrl?: string,
-        context?: ActionContext
+        context?: ActionContext,
+        reloadUrl?: string
     ): Promise<void> {
         assertNavigationActive(context)
         remainingNavigationTimeout(deadline)
         await this.prepareNetworkIdle(tabId, waitUntil, deadline, context)
-        const normalizedSameDocumentUrl = normalizeNavigationUrl(expectedSameDocumentUrl)
+        const normalizedUrl = normalizeNavigationUrl(expectedSameDocumentUrl ?? reloadUrl)
         let baselineDocumentId: string | null = null
         if (expectedSameDocumentUrl && typeof chrome.webNavigation.getFrame === 'function') {
             try {
@@ -465,22 +508,18 @@ export class NavigationHandler {
         let actionStarted = false
         let settled = false
         let currentDocumentId: string | null = null
-        let idleSince: number | null = null
-        let idleTimer: ReturnType<typeof setTimeout> | null = null
         let cancelWait: (error: Error) => void = () => {}
 
         const waitPromise = new Promise<void>((resolve, reject) => {
             const cleanup = () => {
                 clearTimeout(timeoutId)
-                if (idleTimer !== null) {
-                    clearTimeout(idleTimer)
-                }
+                idle?.reset()
                 chrome.webNavigation.onCommitted.removeListener(onCommitted)
                 chrome.webNavigation.onDOMContentLoaded.removeListener(onDOMContentLoaded)
                 chrome.webNavigation.onCompleted.removeListener(onCompleted)
                 chrome.webNavigation.onHistoryStateUpdated.removeListener(onSameDocumentNavigation)
                 chrome.webNavigation.onReferenceFragmentUpdated.removeListener(onSameDocumentNavigation)
-                if (normalizedSameDocumentUrl !== undefined) {
+                if (normalizedUrl !== undefined) {
                     chrome.webNavigation.onBeforeNavigate?.removeListener(onBeforeNavigate)
                     chrome.webNavigation.onErrorOccurred?.removeListener(onErrorOccurred)
                 }
@@ -503,37 +542,7 @@ export class NavigationHandler {
                 reject(error)
             }
             cancelWait = fail
-            const checkIdle = () => {
-                if (settled) {
-                    return
-                }
-                if (idleTimer !== null) {
-                    clearTimeout(idleTimer)
-                    idleTimer = null
-                }
-                const remaining = deadline - Date.now()
-                if (remaining <= 0) {
-                    fail(navigationTimeout(actionStarted))
-                    return
-                }
-                const pending = this.logManager.getPending(tabId)
-                if (!this.logManager.isNetworkObserved(tabId)) {
-                    fail(new ExpectedOperationError('Network 观测已中断，无法判断 networkidle'))
-                    return
-                }
-                const hasPending = pending !== undefined && pending.size > 0
-                const uncertain = this.logManager.isPendingUncertain(tabId)
-                if (hasPending || uncertain) {
-                    idleSince = null
-                } else if (idleSince === null) {
-                    idleSince = Date.now()
-                }
-                if (!hasPending && !uncertain && idleSince !== null && Date.now() - idleSince >= 500) {
-                    done()
-                    return
-                }
-                idleTimer = setTimeout(checkIdle, Math.min(100, remaining))
-            }
+            const idle = waitUntil === 'networkidle' ? this.networkIdleWait(tabId, deadline, done, fail) : null
             const documentMatches = (details: { tabId: number; frameId: number; documentId?: string }) =>
                 actionStarted &&
                 details.tabId === tabId &&
@@ -547,6 +556,9 @@ export class NavigationHandler {
                     details.frameId === 0 &&
                     typeof details.documentId === 'string'
                 ) {
+                    if (details.documentId !== currentDocumentId) {
+                        idle?.reset()
+                    }
                     currentDocumentId = details.documentId
                 }
             }
@@ -559,8 +571,8 @@ export class NavigationHandler {
                 if (!documentMatches(details)) {
                     return
                 }
-                if (waitUntil === 'networkidle') {
-                    checkIdle()
+                if (idle) {
+                    idle.start(true)
                 } else if (waitUntil === 'load') {
                     done()
                 }
@@ -569,9 +581,7 @@ export class NavigationHandler {
             const onBeforeNavigate = (details: chrome.webNavigation.WebNavigationBaseCallbackDetails) => {
                 if (actionStarted && details.tabId === tabId && details.frameId === 0) {
                     navigationStartedAt =
-                        normalizeNavigationUrl(details.url) === normalizedSameDocumentUrl
-                            ? details.timeStamp
-                            : undefined
+                        normalizeNavigationUrl(details.url) === normalizedUrl ? details.timeStamp : undefined
                 }
             }
             const onErrorOccurred = (details: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails) => {
@@ -591,6 +601,7 @@ export class NavigationHandler {
                         if (
                             startedAt !== navigationStartedAt ||
                             !frame?.errorOccurred ||
+                            !frame.documentId ||
                             frame.documentId !== details.documentId
                         ) {
                             return
@@ -603,7 +614,7 @@ export class NavigationHandler {
                                         message: `Chrome 导航失败: ${details.error}`,
                                         suggestion: '请检查网络和目标地址，回读当前页面状态后决定是否重新导航',
                                         context: {
-                                            url: details.url,
+                                            ...sanitizeUrl(details.url),
                                             errorText: details.error,
                                             actionExecuted: true,
                                             actionStatus: 'failed',
@@ -630,19 +641,20 @@ export class NavigationHandler {
                     details.frameId !== 0 ||
                     baselineDocumentId === null ||
                     details.documentId !== baselineDocumentId ||
-                    normalizeNavigationUrl(details.url) !== normalizedSameDocumentUrl
+                    (currentDocumentId !== null && currentDocumentId !== baselineDocumentId) ||
+                    normalizeNavigationUrl(details.url) !== normalizedUrl
                 ) {
                     return
                 }
-                if (waitUntil === 'networkidle') {
-                    checkIdle()
+                if (idle) {
+                    idle.start(false)
                 } else {
                     done()
                 }
             }
             const onAbort = () => fail(navigationCancelled(actionStarted))
             const timeoutId = setTimeout(
-                () => fail(navigationTimeout(actionStarted)),
+                () => fail(actionStarted && idle ? idle.timeout() : navigationTimeout(actionStarted)),
                 remainingNavigationTimeout(deadline)
             )
 
@@ -651,7 +663,7 @@ export class NavigationHandler {
             chrome.webNavigation.onCompleted.addListener(onCompleted)
             chrome.webNavigation.onHistoryStateUpdated.addListener(onSameDocumentNavigation)
             chrome.webNavigation.onReferenceFragmentUpdated.addListener(onSameDocumentNavigation)
-            if (normalizedSameDocumentUrl !== undefined) {
+            if (normalizedUrl !== undefined) {
                 chrome.webNavigation.onBeforeNavigate?.addListener(onBeforeNavigate)
                 chrome.webNavigation.onErrorOccurred?.addListener(onErrorOccurred)
             }

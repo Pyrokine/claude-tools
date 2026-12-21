@@ -326,11 +326,15 @@ export class ElementNotFoundError extends BrowserError {
  */
 export class NavigationTimeoutError extends BrowserError {
     readonly code = 'NAVIGATION_TIMEOUT'
-    readonly suggestion = '请检查网络连接，或增加超时时间'
+    readonly suggestion: string
     override readonly context: ErrorContext
 
     constructor(url: string, timeout: number) {
         super(`导航超时: ${sanitizeUrl(url).url} (${timeout}ms)`)
+        this.suggestion =
+            url === 'networkidle'
+                ? '用 browse(action="list") 核对当前页面，按需用 wait(for="element", target=…) 等待结果；仅需文档加载时，下一次导航可用 wait="load"'
+                : '请检查网络连接，或增加超时时间'
         this.context = { url, timeout }
     }
 }
@@ -452,6 +456,9 @@ function detectVisibilityHint(errorMessage: string): string | null {
         'capturevisibletab',
     ]
     if (keywords.some((kw) => msg.includes(kw))) {
+        if (/screenshot|capturevisibletab|capture (?:a )?hidden tab|截图/.test(msg)) {
+            return '后台页无法截图时，用 extract 读取受控页（managed=true）的内容，或在独立测试浏览器中截图'
+        }
         return (
             '此操作需要可见 tab，请确认目标是 managed 测试页，再使用 manage 的 activatePage 动作激活页面，' +
             '或使用 focusWindow 动作聚焦窗口'

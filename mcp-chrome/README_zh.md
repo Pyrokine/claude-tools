@@ -19,7 +19,7 @@ Chrome 浏览器自动化 MCP Server，双模式架构： **Extension 模式**�
 - **语义化定位**：11 种元素定位方式（role、text、label、css、css+文本组合、xpath、坐标等）
 - **自动等待**：内置可点击性、可输入性检测，基于 deadline 的超时预算机制
 - **双输入模式**：`precise`（debugger API，可绕过 CSP）或 `stealth`（JS 注入，无调试横幅）
-- **智能输出**：裸 `return` 语句自动 IIFE 包裹；大结果（>100KB）自动写入文件；`output` 对字符串写入原始文本
+- **智能输出**：裸 `return` 语句自动 IIFE 包裹；大结果自动写入文件；`output` 对字符串写入原始文本
 - **多服务器**：Extension 自动发现并同时连接多个 MCP Server 实例
 - **反检测**：可选的指纹伪装和行为模拟
 - **结构化错误**：每个错误包含 code、message、suggestion、context
@@ -355,7 +355,7 @@ Extension 将已识别的受限页诊断拒绝、已关闭弹窗、过期或类�
 已有 CDP 连接时，在创建或关闭浏览器前报告冲突，传入的启动设置会实际应用或明确拒绝
 
 Extension 特有：`list` 返回 flat `targets` 数组和树状 `windows`，每个 target 含 `managed`（Tab 是否由 MCP
-Chrome 受控）、`isActive`（该窗口中 Chrome 的活动 Tab）、`windowId`、`index`、`pinned`、`incognito`、`status`（`loading`/
+Chrome 受控）、`isActive`（该窗口中 Chrome 的活动 Tab）、`windowId`、`index`、`pinned`、`incognito`、`status`（`unloaded`/`loading`/
 `complete`），摘要模式返回 `windowCount` 和每个窗口按顺序排列的 `targetIds`，`details="full"`
 返回完整的页面与窗口原生属性；Chrome 有聚焦窗口时，`focusedWindowId` 指向该窗口，`activeTargetId`
 指向该窗口的活动页面；没有聚焦窗口时省略这两个字段，各窗口仍返回自己的 `activeTabId`；`defaultTargetId`
@@ -368,6 +368,15 @@ warning/error 和失败网络请求摘要，也覆盖首次 `open` 自动创建�
 事件；Extension 模式会等待当前文档完成、所有已跟踪响应 body 结束和 500
 ms 静默窗口，请求跟踪发生丢失时返回超时，不会误报空闲
 `open`、`back`、`forward` 和 `refresh` 支持指定 `targetId`，省略时使用默认目标；`attach` 和 `close` 必须传 `targetId`，`close` 只关闭指定页面，保留 CDP 连接
+
+`attach` 返回可获取的标签页状态，状态为 `unloaded` 时，已选中的标签页还没有可核验的文档
+传入 `expectedUrl` 或 `expectedRevision` 时，若 Extension 无法核验主文档，返回 `ACTION_PRECONDITION_FAILED` 和
+`reason="document_unavailable"`，页面保持原状；用 `browse list` 查看目标，待文档加载后重新核对 URL 和 revision
+
+对持续发送请求的页面，可用 `wait="load"` 等待文档加载，再用 `wait(for="element", target=…)` 等待目标内容
+指定 `networkidle` 时，短请求也会让 Extension 重新计算静默时间；服务端从剩余时间中预留最多 1%（上限 50 ms）供扩展返回结果
+等待超时时，`error.context.loadObserved` 表示等待期间是否观察到主文档加载完成，扩展回执还包含未完成请求数 `pendingRequestCount` 和跟踪是否不完整 `pendingUncertain`
+未收到回执时，操作状态保持未知，用 `browse list` 核对原目标后再决定是否重新导航；刷新时确认主文档加载失败则返回 `NAVIGATION_ERROR`
 
 Extension 模式的 `back/forward` 在可访问的主文档中逐项访问相邻历史，之前通过 `open`
 创建且没有用户交互的历史项也会保留；导航使用隔离环境中的浏览器 History API，页面保持后台，导航过程不附加 debugger
@@ -576,6 +585,10 @@ selector 语法错误、页面抛错或 reject 返回
 `actionStatus="completed"`、`failureStage="verification"` 和顶层 `retryable=false`，`postCondition.retryable`
 表示能否单独重试校验，验证同时受主动作总期限限制，总预算耗尽时不再发起检查
 CDP 中，脚本条件首次执行前，内置检查可以在原 iframe 中获取新的执行上下文；脚本条件执行后，后续校验仍在原文档中进行
+
+Extension 在后台页合成单击时，鼠标事件携带 `detail=1`，仅在 `mousedown` 后且页面允许默认行为时聚焦目标
+点击已完成但验证未匹配时，返回 `success=false` 和 `verificationStatus="not_matched"`，请先读取页面状态，避免重复点击
+要检查弹窗是否关闭，可在原页面和 frame 使用 `wait(for="element", target=…, state="hidden")` 等待隐藏或移除；仅接受从 DOM 移除时使用 `state="detached"`
 
 取消会中断验证读取和轮询等待，input 在后继排队动作开始前，有界尝试释放本请求新按下的键，保留请求开始前已按住的键，释放失败保留诊断
 
@@ -828,16 +841,21 @@ MiB，单次请求累计限制 8 MiB，目录导出逐张读取与写入，索�
 `metadata.format`、`width`、`height`、`dimensionSource`、`byteSize`、`fullPage`、`scale`、`clip` 与 `capabilities`
 
 截图限制为单边 16,384 像素、总计 12,000,000 像素、预计 RGBA 内存 48 MiB 与编码数据 25 MiB
-两种后端在采集前按设备像素比检查物理尺寸，返回或保存前再检查编码图像的实际宽高
-超限返回 `SCREENSHOT_BUDGET_EXCEEDED`，实际尺寸无法读取时返回 `SCREENSHOT_DIMENSIONS_UNAVAILABLE`
-实际宽高检查未通过时，错误会注明采集已完成，图像不返回、不保存
+两种后端在采集前按设备像素比检查物理尺寸，返回或保存前再检查编码图像的实际宽高和文件结构
+超限返回 `SCREENSHOT_BUDGET_EXCEEDED`，图片结构不完整或实际尺寸无法读取时返回 `SCREENSHOT_DIMENSIONS_UNAVAILABLE`
+输出检查失败时，错误会注明采集已完成，响应不含图像，已有文件保持不变
 
 基准 PNG 读取前检查文件大小，对比限制单个 PNG 为 25 MiB 与 12,000,000 像素
 解压输出与 scanline 长度须匹配已校验尺寸，损坏或异常膨胀的 PNG 返回错误
 用 `clip` 或 `scale` 缩小截图；截图符合采集预算但超过客户端的内联消息上限时，用 `output` 保存文件
 
-两种后端的截图和 diagnosticBundle 均报告 `hiddenTabScreenshot=false`，Extension 隐藏页返回
-`HIDDEN_TAB_SCREENSHOT`，截图保持活动标签页不变，整页截图保留当前视口与设备模拟
+`extract(type="screenshot")` 会直接尝试截取指定的后台页，保持当前活动标签页和窗口焦点不变
+隐藏页需要有可用画面，两种后端均不保证每次都能截图（`hiddenTabScreenshot=false`）
+Chrome 明确报告没有可用画面时，Extension 返回 `HIDDEN_TAB_SCREENSHOT`，可用 `extract` 读取页面内容，或在独立测试浏览器中检查画面
+截图请求发出后，若 Chrome 在期限内没有返回结果，Extension 报告 `actionStatus="unknown"`，已有输出文件保持不变
+可通过 `pageContext.targetRestoration` 查看原默认页是否恢复
+
+整页截图保留当前视口与设备模拟
 Extension 在截图区域超出视口时分区采集 PNG，保持页面尺寸与滚动位置，每块临时 PNG 和最终的 PNG、JPEG 或 WebP 分别检查编码大小
 几何读取、图像采集和输出绑定同一根文档与所选 iframe 文档，文档身份不匹配时返回 `SCREENSHOT_DOCUMENT_CHANGED`
 工具准备好截图与差异图后再写入目标路径，只有一个文件写入成功时，错误通过 `error.context.publishedOutputs` 返回已写入的路径
@@ -957,8 +975,8 @@ CDP idle 包含调用前已在途的页面请求，独立 idle 与同文档 `net
 Extension 的 precise 求值按 JSON 数组下标返回，空槽显示为 `null`；数组长度超过节点上限时返回
 `EVALUATE_RESULT_TOO_LARGE`，其中 `error.context.exceeded="nodes"`
 
-结果超过 100KB 时自动写入文件到受控的系统临时目录，返回文件路径和大小，返回 DOM 节点、`NodeList` 或 `HTMLCollection`
-时返回 `NON_SERIALIZABLE_EVALUATE_RESULT`，并提示改为返回 `textContent`、`outerHTML`
+省略 `output` 时，格式化后的 JSON 超过 100,000 个 UTF-16 代码单元，工具会自动将结果写入受控的系统临时目录，返回文件路径和保存的文本长度
+主文档或 iframe 中的脚本返回 DOM 节点、`NodeList` 或 `HTMLCollection` 时，工具报告 `NON_SERIALIZABLE_EVALUATE_RESULT`，并提示改为返回 `textContent`、`outerHTML`
 等简单字段，结果展开或序列化失败时返回 `actionExecuted=true`、`actionStatus="completed"` 和
 `failureStage="output"`，因为页面脚本已经完成，evaluate 即使在全局 `inputMode=stealth` 时也默认使用 `precise`，其
 `postCondition` 检查与主动作使用相同 evaluate mode，`postCondition` 不传时， `success=true`
@@ -1075,6 +1093,13 @@ Extension 的 `viewport`、`userAgent`、`emulate`、原始 `cdp` 和 precise `e
 页面，Chrome 内部页和 Extension 页继续受原生访问限制
 不带 `device` 的 `manage(action="emulate")`
 直接查询本地设备目录，无需有效页面，携带页面条件时明确拒绝；实际设置设备继续校验目标页面和条件
+
+#### `cdp` 截图文件输出
+
+用 `manage(action="cdp", cdpMethod="Page.captureScreenshot", targetId="…", cdpParams={format:"png"}, output="tmp:page.png")`
+直接保存截图，响应返回 `output` 路径和 `metadata` 中的格式、宽、高及字节数 `byteSize`，省去内联 Base64
+使用 `cwd:` 可将图片保存在服务工作目录下，写入前会检查图像尺寸和文档身份
+省略 `output` 时仍返回原始 `result.data`，其他 CDP 方法收到该参数时会在派发前拒绝请求
 
 #### `newPage`
 
@@ -1378,12 +1403,19 @@ RPC 在回包前取消时返回该 RPC 结果未知，Extension 在当前原生�
 ```
 
 用 `list` 加 `name` 读取单个工具的参数，返回的 `workspace` 用于诊断文件，`artifacts` 用于生成的产物
+要查看最近一次性能录制中的自定义轨道，从摘要的 `Custom tracks` 中取得轨道名，作为 `trackName` 传给 `performance_analyze_custom_track`
+
 要读取指定测试目录中的文件，在 Server 环境中把 `MCP_CHROME_DEVTOOLS_WORKSPACE` 设为该目录的绝对路径，目录中只保留获准诊断的文件
 
 为录屏或堆快照指定输出文件时，使用 `workspace` 或 `artifacts` 内已存在的父目录；路径中有符号链接时，以解析后的父目录为准
 `close` 清理浏览器运行所用的临时文件，已生成的产物仍可读取
-Server 退出后，下次启动诊断会话时会回收超过 24 小时的默认产物；需长期保留的文件请放入工作目录使用可选依赖 `chrome-devtools-mcp` 1.16.0 和本机无头 Chrome，诊断浏览器使用独立的页面 ID、配置目录和登录状态
-该浏览器禁用 DevTools 窗口和评论功能，省略该可选依赖安装时，其余浏览器工具仍可使用
+Server 退出后，下次启动诊断会话时会回收超过 24 小时的默认产物；需长期保留的文件请放入工作目录
+
+`devtools` 使用可选依赖 `chrome-devtools-mcp` 1.17.0 和本机无头 Chrome
+调用 `execute_webmcp_tool` 时请使用当前稳定版 Chrome，Chrome 158 的浏览器协议要求传入 `toolName`，会拒绝该版本 DevTools MCP 发送的 `toolId`，Chrome 159 支持这一参数
+
+诊断浏览器使用独立的页面 ID、配置目录和登录状态，禁用 DevTools 窗口和评论功能
+省略该可选依赖安装时，其余浏览器工具仍可使用
 已有 `browse` 或 `input` 受控页要上传时，在该页用 [Chrome 原生选文件](#chrome-原生选文件)
 
 ## 使用示例

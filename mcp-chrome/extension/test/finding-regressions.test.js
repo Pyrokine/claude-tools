@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { installDomHelpers } from '../../src/core/dom-helpers.ts';
+import { extractCdpValue } from '../../src/core/types.ts';
 import './browser-events.test.js';
 import './review-input.test.js';
 import './review-c31-wheel.test.js';
@@ -951,6 +952,143 @@ test('ER-04 iframe result serialization failures retain identity and never repla
         assert.equal(executions, 1);
     } finally {
         await unmarkManagedTab(tab.id);
+        restore();
+    }
+});
+
+test('precise iframe results keep DOM identity and release the original OOPIF group without replay', async () => {
+    const fixture = createTabManagementFixture();
+    const tabId = 5001;
+    const frame = { frameId: 3, parentFrameId: 0, documentId: 'child-doc', url: 'https://example.org/child' };
+    const target = { tabId, sessionId: 'child-session' };
+    const preparedContext = {
+        ...frame,
+        tabId,
+        cdpFrameId: 'child',
+        executionContextId: 7,
+        querySessionId: target.sessionId,
+    };
+    const calls = [];
+    const remote = { type: 'object', objectId: 'child-handle' };
+    const value = { input: [1, null, 'text', false], runs: 1 };
+    let response;
+    let read = () => ({ result: { type: 'object', value } });
+    fixture.chrome.webNavigation.getAllFrames = async () => [frame];
+    fixture.chrome.debugger.sendCommand = async (session, method, params) => {
+        calls.push({ session, method, params });
+        if (method === 'Runtime.evaluate') {
+            return params.returnByValue ? { result: { type: 'object', value: {} } } : response;
+        }
+        if (method === 'Runtime.callFunctionOn') {
+            return read();
+        }
+        return {};
+    };
+    const restore = installGlobals({ chrome: fixture.chrome });
+    try {
+        await markManagedTab(tabId);
+        const resolver = new FrameResolver({
+            ensureAttached: async () => {},
+            getExecutionContexts: () => [{ frameId: 'child', id: 7, isDefault: true, sessionId: target.sessionId }],
+        });
+        const run = (reply, signal) => {
+            calls.length = 0;
+            response = reply;
+            return resolver.evaluateInFrame(
+                {
+                    tabId,
+                    frameId: 3,
+                    preparedContext,
+                    expression: 'fixture()',
+                    returnByValue: true,
+                    staleContextRetry: 'readOnly',
+                },
+                createActionContext({ signal })
+            );
+        };
+        const checkCalls = (materialized) => {
+            assert.deepEqual(
+                calls.map(({ method }) => method),
+                ['Runtime.evaluate', ...(materialized ? ['Runtime.callFunctionOn'] : []), 'Runtime.releaseObjectGroup']
+            );
+            const first = calls[0].params;
+            assert.equal(first.expression, 'fixture()');
+            assert.equal(first.contextId, preparedContext.executionContextId);
+            assert.equal(first.returnByValue, false);
+            assert.equal(first.awaitPromise, true);
+            assert.ok(first.objectGroup);
+            for (const { session, params } of calls) {
+                assert.deepEqual(session, target);
+                assert.equal(params.objectGroup, first.objectGroup);
+            }
+            if (materialized) {
+                assert.equal(calls[1].params.objectId, remote.objectId);
+                assert.equal(calls[1].params.returnByValue, true);
+            }
+        };
+        for (const descriptor of [
+            { subtype: 'node', className: 'HTMLBodyElement' },
+            { className: 'NodeList' },
+            { className: 'HTMLCollection' },
+        ]) {
+            const reply = await run({ result: { ...remote, ...descriptor } });
+            assert.throws(() => extractCdpValue(reply.result), { code: 'NON_SERIALIZABLE_EVALUATE_RESULT' });
+            assert.equal(reply.result.className, descriptor.className);
+            assert.equal(reply.result.objectId, undefined);
+            assert.equal(reply.retryAttempted, false);
+            checkCalls(false);
+        }
+        assert.deepEqual(extractCdpValue((await run({ result: remote })).result), value);
+        checkCalls(true);
+        const bare = { type: 'function', value: {} };
+        read = () => ({ result: bare });
+        assert.deepEqual((await run({ result: { ...remote, type: 'function' } })).result, bare);
+        checkCalls(true);
+        const exceptionDetails = { text: 'Uncaught', exception: { ...remote, description: 'page failure' } };
+        assert.deepEqual((await run({ result: remote, exceptionDetails })).exceptionDetails, exceptionDetails);
+        checkCalls(false);
+        read = () => {
+            throw new Error('Execution context was destroyed.');
+        };
+        await assert.rejects(run({ result: remote }), (error) => {
+            const { context } = JSON.parse(error.message).error;
+            assert.equal(context.method, 'Runtime.callFunctionOn');
+            assert.equal(context.actionStatus, 'completed');
+            assert.equal(context.actionExecuted, true);
+            assert.equal(context.failureStage, 'output');
+            assert.equal(context.retryable, false);
+            return true;
+        });
+        checkCalls(true);
+        read = () => {
+            throw new Error("Object couldn't be returned by value");
+        };
+        await assert.rejects(run({ result: remote }), (error) => {
+            const { context } = JSON.parse(error.message).error;
+            assert.equal(context.reason, 'result_not_serializable');
+            assert.equal(context.actionExecuted, true);
+            assert.equal(context.actionStatus, 'unknown');
+            assert.equal(context.retryable, false);
+            return true;
+        });
+        checkCalls(true);
+        for (const duringRead of [false, true]) {
+            const pending = createDeferred();
+            const controller = new AbortController();
+            read = () => pending.promise;
+            const operation = run(duringRead ? { result: remote } : pending.promise, controller.signal);
+            await waitUntil(() => calls.length === (duringRead ? 2 : 1));
+            controller.abort();
+            try {
+                await assert.rejects(withinTestDeadline(operation, 'cancel frame evaluation'), /REQUEST_CANCELLED/);
+            } finally {
+                pending.resolve({ result: remote });
+            }
+            await waitUntil(() => calls.at(-1)?.method === 'Runtime.releaseObjectGroup');
+            checkCalls(duringRead);
+        }
+    } finally {
+        await unmarkManagedTab(tabId);
         restore();
     }
 });
@@ -1982,21 +2120,20 @@ test('CR-05 debugger accepts controlled blank pages without weakening restricted
         return { result: { value: 3 } };
     };
     const restore = installGlobals({ chrome: fixture.chrome });
+    const logs = new LogManager();
     try {
         await markManagedTab(5001);
-        // This case supplies only the DebuggerManager methods its path consumes. This case supplies only the LogManager
-        // methods its path consumes.
-        // noinspection JSCheckFunctionSignatures
-        const handler = new DebuggerHandler(
-            {
-                ensureAttached: async () => {
-                    ++attached;
-                },
-            },
-            {}
-        );
+        const manager = new DebuggerManager(logs);
+        manager.ensureAttached = async () => {
+            ++attached;
+        };
+        const handler = new DebuggerHandler(manager, logs);
+        const content = new ContentHandler(manager);
+        const document = () => content.screenshotDocument({ tabId: 5001 }, createActionContext());
         for (const url of ['about:blank', 'about:blank#owned', 'about:blank?owned']) {
             fixture.tabs.get(5001).url = url;
+            assert.deepEqual(await document(), { root: 'document-5001' });
+            await assert.rejects(() => assertScriptable(5001), /restricted URL/);
             assert.equal(
                 (await handler.debuggerSend({ tabId: 5001, method: 'Runtime.evaluate' }, createActionContext())).result
                     .value,
@@ -2005,6 +2142,7 @@ test('CR-05 debugger accepts controlled blank pages without weakening restricted
         }
         for (const url of ['chrome://settings', 'chrome-extension://other/frame.html', 'about:srcdoc']) {
             fixture.tabs.get(5001).url = url;
+            await assert.rejects(document, /restricted URL/);
             await assert.rejects(
                 () => handler.debuggerSend({ tabId: 5001, method: 'Runtime.evaluate' }, createActionContext()),
                 /restricted URL/
@@ -2012,6 +2150,7 @@ test('CR-05 debugger accepts controlled blank pages without weakening restricted
         }
         await unmarkManagedTab(5001);
         fixture.tabs.get(5001).url = 'about:blank';
+        await assert.rejects(document, /非托管/);
         await assert.rejects(
             () => handler.debuggerSend({ tabId: 5001, method: 'Runtime.evaluate' }, createActionContext()),
             /非托管/
@@ -2019,6 +2158,7 @@ test('CR-05 debugger accepts controlled blank pages without weakening restricted
         assert.equal(attached, 3);
         assert.equal(sent.length, 3);
     } finally {
+        globalThis.clearInterval(logs.sweepTimer);
         await unmarkManagedTab(5001);
         restore();
     }
@@ -6100,6 +6240,51 @@ test('C20 accessibility state never reads hidden/password/file values and retain
     }
 });
 
+test('background screenshots use only the managed target and preserve real capture errors', async () => {
+    const { chrome, tabs } = createTabManagementFixture();
+    const tabId = 5001;
+    const tab = tabs.get(tabId);
+    tab.active = false;
+    const captured = [];
+    let result = { data: 'AA==' };
+    const viewport = { width: 320, height: 240, devicePixelRatio: 1 };
+    chrome.scripting.executeScript = async () => [{ result: viewport }];
+    chrome.tabs.update = chrome.tabs.captureVisibleTab = async () => assert.fail('unexpected foreground access');
+    chrome.debugger.sendCommand = async (target, method) => {
+        assert.equal(target.tabId, tabId);
+        if (method === 'Runtime.evaluate') {
+            return { result: { value: { ...viewport, visibility: 'hidden', captureWidth: 320, captureHeight: 240 } } };
+        }
+        assert.equal(method, 'Page.captureScreenshot');
+        captured.push(target.tabId);
+        if (result instanceof Error) {
+            throw result;
+        }
+        return result;
+    };
+    const restore = installGlobals({ chrome });
+    try {
+        await markManagedTab(tabId);
+        const content = new ContentHandler({ ensureAttached: async () => {} });
+        const capture = () => content.screenshot({ tabId }, createActionContext());
+        assert.deepEqual(await capture(), { format: 'png', data: 'AA==' });
+        result = new Error('Unable to capture screenshot');
+        await assert.rejects(capture, (error) => {
+            const detail = JSON.parse(error.message).error;
+            assert.equal(detail.code, 'HIDDEN_TAB_SCREENSHOT');
+            assert.doesNotMatch(detail.suggestion, /activatePage|focusWindow/);
+            return true;
+        });
+        result = new Error('Debugger detached');
+        await assert.rejects(capture, /Debugger detached/);
+        assert.deepEqual(captured, [tabId, tabId, tabId]);
+        assert.equal(tab.active, false);
+    } finally {
+        await unmarkManagedTab(tabId);
+        restore();
+    }
+});
+
 test('M23-C01 Extension viewport rechecks physical dimensions after debugger attachment', async () => {
     const tab = { id: 1956, url: 'https://example.com/owned' };
     let mobile = false;
@@ -6322,6 +6507,7 @@ test('R-CH-02 and R-CH-04 late stages stop screenshot work and release acquired 
     const tab = { id: 1958, url: 'https://example.com/owned' };
     for (const [stage, outcome, nextStage, expectedClosed] of [
         ['viewport', 'timeout', 'native', 0],
+        ['native', 'timeout', 'decode', 0],
         ['native', 'cancel', 'decode', 0],
         ['decode', 'timeout', 'draw', 1],
         ['encode', 'cancel', 'buffer', 2],
@@ -6418,7 +6604,21 @@ test('R-CH-02 and R-CH-04 late stages stop screenshot work and release acquired 
                     timeout: 'TIMEOUT',
                     navigation: 'SCREENSHOT_DOCUMENT_CHANGED',
                 };
-                await assert.rejects(screenshot, (error) => JSON.parse(error.message).error.code === code[outcome]);
+                await assert.rejects(screenshot, (error) => {
+                    const detail = JSON.parse(error.message).error;
+                    assert.equal(detail.code, code[outcome]);
+                    if (outcome !== 'navigation') {
+                        const status =
+                            stage === 'viewport' ? 'not_started' : stage === 'native' ? 'unknown' : 'partial';
+                        assert.equal(detail.context.actionStatus, status);
+                        assert.equal(
+                            detail.context.actionExecuted,
+                            stage === 'native' ? 'unknown' : stage !== 'viewport'
+                        );
+                        assert.equal(detail.context.retryable, false);
+                    }
+                    return true;
+                });
                 assert.equal(phases.at(-1), stage);
                 assert.equal(phases.includes(nextStage), false);
                 assert.equal(closed, expectedClosed);
@@ -8746,6 +8946,49 @@ test('A-01 conditional pageMetadata validates before dispatch and waits for the 
     }
 });
 
+test('conditional navigation on an unloaded tab reports the missing document without dispatch', async () => {
+    const { chrome, tabs, calls } = createTabManagementFixture();
+    const tabId = 5001;
+    const tab = tabs.get(tabId);
+    const restore = installGlobals({ chrome });
+    const handler = new ActionHandler();
+    try {
+        await markManagedTab(tabId);
+        const args = { tabId, url: 'https://example.com/next', expectedUrl: tab.url };
+        for (const unavailableAt of [1, 2, 3]) {
+            let reads = 0;
+            tab.status = 'complete';
+            chrome.webNavigation.getFrame = async () => {
+                if (++reads < unavailableAt) {
+                    return { documentId: 'current', url: tab.url };
+                }
+                tab.status = 'unloaded';
+                return null;
+            };
+            await assert.rejects(handler.execute('navigate', args, createActionContext()), (error) => {
+                const { code, context } = JSON.parse(error.message).error;
+                assert.equal(code, 'ACTION_PRECONDITION_FAILED');
+                assert.equal(context.tabStatus, 'unloaded');
+                assert.equal(context.reason, 'document_unavailable');
+                assert.equal(context.failureStage, 'precondition');
+                assert.equal(context.actionExecuted, false);
+                assert.equal(context.actionStatus, 'not_started');
+                assert.equal(context.retryable, false);
+                return true;
+            });
+            assert.equal(reads, unavailableAt);
+        }
+        assert.equal(
+            calls.some((call) => call.method === 'tabs.update'),
+            false
+        );
+    } finally {
+        globalThis.clearInterval(handler.logManager.sweepTimer);
+        await unmarkManagedTab(tabId);
+        restore();
+    }
+});
+
 test('A-01 pageMetadata rejects an already mismatched bound page without changing the stored metadata', async () => {
     const { chrome, tabs } = createTabManagementFixture();
     const restore = installGlobals({ chrome });
@@ -10533,6 +10776,7 @@ test('C08 navigation wait observes live completion when getFrame has no document
                 // noinspection JSCheckFunctionSignatures -- This case supplies the LogManager queries used by networkidle.
                 const handler = new NavigationHandler({
                     getPending: () => undefined,
+                    getNetwork: () => [],
                     isPendingUncertain: () => false,
                     isNetworkObserved: () => true,
                 });
@@ -10740,6 +10984,7 @@ test('C08 networkidle rejects while requests remain pending and honors the quiet
     try {
         const logManager = {
             getPending: () => pending,
+            getNetwork: () => [],
             isPendingUncertain: () => false,
             isNetworkObserved: () => true,
         };
@@ -12224,6 +12469,16 @@ test('CH-22 window screenshot rejects A to B to A and always releases activation
             },
         });
         const request = { tabId: tab.id };
+        tab.active = false;
+        await assert.rejects(handler.screenshot(request, createActionContext()), (error) => {
+            const detail = JSON.parse(error.message).error;
+            assert.equal(detail.code, 'DEBUGGER_BLOCKED_SCREENSHOT_UNAVAILABLE');
+            assert.doesNotMatch(detail.suggestion, /activatePage|focusWindow/);
+            return true;
+        });
+        assert.equal(captures, 0);
+        assert.equal(onActivated.size, 0);
+        tab.active = true;
         assert.equal((await handler.screenshot(request, createActionContext())).degraded, true);
         assert.equal(onActivated.size, 0);
         viewport.devicePixelRatio = 3;
@@ -12242,10 +12497,12 @@ test('CH-22 window screenshot rejects A to B to A and always releases activation
         const abort = new globalThis.AbortController();
         cancel = () => abort.abort();
         const before = queries;
-        await assert.rejects(
-            handler.screenshot(request, createActionContext({ signal: abort.signal })),
-            /REQUEST_CANCELLED/
-        );
+        await assert.rejects(handler.screenshot(request, createActionContext({ signal: abort.signal })), (error) => {
+            const detail = JSON.parse(error.message).error;
+            assert.equal(detail.code, 'REQUEST_CANCELLED');
+            assert.equal(detail.context.actionStatus, 'unknown');
+            return true;
+        });
         assert.equal(queries, before);
         assert.equal(onActivated.size, 0);
     } finally {
@@ -12370,7 +12627,7 @@ test('CH-23 precise touch uses one document and local coordinates through start 
 
 test('CH-16 strict client authenticates every payload and rejects raw injection, reflection and replay', async () => {
     FakeWebSocket.instances = [];
-    const token = 'owned-synthetic-token';
+    const token = globalThis.crypto.randomUUID();
     const instanceId = 'a'.repeat(32);
     const port = 19222;
     const hmac = async (key, payload) => {
@@ -12802,6 +13059,7 @@ async function navigationCancellationFixture(t) {
     // noinspection JSCheckFunctionSignatures -- This model supplies the network queries consumed by NavigationHandler.
     const handler = new NavigationHandler(
         {
+            getNetwork: () => [],
             getPending: () => {
                 reads.set('idle', (reads.get('idle') ?? 0) + 1);
                 return state.pending;

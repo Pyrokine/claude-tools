@@ -78,6 +78,9 @@ async function fixture(mode, run) {
                 emit('Page.frameNavigated', { frame: { id: 'owned-main', loaderId: 'next-loader' } });
             }
             emit('Page.lifecycleEvent', { frameId: 'owned-main', loaderId: 'next-loader', name: 'load' });
+            if (state.idleLoader) {
+                emit('Page.lifecycleEvent', { frameId: 'owned-main', loaderId: state.idleLoader, name: 'networkIdle' });
+            }
         }
         state.afterCompletion?.();
     };
@@ -106,6 +109,11 @@ async function fixture(mode, run) {
                 }
                 if (method === 'Target.getTargets') {
                     return reply({ targetInfos: [tab] });
+                }
+                if (method === 'Runtime.evaluate' && state.completed) {
+                    return reply({
+                        result: { type: 'object', value: { title: tab.title, url: tab.url, inspected: true } },
+                    });
                 }
                 if (method === 'Page.getNavigationHistory') {
                     return reply({ currentIndex: state.historyIndex ?? 1, entries: [{ id: 1 }, { id: 2 }, { id: 3 }] });
@@ -161,6 +169,9 @@ async function fixture(mode, run) {
                 case 'tabs_get':
                     data = tab;
                     break;
+                case 'network_challenge_state':
+                    data = { challengeRequired: false };
+                    break;
                 case 'browser_events':
                     if (message.params.command.view === 'requestBody') {
                         bridge.httpServer.handleMessage(
@@ -172,6 +183,12 @@ async function fixture(mode, run) {
                     break;
                 case 'navigate':
                 case 'reload':
+                    if (state.navigationError) {
+                        bridge.httpServer.handleMessage(
+                            JSON.stringify({ id: message.id, success: false, error: state.navigationError })
+                        );
+                        return;
+                    }
                     state.completed = true;
                     data = tab;
                     break;
@@ -204,7 +221,7 @@ async function fixture(mode, run) {
         inspectChallenge: async () => ({ title: 'Owned page', url: tab.url, inspected: true }),
     });
     try {
-        return await run({ unified, session, bridge, client, requests, state });
+        return await run({ unified, session, bridge, client, requests, state, tab });
     } finally {
         for (const callback of client.callbacks.values()) {
             callback.reject(new Error('fixture cleanup'));
@@ -276,6 +293,126 @@ for (const mode of ['extension', 'cdp']) {
         });
     }
 }
+
+test('browse preserves document checks after selecting an unloaded Extension tab', async () => {
+    await fixture('extension', async ({ requests, state, tab }) => {
+        const browse = registered(registerBrowseTool);
+        tab.status = 'unloaded';
+        const attached = await browse({ action: 'attach', targetId: '101' });
+        assert.equal(attached.body.activated, false);
+        assert.equal(attached.body.status, 'unloaded');
+        assert.match(attached.body.note, /文档/);
+        const request = { action: 'open', url: 'https://example.com/next', expectedUrl: tab.url };
+        const stale = await browse({ ...request, expectedRevision: 'stale' });
+        assert.equal(stale.body.error.code, 'ACTION_PRECONDITION_FAILED');
+        assert.deepEqual(stale.body.error.context.mismatchedConditions, ['revision']);
+        assert.equal(mutations(requests).length, 0);
+        state.navigationError = 'ACTION_PRECONDITION_FAILED: 无法确认页面文档，未执行动作';
+        const { response, body } = await browse(request);
+        assert.equal(response.isError, true);
+        assert.equal(body.error.code, 'ACTION_PRECONDITION_FAILED');
+        assert.equal(body.error.context.actionExecuted, false);
+        assert.equal(body.error.context.actionStatus, 'not_started');
+        assert.equal(body.error.context.failureStage, 'precondition');
+        assert.equal(body.error.context.retryable, false);
+        assert.match(body.error.suggestion, /browse.*list/);
+        assert.equal(mutations(requests).length, 1);
+        assert.equal(mutations(requests)[0].params.expectedUrl, tab.url);
+        assert.equal(state.completed, false);
+        assert.ok(!requests.some(({ action }) => action === 'tabs_activate' || action === 'tabs_create'));
+
+        tab.status = 'complete';
+        state.navigationError = undefined;
+        const next = await browse(request);
+        assert.equal(next.body.success, true);
+        assert.deepEqual(
+            mutations(requests).map(({ params }) => params.expectedUrl),
+            [tab.url, tab.url]
+        );
+    });
+});
+
+test('browse networkidle distinguishes a matching CDP load from idle, refusal and no load', async () => {
+    for (const result of ['load', 'idle', 'no-load', 'rejected']) {
+        await fixture('cdp', async ({ state, requests }) => {
+            state.complete = result !== 'no-load';
+            state.rejectAction = result === 'rejected';
+            state.idleLoader = result === 'idle' ? 'next-loader' : 'old-loader';
+            const { response, body } = await registered(registerBrowseTool)({
+                action: 'refresh',
+                wait: 'networkidle',
+                timeout: 150,
+            });
+            assert.equal(mutations(requests).length, 1);
+            if (result === 'idle') {
+                assert.equal(body.success, true);
+            } else if (result === 'rejected') {
+                assert.equal(body.error.code, 'CDP_ERROR');
+                assert.match(body.error.message, /Navigation rejected/);
+            } else {
+                assert.equal(response.isError, true);
+                assert.equal(body.error.code, 'NAVIGATION_TIMEOUT');
+                assert.equal(body.error.context.waitUntil, 'networkidle');
+                assert.equal(body.error.context.url, undefined);
+                assert.equal(body.error.context.loadObserved, result === 'load');
+                assert.equal(body.error.context.actionStatus, 'unknown');
+                assert.equal(body.error.context.retryable, false);
+                assert.match(body.error.suggestion, /wait="load"/);
+            }
+        });
+    }
+});
+
+test('browse explains a legacy Extension navigation timeout only for explicit networkidle', async () => {
+    await fixture('extension', async ({ state, requests }) => {
+        const browse = registered(registerBrowseTool);
+        const context = { actionExecuted: true, actionStatus: 'unknown', retryable: false };
+        const error = { code: 'TIMEOUT', message: 'Navigation timeout', context };
+        state.navigationError = JSON.stringify({ error });
+        const idle = await browse({ action: 'refresh', wait: 'networkidle' });
+        assert.equal(idle.response.isError, true);
+        assert.equal(idle.body.error.code, 'TIMEOUT');
+        assert.deepEqual(idle.body.error.context, { ...context, waitUntil: 'networkidle' });
+        assert.match(idle.body.error.suggestion, /wait="load"/);
+        const load = await browse({ action: 'refresh', wait: 'load' });
+        assert.deepEqual(load.body.error, error);
+        assert.equal(mutations(requests).length, 2);
+    });
+});
+
+test('Extension networkidle reserves time for the timeout report within the caller deadline', async () => {
+    await fixture('extension', async ({ bridge, requests }) => {
+        for (const waitUntil of ['load', 'networkidle']) {
+            const deadline = Date.now() + 10000;
+            await bridge.httpServer.sendCommand('reload', { tabId: 101, deadline, waitUntil }, 10000);
+            assert.equal(requests.at(-1).params.deadline, deadline - (waitUntil === 'networkidle' ? 50 : 0));
+        }
+    });
+});
+
+test('browse networkidle keeps a missing Extension reply unknown and stops further reads', async () => {
+    await fixture('extension', async ({ state, requests }) => {
+        state.hold = 'reload';
+        const { response, body } = await registered(registerBrowseTool)({
+            action: 'refresh',
+            wait: 'networkidle',
+            timeout: 150,
+        });
+        assert.equal(response.isError, true);
+        assert.equal(body.error.code, 'EXECUTION_RESULT_UNKNOWN');
+        assert.equal(body.error.context.failureStage, 'rpc');
+        assert.equal(body.error.context.waitUntil, 'networkidle');
+        assert.equal(body.error.context.loadObserved, undefined);
+        assert.equal(body.error.context.actionExecuted, 'unknown');
+        assert.equal(body.error.context.actionStatus, 'unknown');
+        assert.equal(body.error.context.retryable, false);
+        assert.match(body.error.suggestion, /browse.*list/);
+        assert.deepEqual(
+            requests.map(({ action, type }) => action ?? type),
+            ['page_snapshot', 'reload', 'cancel']
+        );
+    });
+});
 
 test('extract reports that the before snapshot never replied and makes no later browser reads', async () => {
     await fixture('extension', async ({ bridge, requests, state }) => {

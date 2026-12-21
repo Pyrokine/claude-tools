@@ -18,7 +18,8 @@ const expectedTools = `
     get_heapsnapshot_object_details get_heapsnapshot_retainers get_heapsnapshot_retaining_paths
     get_heapsnapshot_summary get_network_request handle_dialog hover install_extension lighthouse_audit
     list_3p_developer_tools list_console_messages list_extensions list_network_requests list_pages
-    list_webmcp_tools mock_network navigate_page new_page performance_analyze_insight performance_start_trace
+    list_webmcp_tools mock_network navigate_page new_page performance_analyze_custom_track
+    performance_analyze_insight performance_start_trace
     performance_stop_trace press_key query_heapsnapshot_objects reload_extension remove_network_mock
     resize_page screencast_start screencast_stop select_page set_logpoints take_heapsnapshot take_screenshot
     take_snapshot trigger_extension_action type_text uninstall_extension upload_file wait_for
@@ -147,7 +148,7 @@ test('DevTools lists the pinned upstream MCP catalog in pages without launching 
     let cursor;
     do {
         const page = json(await request({ action: 'list', pageSize: 7, cursor }));
-        assert.equal(page.version, '1.16.0');
+        assert.equal(page.version, '1.17.0');
         assert.ok(page.tools.length <= 7);
         received.push(...page.tools.map(({ name }) => name));
         cursor = page.nextCursor;
@@ -572,6 +573,10 @@ test(
             assert.ok((await stat(path)).size > 0);
         }
         await onPage('performance_start_trace', { reload: true, autoStop: false });
+        await evaluate(`() => performance.measure('Render fixture', {
+            start: performance.now() - 1, duration: 1,
+            detail: { devtools: { dataType: 'track-entry', track: 'Fixture rendering' } }
+        }).duration`);
         const tracePath = join(workspace, 'trace.json.gz');
         const trace = await onPage('performance_stop_trace', { filePath: tracePath });
         assert.ok((await stat(tracePath)).size > 0);
@@ -579,6 +584,10 @@ test(
         assert.ok(insightSetId, text(trace));
         const insight = await onPage('performance_analyze_insight', { insightSetId, insightName: 'DocumentLatency' });
         assert.match(insight.structuredContent.traceInsight, /Document request latency|DocumentLatency/i);
+        const trackName = 'Fixture rendering';
+        assert.ok(trace.structuredContent.traceSummary.includes(trackName), text(trace));
+        const track = await onPage('performance_analyze_custom_track', { trackName });
+        assert.match(track.structuredContent.traceCustomTrack, /Render fixture/);
 
         await testMemory(call, pageId, workspace);
         await testExtensions(call, request, pageId, workspace);

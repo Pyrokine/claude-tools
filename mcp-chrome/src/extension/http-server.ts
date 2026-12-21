@@ -104,21 +104,33 @@ export function isReadOnlyRpcAction(action: string): boolean {
     return READ_ONLY_RPC_ACTIONS.has(action)
 }
 
-function missingCommandResponse(action: string, reason: string, source: 'budget' | 'cancelled' | 'transport'): Error {
+const NETWORK_IDLE_HINT =
+    '用 browse(action="list") 核对页面，勿自动重放；仅需文档加载时下次可用 wait="load"，再等待目标元素'
+
+function missingCommandResponse(
+    action: string,
+    reason: string,
+    source: 'budget' | 'cancelled' | 'transport',
+    networkIdle = false
+): Error {
     if (isReadOnlyRpcAction(action)) {
         return new ExtensionReadError(action, reason, source)
     }
-    const error = new StructuredToolError('EXECUTION_RESULT_UNKNOWN', reason, '请回读实际页面，勿自动重放操作', {
+    const idle = source === 'budget' && networkIdle
+    const suggestion = idle ? `未收到 networkidle 导航回执，${NETWORK_IDLE_HINT}` : '请回读实际页面，勿自动重放操作'
+    const error = new StructuredToolError('EXECUTION_RESULT_UNKNOWN', reason, suggestion, {
         actionExecuted: 'unknown',
         actionStatus: 'unknown',
         retryable: false,
         failureStage: 'rpc',
+        ...(idle ? { waitUntil: 'networkidle' } : {}),
     })
     return source === 'transport' ? error : setErrorSource(error, source)
 }
 
 interface MessageHandler {
     action: string
+    networkIdle: boolean
     resolve: (value: unknown) => void
     reject: (error: Error) => void
     timeout: NodeJS.Timeout
@@ -173,7 +185,7 @@ class ExtensionStructuredError extends StructuredToolError {
     }
 }
 
-function parseExtensionError(error: string | undefined): Error {
+function parseExtensionError(error: string | undefined, networkIdle: boolean): Error {
     const raw = error ?? 'Unknown error'
     try {
         const parsed = JSON.parse(raw) as {
@@ -181,6 +193,19 @@ function parseExtensionError(error: string | undefined): Error {
         }
         if (typeof parsed.error?.code === 'string' && typeof parsed.error.message === 'string') {
             const context = parsed.error.context
+            if (
+                networkIdle &&
+                parsed.error.code === 'TIMEOUT' &&
+                parsed.error.message === 'Navigation timeout' &&
+                context !== null &&
+                typeof context === 'object' &&
+                'actionExecuted' in context &&
+                context.actionExecuted === true
+            ) {
+                // 旧扩展只报告导航超时，保留加载状态未知
+                parsed.error.suggestion ??= NETWORK_IDLE_HINT
+                parsed.error.context = { waitUntil: 'networkidle', ...context }
+            }
             if (
                 parsed.error.code === 'CDP_ERROR' &&
                 context !== null &&
@@ -277,7 +302,7 @@ export class ExtensionHttpServer extends EventEmitter {
         const scope = cleanup ? undefined : requestScope
         const signal = scope?.signal
         signal?.throwIfAborted()
-        const suppliedDeadline = (params as { deadline?: number } | null)?.deadline
+        const { deadline: suppliedDeadline, waitUntil } = (params ?? {}) as { deadline?: number; waitUntil?: unknown }
         const deadline = Math.min(
             Date.now() + (requestTimeout ?? REQUEST_TIMEOUT),
             scope?.deadline ?? Infinity,
@@ -303,7 +328,14 @@ export class ExtensionHttpServer extends EventEmitter {
         return new Promise((resolve, reject) => {
             const messageId = this.generateId()
             const condition = this.actionConditionProvider?.(action, params)
-            const message = { id: messageId, action, params: { ...(params as object), ...condition, deadline } }
+            const networkIdle = (action === 'navigate' || action === 'reload') && waitUntil === 'networkidle'
+            // 在请求期限内给扩展留出返回等待状态的时间
+            const replyBudget = networkIdle || action === 'screenshot' ? Math.min(50, Math.floor(remaining / 100)) : 0
+            const message = {
+                id: messageId,
+                action,
+                params: { ...(params as object), ...condition, deadline: deadline - replyBudget },
+            }
             const finishError = (reason: string, source: 'budget' | 'cancelled') => {
                 const handler = this.messageHandlers.get(messageId)
                 if (!handler) {
@@ -319,7 +351,7 @@ export class ExtensionHttpServer extends EventEmitter {
                     }
                 }
                 const error = handler.sent
-                    ? missingCommandResponse(handler.action, reason, source)
+                    ? missingCommandResponse(handler.action, reason, source, handler.networkIdle)
                     : setErrorSource(new Error(reason), source)
                 if (scope && source === 'budget') {
                     scope.budgetError ??= error
@@ -333,6 +365,7 @@ export class ExtensionHttpServer extends EventEmitter {
             )
             const handler: MessageHandler = {
                 action,
+                networkIdle,
                 resolve: (result) => {
                     if (inputAction && (result as { success?: boolean } | null)?.success !== false) {
                         inputAction.acknowledged = true
@@ -791,7 +824,7 @@ export class ExtensionHttpServer extends EventEmitter {
                 if (message.success) {
                     handler.resolve(message.data)
                 } else {
-                    const error = parseExtensionError(message.error)
+                    const error = parseExtensionError(message.error, handler.networkIdle)
                     if (
                         error instanceof ExtensionStructuredError &&
                         (error.code === 'TIMEOUT' || error.code === 'REQUEST_CANCELLED') &&

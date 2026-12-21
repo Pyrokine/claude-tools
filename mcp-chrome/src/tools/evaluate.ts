@@ -154,7 +154,11 @@ export function classifyEvaluateActionError(error: unknown): {
         if (error.context.phase === 'command' && error.context.reason === 'result_not_serializable') {
             return { actionExecuted: true, actionStatus: 'unknown', retryable: false }
         }
-        if (source === 'context' && isNativeExecutionResultUnknown(error)) {
+        if (
+            source === 'context' &&
+            error.context.actionStatus !== 'completed' &&
+            isNativeExecutionResultUnknown(error)
+        ) {
             return { actionExecuted: 'unknown', actionStatus: 'unknown', retryable: false }
         }
     }

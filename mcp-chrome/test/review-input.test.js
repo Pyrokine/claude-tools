@@ -143,6 +143,92 @@ test('Extension checks a transient cover again before dispatching one click', as
     );
 });
 
+test('a background click is sent once even when a dialog stays in the DOM', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    const detached = `document.querySelectorAll('[role="dialog"]').length === 0`;
+    const hidden = `Array.from(document.querySelectorAll('[role="dialog"]')).every(d => d.hidden)`;
+    for (const [outcome, script, status] of [
+        ['removed', detached, 'matched'],
+        ['hidden', detached, 'not_matched'],
+        ['hidden', hidden, 'matched'],
+        ['visible', hidden, 'not_matched'],
+        ['visible', '() => { throw new Error("verification failed") }', 'error'],
+        ['blocked', detached, 'unavailable'],
+    ]) {
+        const dialog = { hidden: false };
+        const dialogs = [dialog];
+        const clicks = [];
+        const driver = {
+            checkActionability: async () =>
+                outcome === 'blocked' ? { success: false, reason: 'pointer-events-none' } : { success: true },
+            actionableClick: async (refId, force) => {
+                clicks.push({ refId, force });
+                if (outcome === 'removed') {
+                    dialogs.pop();
+                }
+                dialog.hidden = outcome === 'hidden';
+                return { success: true };
+            },
+        };
+        await withInput(
+            {
+                inputMode: 'precise',
+                isExtensionConnected: () => true,
+                getDriver: async () => driver,
+                find: async () => [{ refId: 'cancel' }],
+                mouseClick: async () => {
+                    throw new StructuredToolError('NATIVE_INPUT_UNAVAILABLE', 'background tab', '', {
+                        actionExecuted: false,
+                    });
+                },
+                evaluate: async (code, _mode, _timeout, args) => {
+                    if (!args) {
+                        return { x: 20, y: 30, width: 80, height: 30 };
+                    }
+                    return vm.runInNewContext(`(${code})`, { document: { querySelectorAll: () => dialogs } })(...args);
+                },
+            },
+            async (handler) => {
+                const pending = handler({
+                    targetId: '801',
+                    expectedUrl: 'https://example.com/input',
+                    events: [{ type: 'click', target: { css: '[role="dialog"] button', text: 'Cancel', exact: true } }],
+                    postCondition: { script, timeout: 80 },
+                });
+                await new Promise((resolve) => setImmediate(resolve));
+                t.mock.timers.tick(80);
+                const response = await pending;
+                const body = JSON.parse(response.content[0].text);
+                assert.equal(body.retryable, false);
+                assert.equal(body.verificationStatus, status);
+                if (outcome === 'blocked') {
+                    assert.equal(body.error.code, 'ACTIONABILITY_FAILED');
+                    assert.match(body.error.message, /pointer-events-none/);
+                    assert.equal(body.actionExecuted, false);
+                    assert.equal(body.eventsExecuted, 0);
+                    assert.equal(body.hint, undefined);
+                    assert.deepEqual(clicks, []);
+                    return;
+                }
+                assert.deepEqual(clicks, [{ refId: 'cancel', force: false }]);
+                assert.equal(body.actionExecuted, true);
+                assert.equal(body.actionStatus, 'completed');
+                assert.equal(body.eventsExecuted, 1);
+                assert.match(body.warnings[0], /isTrusted=false/);
+                assert.equal(body.success, status === 'matched');
+                assert.equal(body.failureStage, status === 'matched' ? undefined : 'verification');
+                assert.equal(body.postCondition.retryable, status === 'not_matched');
+                if (status === 'not_matched') {
+                    assert.match(body.hint, /wait.*hidden.*detached/);
+                    assert.doesNotMatch(body.hint, /force|activatePage/);
+                } else {
+                    assert.equal(body.hint, undefined);
+                }
+            }
+        );
+    }
+});
+
 test('CDP background element clicks keep actionability and report synthetic dispatch', async (t) => {
     for (const scenario of [
         { name: 'hidden', synthetic: true },
@@ -1429,6 +1515,8 @@ test('G064 element actionability reasons do not suggest foreground activation', 
         ).content[0].text
     );
     assert.match(pageHidden.hint, /managed/);
+    assert.match(pageHidden.hint, /extract/);
+    assert.doesNotMatch(pageHidden.hint, /activatePage|focusWindow/);
 });
 
 test('G090 text, selector and URL reads recover native context/object loss without replaying actions', async () => {

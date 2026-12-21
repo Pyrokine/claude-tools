@@ -328,11 +328,16 @@ try {
     observerSession = (
         await observer.send('Target.attachToTarget', { targetId: session.currentTargetId, flatten: true })
     ).sessionId
-    await until(
-        async () =>
-            await read(`location.href === ${JSON.stringify(url)} && document.readyState === 'complete' &&
-        document.querySelector('#ready') !== null && Array.isArray(globalThis.events) && globalThis.held instanceof Set`)
-    )
+    const waitForTestPage = (targetSession) =>
+        until(() =>
+            read(
+                `location.href === ${JSON.stringify(url)} && document.readyState === 'complete' &&
+                 document.querySelector('#ready') !== null &&
+                 Array.isArray(globalThis.events) && globalThis.held instanceof Set`,
+                targetSession
+            )
+        )
+    await waitForTestPage(observerSession)
     server = new McpServer({ name: 'c31f6-lifecycle', version: '1.0.0' })
     const register = server.registerTool.bind(server)
     server.registerTool = (name, config, handler) =>
@@ -986,7 +991,7 @@ try {
                 const targetId = (await observer.send('Target.createTarget', { url, background: true })).targetId
                 const targetSession = (await observer.send('Target.attachToTarget', { targetId, flatten: true }))
                     .sessionId
-                await until(async () => await read('document.readyState === "complete"', targetSession))
+                await waitForTestPage(targetSession)
                 if (framed) {
                     await read(
                         'new Promise(resolve => { const frame = ' +

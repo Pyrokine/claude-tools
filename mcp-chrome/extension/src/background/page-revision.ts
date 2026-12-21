@@ -46,7 +46,13 @@ export function pageConditionError(
         JSON.stringify({
             error: {
                 code: 'ACTION_PRECONDITION_FAILED',
-                message: pageConditionFailureMessage(mismatches),
+                message:
+                    context?.reason === 'document_unavailable'
+                        ? '无法确认当前页面的主文档，未执行动作'
+                        : pageConditionFailureMessage(mismatches),
+                ...(context?.reason === 'document_unavailable'
+                    ? { suggestion: '用 browse(action="list") 查看页面状态，待文档加载后重新核对 URL 和 revision' }
+                    : {}),
                 context: {
                     targetId: String(tabId),
                     ...context,

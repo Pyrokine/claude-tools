@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { deflateSync } from 'node:zlib';
+import { crc32, deflateSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -447,6 +447,7 @@ test('CH-10 screenshot response identifies a diff published before document chan
         buffer.writeUInt32BE(data.length, 0);
         buffer.write(type, 4, 'ascii');
         data.copy(buffer, 8);
+        buffer.writeUInt32BE(crc32(buffer.subarray(4, -4)), buffer.length - 4);
         return buffer;
     };
     const header = Buffer.alloc(13);

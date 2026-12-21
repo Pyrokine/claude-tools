@@ -10,7 +10,7 @@ import { findChrome } from '../cdp/launcher.js'
 import { formatErrorResponse, formatResponse, StructuredToolError, TimeoutError } from '../core/errors.js'
 import { getControlledTempRoot, remainingNavigationTimeout, withNavigationBudget } from '../core/utils.js'
 
-const UPSTREAM_VERSION = '1.16.0'
+const UPSTREAM_VERSION = '1.17.0'
 const STARTUP_TIMEOUT_MS = 30_000
 const DEFAULT_TIMEOUT_MS = 120_000
 const WORKSPACE_ENV = 'MCP_CHROME_DEVTOOLS_WORKSPACE'

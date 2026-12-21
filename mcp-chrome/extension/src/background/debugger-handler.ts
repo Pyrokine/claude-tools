@@ -15,7 +15,7 @@ import {
     assertActionConnection,
     assertActionPage,
     assertManagedTab,
-    assertScriptable,
+    getManagedDebuggableTabId,
     getTargetTabId,
     waitForAction,
 } from './action-utils'
@@ -55,7 +55,7 @@ export class DebuggerHandler {
 
     async debuggerAttach(params: unknown, context: ActionContext): Promise<{ success: boolean; tabId: number }> {
         const p = DebuggerAttachSchema.parse(params) ?? {}
-        const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'debugger_attach')
+        const tabId = await getManagedDebuggableTabId(p.tabId, context, 'debugger_attach')
         try {
             await this.debuggerManager.ensureAttached(tabId, context)
         } catch (error) {
@@ -116,13 +116,13 @@ export class DebuggerHandler {
                 p.releaseKeys ?? false
             )
         }
-        const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'keyboard_focus')
+        const tabId = await getManagedDebuggableTabId(p.tabId, context, 'keyboard_focus')
         return this.debuggerManager.acquireKeyboardFocus(tabId, p.id, p.frameId ?? 0, p.documentId, context)
     }
 
     async debuggerSend(params: unknown, context: ActionContext): Promise<unknown> {
         const p = DebuggerSendSchema.parse(params)
-        const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'debugger_send')
+        const tabId = await getManagedDebuggableTabId(p.tabId, context, 'debugger_send')
         try {
             await this.debuggerManager.ensureAttached(tabId, context)
         } catch (error) {
@@ -168,7 +168,7 @@ export class DebuggerHandler {
     ): Promise<NativeUploadResult> {
         try {
             const p = NativeUploadSchema.parse(params)
-            const tabId = await this.getManagedDebuggableTabId(p.tabId, context, 'upload_native')
+            const tabId = await getManagedDebuggableTabId(p.tabId, context, 'upload_native')
             const deadline = context.deadline ?? Date.now() + DEFAULT_TIMEOUT
             const getFrame = () => waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: p.frameId }), context)
             const frame = await getFrame()
@@ -264,18 +264,5 @@ export class DebuggerHandler {
             const failure = uploadNativeError(error, false)
             throw new ExpectedOperationError(JSON.stringify(failure.toJSON()), false)
         }
-    }
-
-    private async getManagedDebuggableTabId(
-        tabId: number | undefined,
-        context: ActionContext,
-        operation: string
-    ): Promise<number> {
-        const resolvedTabId = await waitForAction(getTargetTabId(tabId), context)
-        const tab = await waitForAction(assertManagedTab(resolvedTabId, context, operation), context)
-        if (!/^about:blank(?:[?#]|$)/.test(tab.url ?? '')) {
-            await waitForAction(assertScriptable(resolvedTabId), context)
-        }
-        return resolvedTabId
     }
 }

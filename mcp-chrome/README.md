@@ -21,7 +21,7 @@ existing browser, **CDP mode** (fallback) launches a dedicated instance.
 - **Semantic Targeting**: 11 ways to locate elements (role, text, label, CSS, CSS+text combo, XPath, coordinates, etc.)
 - **Auto-Wait**: Built-in clickability and input-ready detection with deadline-based timeout budget
 - **Dual Input Mode**: `precise` (debugger API, bypasses CSP) or `stealth` (JS injection, no debug banner)
-- **Smart Output**: Bare `return` auto-wrapped in IIFE; large results (>100KB) auto-saved to file; `output` writes raw
+- **Smart Output**: Bare `return` auto-wrapped in IIFE; large results auto-saved to file; `output` writes raw
   text for strings
 - **Multi-Server**: Extension auto-discovers and connects to multiple MCP Server instances simultaneously
 - **Anti-Detection**: Optional fingerprint masking and behavior simulation
@@ -385,7 +385,7 @@ creating or closing a browser; supplied launch settings are applied or rejected.
 
 Extension-specific: `list` returns the flat `targets` array plus a `windows` tree. Each target includes `managed`
 (whether the tab is controlled by MCP Chrome), `isActive` (Chrome's active tab within its window), `windowId`, `index`,
-`pinned`, `incognito`, and `status` (`loading`/`complete`). Summary mode returns `windowCount` and each window's ordered
+`pinned`, `incognito`, and `status` (`unloaded`/`loading`/`complete`). Summary mode returns `windowCount` and each window's ordered
 `targetIds`; `details="full"` includes the full native target and window properties. When Chrome has a focused window,
 `focusedWindowId` identifies it and `activeTargetId` identifies its active tab. With no focused Chrome window, both
 fields are omitted; each window still reports its own `activeTabId`. `defaultTargetId` identifies the selected operation
@@ -400,6 +400,18 @@ waits for the current document to complete, all tracked response bodies to finis
 request tracking causes a timeout instead of a false idle result. `open`, `back`, `forward`, and `refresh` accept an
 explicit `targetId`; otherwise they use the default target. `attach` and `close` require `targetId`. `close` closes only
 the specified page and leaves the CDP connection open.
+
+`attach` reports the tab status when available. An `unloaded` tab can be selected before it has a document. If Chrome
+cannot verify the main document for `expectedUrl` or `expectedRevision`, the Extension returns
+`ACTION_PRECONDITION_FAILED` with `reason="document_unavailable"` and leaves the page unchanged. Check `browse list`
+and verify the URL and revision once the document is available.
+
+For pages that keep sending requests, use `wait="load"` and then `wait(for="element", target=…)` for the result you
+need. With `networkidle`, even short requests restart the Extension's quiet period. The Extension reserves up to 1% of
+the remaining request time (at most 50 ms) for the reply. On timeout, `error.context.loadObserved` reports whether the
+main document loaded during the wait. An Extension reply also reports `pendingRequestCount` and `pendingUncertain`.
+If no reply arrives, the action status stays unknown. Check the original target with `browse list` before deciding
+whether to repeat the navigation. A confirmed main-document load failure on refresh returns `NAVIGATION_ERROR`.
 
 In Extension mode, `back` and `forward` visit the adjacent history entry in an accessible main document, including
 entries created by earlier `open` calls without user interaction. Traversal uses the browser History API in an isolated
@@ -652,6 +664,12 @@ throws. Error text mentioning a frame or timeout does not change the source. A c
 to retry the check on its own. Verification shares the action's total deadline; an exhausted total budget starts no new
 check. In CDP, built-in checks can recover a new context for the same iframe before a post-condition script runs.
 After the script runs, verification stays in that document.
+
+For a synthetic single click on a background Extension tab, mouse events carry `detail=1`. The target receives focus
+only after `mousedown` and only if the page allows its default action. If the click completes but the requested state
+does not match, `success=false` and `verificationStatus="not_matched"` describe the failed check. Inspect the page
+before clicking again. To check that a dialog closed, use `wait(for="element", target=…, state="hidden")` on the same
+page and frame. Use `state="detached"` if the dialog must be removed from the DOM.
 
 Cancellation interrupts verification reads and polling waits. Input then attempts a bounded release of keys newly
 pressed by that request before the next queued action starts. Keys held before the request remain held; release failures
@@ -946,18 +964,23 @@ contain `metadata.format`, `width`, `height`, `dimensionSource`, `byteSize`, `fu
 
 Capture limits are 16,384 pixels per side, 12,000,000 pixels total, 48 MiB estimated RGBA memory and 25 MiB encoded
 data. Both backends check physical size before capture using the device pixel ratio. Before returning or saving an
-image, the server checks its encoded dimensions. Oversized captures return `SCREENSHOT_BUDGET_EXCEEDED`. Captures whose
-actual dimensions cannot be read return `SCREENSHOT_DIMENSIONS_UNAVAILABLE`. If this final dimension check rejects
-the image, the error records that capture completed and no image is returned or saved.
+image, the server checks its encoded dimensions and file structure. Oversized captures return `SCREENSHOT_BUDGET_EXCEEDED`.
+An incomplete image structure or unreadable dimensions return `SCREENSHOT_DIMENSIONS_UNAVAILABLE`. If the output check
+fails, the error records that capture completed. The response contains no image and any existing file stays unchanged.
 
 PNG baselines are checked before reading. Comparison limits each PNG to 25 MiB and 12,000,000 pixels; inflate output
 and scanline lengths must match the validated dimensions. Malformed or expansion-heavy PNGs are rejected. Use `clip` or
 `scale` to reduce capture size. Use `output` for captures that fit the capture budget but exceed your client's inline
 message limit.
 
-Screenshot and diagnostic-bundle capabilities report `hiddenTabScreenshot=false` in both backends. A hidden Extension
-tab returns `HIDDEN_TAB_SCREENSHOT`; capture leaves the active tab unchanged. Full-page capture preserves viewport and
-device emulation. When an Extension
+`extract(type="screenshot")` tries to capture the requested background tab without activating it or focusing its window.
+A hidden tab needs an available frame, so neither backend guarantees capture (`hiddenTabScreenshot=false`). If Chrome
+reports that no frame is available, the Extension returns `HIDDEN_TAB_SCREENSHOT`. Read the page with `extract` or use
+an isolated test browser for a visual check. If Chrome does not reply before the capture deadline, the Extension reports
+`actionStatus="unknown"` and leaves the output file unchanged. Check `pageContext.targetRestoration` to see whether the
+original default tab was restored.
+
+Full-page capture preserves viewport and device emulation. When an Extension
 capture region exceeds the viewport, Chrome captures it in PNG tiles without resizing or scrolling the page. Each
 intermediate tile fits its encoded budget independently of the final PNG, JPEG or WebP. Geometry, capture and output
 use the same root document and selected iframe document. A document identity mismatch returns
@@ -1095,8 +1118,10 @@ function expression.
 Extension precise evaluation keeps JSON array indices and sparse slots. An array length that exceeds the node budget
 returns `EVALUATE_RESULT_TOO_LARGE` with `error.context.exceeded="nodes"`.
 
-Results >100KB are auto-saved to the controlled OS temp directory with a structured hint returned. DOM nodes,
-`NodeList`, and `HTMLCollection` results return `NON_SERIALIZABLE_EVALUATE_RESULT` with a hint to return simple fields
+Without `output`, the tool saves results whose formatted JSON exceeds 100,000 UTF-16 code units to the controlled OS
+temp directory. The response includes the file path and the length of the saved text.
+If a script in the main document or an iframe returns a DOM node, `NodeList`, or `HTMLCollection`, the tool reports
+`NON_SERIALIZABLE_EVALUATE_RESULT` with a hint to return simple fields
 such as `textContent` or `outerHTML`. Result materialization and serialization failures report `actionExecuted=true`,
 `actionStatus="completed"`, and `failureStage="output"` because the page script has already finished. Evaluate defaults
 to `precise` even when global `inputMode` is `stealth`, and its `postCondition` checks use the same evaluate mode as the
@@ -1213,6 +1238,14 @@ and precise `evaluate` support controlled `about:blank` pages. Chrome-internal a
 restrictions. Querying `manage(action="emulate")` without `device` returns the local device catalogue without a live
 page; page conditions are rejected for this query. Setting a device continues to validate the selected page and
 conditions.
+
+#### `cdp` screenshot output
+
+Use `manage(action="cdp", cdpMethod="Page.captureScreenshot", targetId="…", cdpParams={format:"png"}, output="tmp:page.png")`
+to save a screenshot without returning the Base64 payload. The response includes `output` and `metadata` with the format,
+width, height and byte count (`byteSize`). Use `cwd:` for a path under the server working directory. The server checks
+image size and document identity before publishing the file. Omit `output` for the original `result.data` response.
+Other CDP methods reject this option before dispatch.
 
 #### `newPage`
 
@@ -1567,7 +1600,10 @@ performance tracing and insights, Lighthouse, and unpacked extension and Service
 ```
 
 Use `list` with `name` to read one tool's parameters. `list` also returns `workspace` for diagnostic files and
-`artifacts` for generated files. To diagnose files in a specific test directory, set `MCP_CHROME_DEVTOOLS_WORKSPACE`
+`artifacts` for generated files. To inspect a custom track in the latest performance trace, pass its name from the
+`Custom tracks` section of the trace summary as `trackName` to `performance_analyze_custom_track`.
+
+To diagnose files in a specific test directory, set `MCP_CHROME_DEVTOOLS_WORKSPACE`
 to its absolute path in the Server environment. Keep only files authorized for the diagnosis in that directory.
 
 For a recording or heap snapshot with an explicit file path, use an existing parent directory inside `workspace` or
@@ -1575,8 +1611,11 @@ For a recording or heap snapshot with an explicit file path, use an existing par
 browser's temporary runtime files and keeps generated artifacts readable. After the Server exits, a later diagnostic
 session can remove default artifacts that have expired after 24 hours. Save files you need to keep in your workspace.
 
-This tool uses the optional `chrome-devtools-mcp` 1.16.0 dependency and a local headless Chrome. The diagnostic browser
-keeps its own page IDs, profile, and login state. DevTools windows and comments are disabled in this browser. An install
+This tool uses the optional `chrome-devtools-mcp` 1.17.0 dependency and a local headless Chrome. Use the current stable
+Chrome for `execute_webmcp_tool`. Chrome 158 expects `toolName` in the browser protocol and rejects the `toolId` sent by
+this version of DevTools MCP. Chrome 159 accepts it.
+
+The diagnostic browser keeps its own page IDs, profile, and login state. DevTools windows and comments are disabled in this browser. An install
 without the optional dependency still supports the other browser tools. Use [native file selection](#native-file-selection)
 for a managed page already open with `browse` and `input`.
 

@@ -29,7 +29,7 @@ import { pageConditionSchema } from './schema.js'
  */
 const browseSchema = z.object({
     expectedUrl: pageConditionSchema.expectedUrl.describe(
-        '动作执行前要求页面 URL 与此值一致；仅 open/back/forward/refresh/close 支持，不一致时不执行'
+        '仅 open/back/forward/refresh/close 支持，要求当前页面 URL 与此值一致；Extension 还须能确认主文档，unloaded 时请先核对页面状态'
     ),
     expectedRevision: pageConditionSchema.expectedRevision.describe(
         '动作执行前要求页面 revision 与此值一致；从 browse list 获取，仅 open/back/forward/refresh/close 支持'
@@ -67,7 +67,10 @@ const browseSchema = z.object({
     managedOnly: z.boolean().optional().describe('list 仅返回 managed=true 的页面，默认 false'),
     activate: z.boolean().optional().describe('是否激活 Tab（attach），默认 false 只设置操作目标不切到前台'),
     url: z.string().optional().describe('目标 URL（open）'),
-    wait: z.enum(['load', 'domcontentloaded', 'networkidle']).optional().describe('等待条件（open/refresh）'),
+    wait: z
+        .enum(['load', 'domcontentloaded', 'networkidle'])
+        .optional()
+        .describe('open/refresh 默认等 load；networkidle 等网络空闲，持续请求的页面可用 load 后再等目标元素'),
     ignoreCache: z.boolean().optional().describe('刷新时是否忽略缓存（refresh）'),
     timeout: z.coerce
         .number()
@@ -406,12 +409,17 @@ async function handleBrowse(
                     } else {
                         await unifiedSession.selectPage(args.targetId!)
                     }
+                    const status = unifiedSession.getState()?.status
                     return formatResponse({
                         success: true,
                         action: 'attach',
                         mode: unifiedSession.getMode(),
                         targetId: args.targetId,
                         activated: args.activate ?? false,
+                        status,
+                        ...(status === 'unloaded'
+                            ? { note: '页面尚未加载，使用 expectedUrl 或 expectedRevision 前须能核验主文档' }
+                            : {}),
                         ...(await pageStateMetadata(unifiedSession)),
                     })
                 })

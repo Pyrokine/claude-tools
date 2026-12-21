@@ -126,6 +126,7 @@ interface UnifiedSessionState {
     url: string
     title: string
     managed?: boolean
+    status?: string
 }
 
 interface TargetRestoration {

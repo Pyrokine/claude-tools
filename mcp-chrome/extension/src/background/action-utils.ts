@@ -132,6 +132,26 @@ export async function withActionLocks<T>(
     return operation
 }
 
+export async function getActionPageFrame(
+    tabId: number,
+    context?: ActionContext
+): Promise<chrome.webNavigation.GetFrameResultDetails> {
+    const frame = await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context).catch(() => {
+        assertActionActive(context)
+        throw pageConditionError(tabId)
+    })
+    assertActionActive(context)
+    if (!frame?.documentId) {
+        const tab = await waitForAction(getExistingTab(tabId), context)
+        throw pageConditionError(tabId, [], {
+            reason: 'document_unavailable',
+            tabStatus: tab.status,
+            failureStage: 'precondition',
+        })
+    }
+    return frame
+}
+
 export async function assertActionPage(context: ActionContext | undefined, tabId: number): Promise<void> {
     const condition = context?.pageCondition
     if (!condition) {
@@ -141,14 +161,7 @@ export async function assertActionPage(context: ActionContext | undefined, tabId
         throw pageConditionError(tabId, ['targetId'], { expectedTargetId: String(condition.tabId) })
     }
     await waitForAction(assertPageCondition(tabId, condition.expectedUrl, condition.expectedRevision), context)
-    const frame = await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context).catch(() => {
-        assertActionActive(context)
-        throw pageConditionError(tabId)
-    })
-    assertActionActive(context)
-    if (!frame?.documentId) {
-        throw pageConditionError(tabId)
-    }
+    const frame = await getActionPageFrame(tabId, context)
     const mismatches = pageConditionMismatches(
         { documentId: condition.documentId, url: condition.expectedUrl, revision: condition.expectedRevision },
         { documentId: frame.documentId, url: frame.url, revision: pageRevision(tabId) }
@@ -190,6 +203,19 @@ export async function getTargetTabId(tabId?: number): Promise<number> {
         throw new ExpectedOperationError('No active tab found')
     }
     return activeTab.id
+}
+
+export async function getManagedDebuggableTabId(
+    tabId: number | undefined,
+    context: ActionContext,
+    operation: string
+): Promise<number> {
+    const resolvedTabId = await waitForAction(getTargetTabId(tabId), context)
+    const tab = await waitForAction(assertManagedTab(resolvedTabId, context, operation), context)
+    if (!/^about:blank(?:[?#]|$)/.test(tab.url ?? '')) {
+        await waitForAction(assertScriptable(resolvedTabId), context)
+    }
+    return resolvedTabId
 }
 
 export function tabToInfo(tab: chrome.tabs.Tab) {

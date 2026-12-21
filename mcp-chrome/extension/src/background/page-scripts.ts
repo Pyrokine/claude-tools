@@ -1600,7 +1600,7 @@ export function installActionabilityHelpers(): void {
             return ['元素被禁用，请等待 enabled 状态或检查表单前置条件']
         }
         if (reason === 'pointer-events-none') {
-            return ['元素设置了 pointer-events:none，请定位实际接收事件的子元素或父元素']
+            return ['目标当前不接收点击（pointer-events:none），请用 extract(type="state") 核对页面变化和可操作的目标']
         }
         return ['元素引用失效，请重新执行 extract type="state" 获取新的 refId']
     }
@@ -1760,13 +1760,15 @@ export function performActionableClick(
             cancelable: true,
             button: 0,
             buttons: 1,
+            detail: 1,
             ...modifiers,
             clientX: cx,
             clientY: cy,
             view: window,
         }
-        el.dispatchEvent(new MouseEvent('mousedown', opts))
-        el.focus()
+        if (el.dispatchEvent(new MouseEvent('mousedown', opts)) && typeof el.focus === 'function') {
+            el.focus()
+        }
         el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }))
         globalThis.__mcpDomHelpers!.click(el, modifiers, { ...opts, buttons: 0 })
     }
@@ -1782,9 +1784,7 @@ export function performActionableClick(
         if (!element) {
             return { success: false, error: `Element ${refId} no longer exists` }
         }
-        const el = element as HTMLElement
-        el.focus()
-        dispatchClickSequence(el)
+        dispatchClickSequence(element as HTMLElement)
         return { success: true }
     }
 
@@ -1822,10 +1822,7 @@ export function performActionableClick(
         return { success: false, error: `Element ${refId} no longer exists` }
     }
 
-    const el = element as HTMLElement
-    el.focus()
-    dispatchClickSequence(el, result.clickPoint)
-
+    dispatchClickSequence(element as HTMLElement, result.clickPoint)
     return { success: true }
 }
 

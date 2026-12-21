@@ -12,6 +12,7 @@ import {
     assertActionActive,
     assertActionPage,
     assertManagedTab,
+    getActionPageFrame,
     getTargetTabId,
     waitForAction,
     withActionLocks,
@@ -315,16 +316,7 @@ export class ActionHandler {
                         context
                     )
                     if (request?.expectedUrl !== undefined || request?.expectedRevision !== undefined) {
-                        const documentId = (
-                            await waitForAction(chrome.webNavigation.getFrame({ tabId, frameId: 0 }), context)
-                        )?.documentId
-                        assertActionActive(context)
-                        if (!documentId) {
-                            throw new ExpectedOperationError(
-                                'ACTION_PRECONDITION_FAILED: 无法确认页面文档，未执行动作',
-                                false
-                            )
-                        }
+                        const { documentId } = await getActionPageFrame(tabId, context)
                         context = {
                             ...context,
                             pageCondition: {

@@ -1,3 +1,4 @@
+import { type CdpResultObject, isKnownNonSerializableRemoteObject } from '../../../src/core/types.js'
 import { ExpectedOperationError, wrapDebuggerError } from '../types/expected-errors'
 import {
     EvaluateInFrameSchema,
@@ -316,7 +317,7 @@ export class FrameResolver {
      */
     async evaluateInFrame(params: unknown, context: ActionContext): Promise<unknown> {
         let tabId: number | undefined
-        let scriptDispatched = false
+        let method: string | undefined
         try {
             const p = EvaluateInFrameSchema.parse(params)
             const options = params as { returnByValue?: boolean; awaitPromise?: boolean; prepareOnly?: boolean }
@@ -556,14 +557,11 @@ export class FrameResolver {
                     )
                 }
                 // 请求期限和脚本期限可分别缺省，任一缺省时仍需使用另一个预算
-                // noinspection PointlessBooleanExpressionJS
-                const evaluationTimeout =
-                    context.deadline === undefined && p.timeout === undefined
-                        ? undefined
-                        : Math.min(
-                              context.deadline === undefined ? Infinity : context.deadline - Date.now(),
-                              p.timeout === undefined ? Infinity : p.timeout - (Date.now() - startedAt)
-                          )
+                const evaluationDeadline =
+                    p.timeout === undefined
+                        ? context.deadline
+                        : Math.min(context.deadline ?? Infinity, startedAt + p.timeout)
+                const evaluationTimeout = evaluationDeadline === undefined ? undefined : evaluationDeadline - Date.now()
                 if (evaluationTimeout !== undefined && evaluationTimeout <= 0) {
                     throw this.frameEvaluationError(
                         'FRAME_EVALUATION_TIMEOUT',
@@ -595,20 +593,54 @@ export class FrameResolver {
                         },
                     }
                 }
-                const evalParams: Record<string, unknown> = {
-                    contextId: targetCtx.id,
-                    expression: p.expression,
-                    returnByValue: options.returnByValue ?? true,
-                    awaitPromise: options.awaitPromise ?? true,
-                    ...(evaluationTimeout !== undefined ? { timeout: evaluationTimeout } : {}),
+                const budget = { signal: context.signal, deadline: evaluationDeadline }
+                const objectGroup = options.returnByValue === false ? undefined : `mcp-evaluate-${crypto.randomUUID()}`
+                const evaluate = async () => {
+                    method = 'Runtime.evaluate'
+                    const reply = await chrome.debugger.sendCommand(queryTarget, method, {
+                        contextId,
+                        expression: p.expression,
+                        objectGroup,
+                        returnByValue: false,
+                        awaitPromise: options.awaitPromise ?? true,
+                        ...(evaluationTimeout !== undefined ? { timeout: evaluationTimeout } : {}),
+                    })
+                    const remote = reply?.result as CdpResultObject | undefined
+                    const exceptionDetails = reply?.exceptionDetails as { exception?: CdpResultObject } | undefined
+                    if (!objectGroup || (!remote?.objectId && !exceptionDetails?.exception?.objectId)) {
+                        return reply
+                    }
+                    try {
+                        if (exceptionDetails || !remote?.objectId) {
+                            return reply
+                        }
+                        // 直接按值读取会把 DOM 节点变成 {}，保留类型供 Server 报告输出错误
+                        if (isKnownNonSerializableRemoteObject(remote)) {
+                            const { type, subtype, className, description } = remote
+                            return { result: { type, subtype, className, description } }
+                        }
+                        method = 'Runtime.callFunctionOn'
+                        assertActionActive(budget)
+                        return await waitForAction(
+                            chrome.debugger.sendCommand(queryTarget, method, {
+                                objectId: remote.objectId,
+                                objectGroup,
+                                functionDeclaration: 'function(){return this}',
+                                returnByValue: true,
+                                ...(evaluationDeadline !== undefined
+                                    ? { timeout: Math.max(1, evaluationDeadline - Date.now()) }
+                                    : {}),
+                            }),
+                            budget
+                        )
+                    } finally {
+                        void chrome.debugger
+                            .sendCommand(queryTarget, 'Runtime.releaseObjectGroup', { objectGroup })
+                            .catch((error) => console.warn('[MCP] Frame evaluation result cleanup failed', error))
+                    }
                 }
                 try {
-                    scriptDispatched = true
-                    const result = (await chrome.debugger.sendCommand(
-                        queryTarget,
-                        'Runtime.evaluate',
-                        evalParams
-                    )) as Record<string, unknown>
+                    const result = await waitForAction(evaluate(), budget)
                     return {
                         ...result,
                         retryAttempted,
@@ -626,7 +658,7 @@ export class FrameResolver {
                 } catch (error) {
                     const nativeError = wrapDebuggerError(error, {
                         tabId,
-                        method: 'Runtime.evaluate',
+                        method,
                         phase: 'command',
                         frameContext: {
                             tabId,
@@ -635,6 +667,9 @@ export class FrameResolver {
                             executionContextId: targetCtx.id,
                         },
                     })
+                    if (method !== 'Runtime.evaluate') {
+                        throw nativeError
+                    }
                     const message = error instanceof Error ? error.message : String(error)
                     const staleContext =
                         /context.*(?:destroyed|not found|invalid)|Cannot find context|Execution context/i.test(message)
@@ -703,17 +738,20 @@ export class FrameResolver {
             } catch {
                 // 原生拒绝也可能直接返回未编码的消息
             }
+            const dispatched = method !== undefined
+            const serializationRejected = dispatched && detail.error.context?.reason === 'result_not_serializable'
+            const outputFailure = method === 'Runtime.callFunctionOn' && !serializationRejected
             detail.error.context = {
                 ...detail.error.context,
-                actionExecuted: scriptDispatched ? 'unknown' : false,
-                actionStatus: scriptDispatched ? 'unknown' : 'not_started',
-                failureStage: scriptDispatched ? 'action' : 'context',
+                actionExecuted: outputFailure || serializationRejected ? true : dispatched ? 'unknown' : false,
+                actionStatus: outputFailure ? 'completed' : dispatched ? 'unknown' : 'not_started',
+                failureStage: outputFailure ? 'output' : dispatched ? 'action' : 'context',
                 retryable: false,
                 nativeError: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
             }
             const message = JSON.stringify(detail)
-            throw !scriptDispatched || wrapped instanceof ExpectedOperationError
-                ? new ExpectedOperationError(message, scriptDispatched ? undefined : false)
+            throw !dispatched || wrapped instanceof ExpectedOperationError
+                ? new ExpectedOperationError(message, dispatched ? undefined : false)
                 : new Error(message, { cause: wrapped })
         }
     }

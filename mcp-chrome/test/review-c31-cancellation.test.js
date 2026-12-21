@@ -1108,12 +1108,24 @@ test('C31-02A cancellation terminates an actual harmless execFile child without 
     }
 });
 
-test('C31-02B the original public deadline expires during HTTP without a late spawn', async () => {
+test('C31-02B the original public deadline expires during HTTP without a late spawn', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
     await launchFixture(async ({ effects, urls, setFetch }) => {
         const held = deferred();
-        setFetch(async () => held.promise);
-        const { response } = await browse()({ action: 'launch', port: 9333, timeout: 20 });
+        let request;
+        setFetch(async (_url, options) => {
+            request = options.signal;
+            return held.promise;
+        });
+        const operation = browse()({ action: 'launch', port: 9333, timeout: 20 });
+        await tick();
+        assert.equal(urls.length, 1);
+        assert.equal(request.aborted, false);
+        t.mock.timers.tick(20);
+        const { response, body } = await operation;
         assert.equal(response.isError, true);
+        assert.equal(body.error.code, 'TIMEOUT');
+        assert.equal(request.aborted, true);
         held.resolve(json({ webSocketDebuggerUrl: endpoint }));
         await tick();
         await tick();
@@ -1123,7 +1135,8 @@ test('C31-02B the original public deadline expires during HTTP without a late sp
 });
 
 for (const phase of ['reuse-endpoint', 'explicit-endpoint', 'explicit-targets']) {
-    test(`C31F6 typed HTTP timeout ends ${phase} before another wall clock sample`, async () => {
+    test(`C31F6 typed HTTP timeout ends ${phase} before another wall clock sample`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date'] });
         await launchFixture(async ({ effects, urls, setFetch }) => {
             setFetch(async (url) => {
                 if (phase === 'explicit-targets' && String(url).endsWith('/json/version')) {

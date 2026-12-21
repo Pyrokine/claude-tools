@@ -31,12 +31,15 @@ import {
     getSession,
     getUnifiedSession,
     isNativeExecutionResultUnknown,
+    resolveScopedOutputPath,
+    writePrivateFile,
 } from '../core/index.js'
 import type { CacheType } from '../core/types.js'
 import { browserEventResponse } from './browser-event-output.js'
 import { sanitizePageUrls } from './network-sanitizer.js'
 import { withPageResponse } from './page-context.js'
-import { pageConditionSchema } from './schema.js'
+import { assertScreenshotBudget, assertScreenshotDocument, decodeScreenshot } from './png.js'
+import { pageConditionSchema, scopedPathDescription } from './schema.js'
 
 function invalidArgument(
     message: string,
@@ -139,6 +142,13 @@ const manageSchema = z
                     '用 Runtime.evaluate（returnByValue=false）取得受控页文件控件的 objectId，再用 DOM.setFileInputFiles 传该 ID 和 Chrome 主机上的已授权文件绝对路径'
             ),
         cdpParams: z.record(z.string(), z.unknown()).optional().describe('CDP 方法参数（cdp）'),
+        output: z
+            .string()
+            .min(1)
+            .optional()
+            .describe(
+                `仅 cdp 的 Page.captureScreenshot：将截图直接保存为文件，省略时返回原始 Base64；${scopedPathDescription}`
+            ),
         targetId: z.string().optional().describe('目标页面 ID；newWindow 时将此受控页面移入新窗口'),
         targetIds: z.array(z.string().min(1)).min(1).optional().describe('groupPages/ungroupPages 的受控页面 ID 列表'),
         windowId: z
@@ -277,6 +287,13 @@ const manageSchema = z
             if (args[field as keyof typeof args] !== undefined && !actions.includes(args.action)) {
                 context.addIssue({ code: 'custom', path: [field], message: `${args.action} 不支持 ${field}，未执行` })
             }
+        }
+        if (args.output !== undefined && (args.action !== 'cdp' || args.cdpMethod !== 'Page.captureScreenshot')) {
+            context.addIssue({
+                code: 'custom',
+                path: ['output'],
+                message: 'output 仅支持 cdp 的 Page.captureScreenshot',
+            })
         }
         const eventFields = {
             dialog: 'dialog',
@@ -908,28 +925,59 @@ async function handleCdp({ unifiedSession, mode }: ManageContext, args: ManageAr
                 '请指定 CDP 方法名，如 Runtime.evaluate、Page.captureScreenshot'
             )
         }
+        if (args.cdpMethod === 'Page.captureScreenshot') {
+            unifiedSession.preserveTargetAfterLookup()
+        }
+        let captured = false
         try {
+            const response = { success: true, action: 'cdp', method: args.cdpMethod, mode }
+            if (args.output === undefined) {
+                const result = await unifiedSession.sendCdpCommand(args.cdpMethod, args.cdpParams)
+                return formatResponse({ ...response, result })
+            }
+            const clip = args.cdpParams?.clip as { width: number; height: number; scale: number } | undefined
+            if (clip) {
+                assertScreenshotBudget(clip.width, clip.height, clip.scale)
+            }
+            const output = (await resolveScopedOutputPath(args.output, 'mcp-chrome')).absolutePath
+            const document = await unifiedSession.getScreenshotDocument()
+            unifiedSession.assertRequestActive()
             const result = await unifiedSession.sendCdpCommand(args.cdpMethod, args.cdpParams)
-            return formatResponse({ success: true, action: 'cdp', method: args.cdpMethod, result, mode })
+            captured = true
+            unifiedSession.assertRequestActive()
+            const format = String(args.cdpParams?.format ?? 'png')
+            const { buffer, width, height } = decodeScreenshot((result as { data?: unknown } | null)?.data, format)
+            await writePrivateFile(
+                output,
+                buffer,
+                undefined,
+                () => unifiedSession.assertRequestActive(),
+                async () => assertScreenshotDocument(document, await unifiedSession.getScreenshotDocument())
+            )
+            return formatResponse({ ...response, output, metadata: { format, width, height, byteSize: buffer.length } })
         } catch (error) {
-            const response = formatErrorResponse(error)
-            if (isNativeExecutionResultUnknown(error)) {
+            const response = formatErrorResponse(error, captured ? 'output' : undefined)
+            if (captured || isNativeExecutionResultUnknown(error)) {
                 const text = response.content[0]!
                 const payload = JSON.parse(text.text) as {
                     error: { context?: Record<string, unknown>; suggestion?: string }
                 }
                 const context = payload.error.context
-                if (context?.actionExecuted !== false) {
+                if (captured || context?.actionExecuted !== false) {
                     const serializationFailed =
                         context?.phase === 'command' && context.reason === 'result_not_serializable'
                     const receipt = {
-                        actionExecuted: context?.actionExecuted === true || serializationFailed ? true : 'unknown',
-                        actionStatus: 'unknown',
+                        actionExecuted:
+                            captured || context?.actionExecuted === true || serializationFailed ? true : 'unknown',
+                        actionStatus: captured ? 'completed' : 'unknown',
+                        ...(captured ? { failureStage: 'output' } : {}),
                         retryable: false,
                     }
                     Object.assign(payload, receipt)
                     payload.error.context = { ...context, ...receipt }
-                    if (!serializationFailed || !payload.error.suggestion) {
+                    if (captured) {
+                        payload.error.suggestion ??= '已采集截图，保存失败，请检查输出路径和剩余空间'
+                    } else if (!serializationFailed || !payload.error.suggestion) {
                         payload.error.suggestion = '请回读实际页面和操作结果，勿自动重放操作'
                     }
                     text.text = JSON.stringify(payload, null, 2)

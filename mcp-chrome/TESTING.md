@@ -20,12 +20,12 @@ A，才能执行
 managed 测试 tab 和测试创建的
 `mcp_test_*` 前缀数据；需要激活页面、聚焦窗口、创建窗口或启动浏览器的用例只能在独立测试浏览器中作为条件用例执行
 
-- Chrome Extension 已在 `chrome://extensions/` 刷新为最新 dist，popup 显示 **已连接**；调用
-  `browse(action="connect")`，确认 `extension.bundleStatus="match"`，活动 `extensionBackgroundBundleHash` 与
-  `expectedBackgroundBundleHash` 相同，不能只比较 manifest version
+- 在独立测试 profile 加载候选的 `extension/dist`；调用 `browse { action:"connect" }`，确认
+  `extension.helloReceived=true`、`extension.bundleStatus="match"`，活动 `extensionBackgroundBundleHash` 与
+  `expectedBackgroundBundleHash` 相同，并核对实际 stdio 入口、Server 版本及 Chrome 版本；自动装载方法见 0.8
 - CC 重启后 Extension 应自动连接本地 MCP Server；除非测试强制 token 或手动连接流程，否则“需要点连接”不能作为发版前置条件
 - MCP Server 加载最新 dist：源码变化后执行 `npm run build`，在 `/mcp` 中对 mcp-chrome 执行 Reconnect，或重启 CC；核对新进程和实际入口后开始回归
-- 全程使用 `manage action=newPage` 创建的测试 tab， **严禁操作用户已有 tab**
+- 全程使用 `manage action=newPage` 创建的测试 tab，或本次独立浏览器中来源明确并已 adopt 的初始测试页，**严禁操作用户已有 tab**
 - 所有浏览操作保持 `activated=false` 并在后台执行；常规回归不调用
   `browse activate=true`、`manage activatePage`、`manage focusWindow` 或 `manage newWindow`
 - 清理只针对测试 tab 和 `mcp_test_*` 前缀的 cookie，严禁 `cookies clear` 无过滤
@@ -41,9 +41,20 @@ managed 测试 tab 和测试创建的
 | demoqa        | `https://demoqa.com/`                                    | 可选外部站点，网络不可达时跳过         |
 
 每个用例在字段 `载体` 里标注 `test-page` / `test-csp-page` / `demoqa` / `任意` / `N/A`；发版门禁优先使用本地受控页面和
-`about:blank`，外部站点只作补充观察，导航超时或网络不可达时记录 SKIP，并执行对应受控页面用例
+`about:blank`，外部站点按各用例的条件执行，网络不可达时记录 SKIP，并执行对应受控页面用例
+Cloudflare 官方公开 dummy key 使用第 9 章的自有 loopback 页面，真实加载官方脚本与跨域 iframe；生产站点另记补充观察
 
 ### 0.3 执行流程
+
+| 分类     | 每次发版的处理                                                        | 结果依据                                                         |
+| -------- | --------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| 必验     | 执行未标条件的用例、0.7 的常规自动入口和 agent 驱动调用               | 用例规定的公开返回、页面行为及资源终态                           |
+| 条件验收 | 先取得文档列出的浏览器、GUI、网络、权限或原生故障条件，再执行对应子项 | 条件成立的原始记录与实际断言；缺少条件时记 SKIP 或具体子项未验证 |
+| 故障调查 | 出现启动失败、截图超时、原生参照不一致或条件获取失败时，执行对应诊断  | 保留首个失败、调查参数和新结果，分别判断环境前提与产品行为       |
+
+同一候选的源码、构建、输入、参数、配置、执行环境和覆盖范围保持时复用已有有效证据；发生变化后复验受影响项
+记录每个用例的 ID、执行层次、输入、阶段判据、断言与资源状态，原 FAIL／PARTIAL 及原生与合成结果分别保留
+分区过滤只覆盖被选择的条件；缺失的原生前提继续按原条件记录，不用普通成功或另一个触发方式改写它
 
 ```
 for each tool chapter:
@@ -59,9 +70,11 @@ for each tool chapter:
 
 ### 0.4 清理
 
-- 每章结束：用 `manage closePage` 关掉本章创建的测试 tab
+- 每章结束：按记录的目标集合用 `manage { action:"closePage", targetId:T }` 关闭本章临时自建页，保留约定复用的页和产物
 - cookie：只删 `mcp_test_` 前缀的测试 cookie
-- localStorage / storage：每次在测试 tab 里做，关 tab 即清
+- localStorage／IndexedDB 在关闭 tab 后仍可保留；在自有 origin 删除本次测试键，或在独立浏览器退出后清理其专用 profile
+- 原生条件结束后释放本次 CDP session、恢复临时观测包装、撤销本次剪贴板权限；关闭自建 HTTP、SDK client、Chrome 和独立 Xvfb，等待实际退出后记录终态
+- 业务失败与清理失败分别报告，清理任一步失败时继续处理其他自有资源，保留失败原因和未完成资源；原失败证据及 profile 按本次保留约定处理
 
 ---
 
@@ -663,8 +676,9 @@ Inspector 的异常响应与真实 Chrome 结果分别记录；C31F11 的常规�
 `C31F6_CASE_FILTER=^c31f7-boundary-listener-`；入口在构建和启动 Chrome 前校验 wheel-only、非空且全部包含 eventBoundary 的筛选结果，并拒绝与
 `C31F6_GEOMETRY_DIAGNOSTIC` 混用，不支持的组合直接报错退出
 
+仅同阶段进程用 `--run-all-compositor-stages-before-draw` 启动 Chrome，让浏览器在绘制前完成各合成阶段
 每份工具、原生和重复原生输入均重新配置相同页面，配置期间推进虚拟时钟，输入前暂停时钟，结果注明
-`renderPhaseControl`，位置仍按原 0.02 CSS px 容差逐项比较，事件次数、原始输入和等待预算保持；`nativeRepeat`、`nativeRepeatSteps` 和
+`renderPhaseControl`，核对命中目标、事件参数与监听器触发时的初始位置，终点仍按 0.02 CSS px 容差逐项比较，事件次数、原始输入和等待预算保持；`nativeRepeat`、`nativeRepeatSteps` 和
 `nativeControl` 记录第二份原生序列、逐步快照及原生对原生比较，两份原生序列均计入实际派发次数
 
 同阶段条件覆盖 X／Y、auto／contain／none、内部到末端及末端到内部；工具与原生的差异保留原 FAIL，原生对原生出现差异时同时记录
@@ -815,6 +829,203 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - Windows 模块环境回归：用自有 `Microsoft.PowerShell.Security` 模块覆盖 `Get-Acl` 并令其明确报错，先验证直接继承该模块路径的权限查询失败，再验证实际 `writePrivateFile` 完成私有输出；父环境保持原值
 - Windows 系统鼠标回归：move/down/up 的内部 PowerShell 命令均隔离继承的模块路径，按下后取消仍发送释放命令，保留其他环境变量
 
+### 0.8 自有浏览器、stdio 与原生观测的准备
+
+以下 Linux 载体供第 9 章官方测试模式、双页截图、剪贴板、WeakRef GC 和 performance 条件共用
+使用独立源码副本及非 root 账户，Chrome、HOME、TMPDIR、下载目录与产物均归本次测试所有；Extension 的端口发现限制在独立网络命名空间中，仅可见本次 Server
+常规环境保持回环网络；官方测试模式另需访问 `challenges.cloudflare.com`，与离线自动验收分别执行
+
+1. 按 0.7 准备依赖及两端构建，或复用同输入的已验收构建；将 `MCP_CHROME_ROOT` 设为该副本的 mcp-chrome 目录，`CHROME_PATH` 设为真实 Chrome 可执行文件
+2. 在该环境创建短路径私有目录，保存下方 `rig.mjs`，并按第 9 章保存 `cf-fixture.html`；这些文件都是本次驱动输入，不写入候选源码
+
+    ```bash
+    export MCP_CHROME_ROOT=/path/to/isolated-candidate/mcp-chrome
+    export CHROME_PATH=/path/to/chrome
+    umask 077
+    export TEST_WORK="$(mktemp -d /tmp/mcp-reg-XXXXXX)"
+    unset DISPLAY
+    ```
+
+3. 需要 GUI 的条件项使用环境内的独立 Xvfb，先确认 `Xvfb`、`xdotool`、`xprop` 可执行，再启动；默认 headless 项保持 `DISPLAY` 未设置
+
+    ```bash
+    Xvfb -displayfd 3 -screen 0 1400x1000x24 -nolisten tcp \
+      3>"$TEST_WORK/display" >"$TEST_WORK/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    for attempt in {1..100}; do
+      test -s "$TEST_WORK/display" && break
+      kill -0 "$XVFB_PID" || break
+      sleep 0.1
+    done
+    test -s "$TEST_WORK/display" || { printf '%s\n' 'Xvfb 未就绪'; exit 1; }
+    read -r display < "$TEST_WORK/display"
+    export DISPLAY=":$display"
+    ```
+
+4. 将下方代码保存为 `$TEST_WORK/rig.mjs`，在 Node REPL 中执行 `var r = await (await import(process.env.TEST_WORK + '/rig.mjs')).open('extension')`
+   CDP 组使用全新环境和 `open('cdp')`；两组分别记录身份及结果，调用对象名称与 CC 中的九个公开工具相同
+   `r.raw` 保留 SDK 原始响应，`r.call` 检查成功并解析文本 JSON，`r.js` 是独立原生观测连接，不作为公开 MCP 行为证据
+
+```javascript
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+
+export async function open(mode) {
+    assert.ok(['extension', 'cdp'].includes(mode));
+    const root = process.env.MCP_CHROME_ROOT, work = process.env.TEST_WORK;
+    assert.ok(root && work && process.env.CHROME_PATH);
+    assert.ok(process.getuid() > 0);
+    const load = path => import(pathToFileURL(join(root, path)).href);
+    const [{ Client }, { StdioClientTransport }, { CDPClient }] = await Promise.all([
+        load('node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js'),
+        load('node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js'),
+        load('dist/cdp/client.js'),
+    ]);
+    const dirs = Object.fromEntries(['home', 'tmp', 'profile', 'cwd', 'workspace'].map(k => [k, join(work, k)]));
+    for (const dir of Object.values(dirs)) await mkdir(dir, { mode: 0o700 });
+    const fixture = await readFile(join(work, 'cf-fixture.html'));
+    const files = new Map(await Promise.all(['test-page.html', 'iframe-content.html'].map(async name =>
+        ['/' + name, await readFile(join(root, 'extension', name))])));
+    const http = createServer((req, res) => {
+        const path = new URL(req.url, 'http://127.0.0.1').pathname;
+        res.setHeader('Cache-Control', 'no-store');
+        if (['/pass', '/fail', '/recovery'].includes(path)) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(fixture);
+        } else if (files.has(path)) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(files.get(path));
+        } else if (['/page/A', '/page/B'].includes(path)) {
+            const tag = path.endsWith('A') ? 'A' : 'B';
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
+                `<!doctype html><title>${tag}</title><h1 id="marker">${tag}</h1>` +
+                `<input id="text-input" value="${tag}"><textarea id="textarea"></textarea>`);
+        } else res.writeHead(404, { 'Content-Type': 'text/plain' }).end('owned not found');
+    });
+    let chrome, ended, client, native, transport;
+    const pending = new Map(), calls = [];
+    const save = (name, value) => writeFile(join(work, name), JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    const until = async (read, ms = 30000) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) { const value = await read(); if (value) return value; await delay(25); }
+        throw Error('测试前置条件未在期限内成立');
+    };
+    const close = async () => {
+        const errors = [];
+        const step = async (name, fn) => { try { await fn(); } catch (e) { errors.push({ name, error: String(e) }); } };
+        if (native?.isConnected) await step('Browser.close', () => native.send('Browser.close', {}, undefined, 8000));
+        native?.close();
+        if (client) await step('SDK close', () => client.close());
+        if (chrome && chrome.exitCode === null && chrome.signalCode === null) chrome.kill('SIGTERM');
+        if (ended) await step('Chrome exit', () => ended);
+        http.closeAllConnections();
+        if (http.listening) await step('HTTP close', () => new Promise((resolve, reject) => http.close(e => e ? reject(e) : resolve())));
+        const state = { errors, chromeExit: chrome ? { code: chrome.exitCode, signal: chrome.signalCode } : null,
+            httpClosed: !http.listening, pipePending: pending.size, profileRetained: dirs.profile };
+        await save('cleanup.json', state);
+        return state;
+    };
+    try {
+        http.listen(0, '127.0.0.1'); await once(http, 'listening');
+        const origin = `http://127.0.0.1:${http.address().port}`;
+        const env = { PATH: process.env.PATH, HOME: dirs.home, USERPROFILE: dirs.home, TMPDIR: dirs.tmp,
+            CHROME_PATH: process.env.CHROME_PATH, MCP_CHROME_DEVTOOLS_WORKSPACE: dirs.workspace };
+        client = new Client({ name: 'owned-release-regression', version: '1' });
+        transport = new StdioClientTransport({ command: process.execPath, args: [join(root, 'dist/index.js')],
+            cwd: dirs.cwd, env, stderr: 'inherit' });
+        await client.connect(transport, { timeout: 15000 });
+        const decode = raw => raw.structuredContent ?? JSON.parse(raw.content.filter(x => x.type === 'text').map(x => x.text).join('\n'));
+        const raw = async (name, args, options = {}) => {
+            const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 20000, ...options });
+            calls.push({ name, arguments: args, response });
+            await appendFile(join(work, 'calls.ndjson'), JSON.stringify(calls.at(-1)) + '\n', { mode: 0o600 });
+            return response;
+        };
+        const call = async (name, args) => { const response = await raw(name, args), value = decode(response);
+            assert.notEqual(response.isError, true, JSON.stringify(value)); assert.notEqual(value.success, false); return value; };
+        chrome = spawn(process.env.CHROME_PATH, [
+            ...(process.env.DISPLAY ? ['--ozone-platform=x11'] : ['--headless=new']),
+            '--remote-debugging-pipe', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+            '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--window-size=1100,900',
+            '--user-data-dir=' + dirs.profile, ...(mode === 'extension' ? ['--enable-unsafe-extension-debugging'] : []),
+            origin + '/recovery',
+        ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: { ...env, ...(process.env.DISPLAY ? { DISPLAY: process.env.DISPLAY } : {}) } });
+        ended = once(chrome, 'close');
+        chrome.stderr.on('data', bytes => process.stderr.write(bytes));
+        const rejectPending = error => { for (const p of pending.values()) { clearTimeout(p.timer); p.reject(error); } pending.clear(); };
+        chrome.on('error', rejectPending); chrome.on('close', () => rejectPending(Error('Chrome closed')));
+        chrome.stdio[3].on('error', rejectPending); chrome.stdio[4].on('error', rejectPending);
+        let buffer = '', sequence = 0;
+        chrome.stdio[4].setEncoding('utf8').on('data', chunk => {
+            buffer += chunk;
+            while (buffer.includes('\0')) {
+                const end = buffer.indexOf('\0'), message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+                const p = pending.get(message.id); if (!p) continue;
+                pending.delete(message.id); clearTimeout(p.timer);
+                if (message.error) p.reject(Error(JSON.stringify(message.error))); else p.resolve(message.result);
+            }
+        });
+        const pipe = (method, params) => new Promise((resolve, reject) => {
+            const id = ++sequence, timer = setTimeout(() => { pending.delete(id); reject(Error(method + ' startup timeout')); }, 30000);
+            pending.set(id, { resolve, reject, timer }); chrome.stdio[3].write(JSON.stringify({ id, method, params }) + '\0');
+        });
+        let installed;
+        if (mode === 'extension') installed = await pipe('Extensions.loadUnpacked', { path: join(root, 'extension/dist') });
+        const port = await until(async () => {
+            try { return Number((await readFile(join(dirs.profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]); }
+            catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+        });
+        native = new CDPClient();
+        const endpoint = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl;
+        assert.equal(new URL(endpoint).hostname, '127.0.0.1'); await native.connect(endpoint);
+        let connected;
+        if (mode === 'extension') {
+            await until(async () => (await call('browse', { action: 'list' })).mode === mode);
+            connected = await call('browse', { action: 'connect' });
+            const hash = 'sha256:' + createHash('sha256').update(await readFile(join(root, 'extension/dist/service-worker-loader.js'))).digest('hex');
+            assert.equal(connected.extension.helloReceived, true); assert.equal(connected.extension.bundleStatus, 'match');
+            assert.equal(connected.extension.extensionBackgroundBundleHash, hash);
+            assert.equal(connected.extension.expectedBackgroundBundleHash, hash);
+        } else connected = await call('browse', { action: 'connect', host: '127.0.0.1', port, stealth: 'off' });
+        assert.equal(connected.mode, mode);
+        const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+        assert.equal(client.getServerVersion().version, version);
+        const tools = (await client.listTools()).tools.map(t => t.name).sort();
+        assert.deepEqual(tools, ['browse', 'cookies', 'devtools', 'evaluate', 'extract', 'input', 'logs', 'manage', 'wait']);
+        await save('identity.json', { root, entry: join(root, 'dist/index.js'), node: process.version, mode,
+            server: client.getServerVersion(), connected, browser: await native.send('Browser.getVersion'), tools });
+        const js = async (sid, expression) => { const reply = await native.send('Runtime.evaluate',
+            { expression, awaitPromise: true, returnByValue: true }, sid, 8000);
+            assert.equal(reply.exceptionDetails, undefined, JSON.stringify(reply.exceptionDetails)); return reply.result.value; };
+        const bind = async (id, url) => { const targets = (await native.send('Target.getTargets')).targetInfos.filter(t => t.type === 'page' && t.url === url);
+            assert.equal(targets.length, 1); const { sessionId } = await native.send('Target.attachToTarget', { targetId: targets[0].targetId, flatten: true });
+            return { id, url, nativeId: targets[0].targetId, sid: sessionId }; };
+        let pageSequence = 0;
+        const page = async path => { await call('browse', { action: 'list' }); const address = new URL(path, origin);
+            address.searchParams.set('mcp_page', String(++pageSequence)); const url = address.href;
+            const created = await call('manage', { action: 'newPage', url, taskHint: '发版条件回归', note: '本次隔离环境的临时合成页' });
+            const id = created.target.targetId; await call('browse', { action: 'attach', targetId: id, activate: false }); return bind(id, url); };
+        const worker = async () => { assert.ok(installed); const info = await until(async () => (await native.send('Target.getTargets')).targetInfos.find(t =>
+            t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${installed.id}/`)));
+            return (await native.send('Target.attachToTarget', { targetId: info.targetId, flatten: true })).sessionId; };
+        return { root, work, origin, mode, client, transport, native, raw, call, decode, calls, save, until, js, bind, page, worker, close, delay };
+    } catch (error) {
+        const cleanup = await close();
+        throw new AggregateError([error, ...cleanup.errors.map(e => Error(e.name + ': ' + e.error))], '隔离载体准备失败');
+    }
+}
+```
+
+5. 每组执行完毕，在 `finally` 中调用 `await r.close()`，读取 `cleanup.json`，确认无清理错误、HTTP 已关闭、Chrome 已退出且 pending 为 0
+   再对本次 Xvfb 执行 `kill "$XVFB_PID"; wait "$XVFB_PID"`，按保留约定处理 `$TEST_WORK`；GUI 与 headless、Extension 与 CDP 各使用新目录
+6. 仅在 GUI 前置失败时检查 Chrome stderr、实际 ELF 的 `ldd` 和独立环境中的 `strace`，确认缺失库后修复该环境再重试
+   `libX11-xcb.so.1` 等显示依赖、X11 socket、权限与 Chrome 退出信号属于环境诊断；这些检查不加入每次功能调用，也不替代功能断言
+
 ---
 
 ## 章节
@@ -929,6 +1140,7 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - 前置：用 `manage newPage` 创建 managed 测试 tab T，并从 browse list 取得 T 的 targetId
 - 操作：`browse { action: "attach", targetId: <T>, activate: false }`
 - 断言：`success=true`，`activated=false`，后续工具 `manage newPage` 仍可工作
+- 未加载页对照：Extension 选中 `unloaded` 页时返回状态和提示；用当前 URL 作为 `expectedUrl` 发起导航，分别让主文档在首次读取和后续核验时不可用，断言 `ACTION_PRECONDITION_FAILED`、`reason=document_unavailable`、`tabStatus=unloaded`、`failureStage=precondition`、`actionStatus=not_started`，无导航或激活；文档可核验后使用匹配的条件可正常执行
 - 载体：test-page
 - 清理：关闭 T
 
@@ -971,6 +1183,8 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
     ```
 
 - 断言：`success=true`，`url` 以 `file:///` 开头且包含 `#networkidle`，返回耗时包含 networkidle 静默等待
+- 在合成页面的两个采样点之间完成一个短请求，确认 Extension 从该请求后重新等待 500 ms；用新主文档替换旧文档时重新等待加载
+- 保持一个网络请求未完成并刷新，确认 `networkidle` 超时、`waitUntil=networkidle`，收到等待结果时检查 `loadObserved` 和 Extension 的待完成请求数；阻断回执时保留 `unknown`，刷新只派发一次；另用 `wait="load"` 和元素等待验证页面内容可读
 - 载体：test-page
 
 ### browse-back-01
@@ -1413,7 +1627,14 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
   matched，wait、logs、extract 都命中 T2；T1 的 title、输入值和页面文本不变；每项操作后分别对 T1、T2 提取目标元素，确认没有改变默认目标或写错 tab
 - 截图条件：仅在两个测试页均具备可用 compositor
   frame 时增加截图核验；后台 Extension 页明确返回不可见错误时记录原因，不激活用户页面，目标隔离断言仍必须执行
-- 载体：两个 test-page managed tab
+- 取得双页可见条件：使用 0.8 的独立 GUI，创建 `/page/A`、`/page/B`，分别调用
+  `manage { action:"newWindow", targetId:T1, focused:false, left:0, top:0, width:600, height:760 }` 与
+  `manage { action:"newWindow", targetId:T2, focused:false, left:610, top:0, width:600, height:760 }`
+  两个窗口均为本次测试所有，原生读取两页 `document.visibilityState` 均为 `visible`，分别记录活动页与窗口焦点，再 attach T1
+- 对 T2 的输入可用 `events:[{type:"type", mode:"controlled", target:{css:"#text-input"}, text:"selected-B"}]`，后置脚本检查该值；普通文本分别为 A／B，T1 输入值仍为 A
+  每页分别用公开 `extract { tabId:T, type:"screenshot", output:"cwd:visible-A.png" }`（B 使用另一文件名）与其原生 session 的 `Page.captureScreenshot` 采集并查看，核对标题、文本及输入值归属
+  每次读取后用 `browse list` 确认默认目标仍为 T1，活动页与焦点保持；条件不成立时仍执行上方全部目标隔离断言
+- 载体：两个 test-page managed tab，或上述等价的自有 A／B 页面
 - 清理：关闭 T1、T2
 
 ### evaluate-diagnostics-01
@@ -1591,7 +1812,7 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 ### extract-screenshot-01-viewport
 
 - 状态：条件，仅在独立 CDP/headless 测试浏览器，或不含用户资产的独立 Extension 测试窗口中执行
-- 前置：CDP/headless 模式可保持后台；Extension 模式需要测试 tab 是独立测试窗口内的活动 tab，页面载入后等待约 800 ms
+- 前置：CDP/headless 模式可保持后台；Extension 模式用独立测试窗口内的可见页作对照，另选受控后台页，页面载入后等待约 800 ms
 - 操作：`extract { type: "screenshot", output: "cwd:test-output/mcp-shot.png" }`
 - 断言：
     - `success=true`
@@ -1599,10 +1820,10 @@ container/祖先/root/body/viewport 的完整原生 wheel 位置，混合输入�
 - 载体：test-page
 - 清理：`rm ./test-output/mcp-shot.png`
 - 能力声明：Extension 与 CDP 的 `metadata.capabilities.hiddenTabScreenshot` 均为 false，inline 与文件输出相同
-- 隐藏页：在独立 Extension 测试环境创建后台页，回读 `document.visibilityState=hidden` 后截图，返回
-  `HIDDEN_TAB_SCREENSHOT`；再次回读仍为 hidden，默认目标不变，不通过激活用户窗口或用户 tab 规避
-- 窗口对照：仅在自有独立浏览器创建 `focused=false` 的窗口，核对页面 active 与窗口 focused 的原生状态，再读取
-  `document.visibilityState`；visible 页截图后实际查看图片，hidden 页按明确错误验收，不将 active 当作可见性证明
+- 隐藏页：在独立 Extension 测试环境创建带独有图案的后台页，回读 `document.visibilityState=hidden` 后截图，确认有可用画面时返回该页图案；模拟 Chrome 明确拒绝采集画面时，应返回 `HIDDEN_TAB_SCREENSHOT`，保留既有输出文件，其他原生错误保留原错误原因
+- 窗口对照：在独立测试浏览器中另选 `focused=false` 窗口的活动页，分别读取 `active`、`focused` 与 `document.visibilityState`；截图前后各页可见性、活动页、窗口焦点和默认目标保持不变，逐张查看截图，确认图像归属
+- 超时对照：在独立 Extension 中保留默认页 A，指定受控页 B 截图；分别在采集前、原生截图派发后和分区合成期间延迟回执至超时，断言 `actionStatus` 依次为 `not_started`、`unknown`、`partial`，无图像或文件覆盖；确认 A 仍存在时恢复 A，不重复派发截图
+- 调试器占用对照：目标在后台时返回 `DEBUGGER_BLOCKED_SCREENSHOT_UNAVAILABLE`，不调用 `captureVisibleTab`，不建议激活页面或聚焦窗口
 
 ### extract-screenshot-02-full-page
 
@@ -1855,6 +2076,8 @@ CDP 的后台坐标输入按原生命令回执验收；命令已派发且 Chrome
 - 操作：`input { events: [{type:"click", target:{role:"button", name:"单击测试", exact:true}}] }`
 - 断言：`#mouse-log.textContent` 包含 `单击测试 click`
 - 载体：test-page
+- 在独立 Extension 后台页用合成弹窗记录 `mousedown`、聚焦、`mouseup` 和 `click`，三个鼠标事件的 `detail` 均为 1；取消 `mousedown` 默认行为时不主动聚焦，点击仅发生一次
+- 点击取消后检查弹窗消失，分别覆盖隐藏、移除、仍可见；未匹配时返回 `success=false`、`actionStatus=completed` 和 `verificationStatus=not_matched`，提示单独核对状态，不重复点击
 
 ### input-mousedown-01
 
@@ -2187,6 +2410,13 @@ Extension precise 在自有后台测试页执行以下用例，监听器同时�
 - 断言：copy 和 paste 调用均返回成功，不出现二次 `document.execCommand` 导致的 `EDIT_COMMAND_FAILED`；
   `#textarea.value === "hello"`
 - 备注：命令成功只表示浏览器接受分发，页面结果以读取 `#textarea.value` 为准；无剪贴板权限时按附录 A 的 KNOWN-LIMIT 验收
+- 原生条件的取得：在 0.8 的独立 Xvfb／profile／loopback origin 内执行，两后端各用独立环境，系统剪贴板也归该显示环境所有
+  Extension 将自有页移入新测试窗口并用 `manage { action:"focusWindow", windowId:W }` 聚焦；CDP 对照使用其独立浏览器的可见活动页
+- 独立浏览器级原生连接调用 `Browser.grantPermissions { origin:ORIGIN, permissions:["clipboardReadWrite","clipboardSanitizedWrite"] }`
+  回读 `navigator.permissions.query({name:"clipboard-read"})` 和 `clipboard-write` 均为 `granted`，记录 `document.hasFocus()`、visibility 和选区
+- 用公开 evaluate 将 `#text-input.value` 设为 `hello`，focus 并 select，清空 textarea；按上方 copy 的完整 down/up 序列执行，再公开 evaluate 聚焦 textarea
+  paste 序列为 `[{type:"keydown",key:"v",commands:["paste"]},{type:"keyup",key:"v"}]`，独立读取 textarea 为 `hello`，公开提取并查看自有页截图
+- 结束后在该专用浏览器调用 `Browser.resetPermissions`，清理页面、profile 和独立显示环境；原权限不足与 headless 条件仍按附录 A 保留
 
 ### input-keydown-06-rawkeydown-autorepeat
 
@@ -2473,6 +2703,57 @@ bundle 身份，确认响应中的实际 backend
 - 两种 backend 分别使用不传 `view` 的普通读取和 `view:"summary"`，以 `clear:true` 和 `limit:1` 清除匹配的普通记录；匹配的重复请求都清除，未匹配的请求保留原顺序及序列号，之后完成的同 URL 请求仍可读取，省略 URL 条件的清空行为保持
 - Extension performance 对照使用 `C10`：同一文档的已清除记录保持不可见，未匹配的记录及网页 performance 数据保留；debugger 采集转为 performance 时再次读取验证
 - 清除日志后，仍需显式处理的暂停请求和认证事件继续可用；读取操作不发送继续、拒绝或认证命令
+
+原生 performance 条件可通过独立 GUI 的真实 debugger Cancel 取得，沿用 `C10` 的断言，与外部占用导致 attach 拒绝的子项分开判断
+使用 0.8 的 Extension 载体、自有 `/page/A` 和其 worker；将页移入本次测试窗口并聚焦，确认当前活动 X11 窗口归本次浏览器所有
+为在生产 `network_enable` 完成后、`network_get` 前施加原生取消，将以下完整代码保存为 `$TEST_WORK/network-entry.mjs`，该组 transport 的 args 仅使用此文件
+其 `env` 显式增加 `MCP_CHROME_ROOT:root` 和 `TEST_WORK:work`，其余准备保持；此控制只延迟读取，原生产调用和回执保持
+
+```javascript
+import { readFile, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+const root = process.env.MCP_CHROME_ROOT, work = process.env.TEST_WORK;
+const { ExtensionBridge } = await import(pathToFileURL(root + '/dist/extension/bridge.js').href);
+const original = ExtensionBridge.prototype.getNetworkRequests;
+async function armed() {
+    try { return JSON.parse(await readFile(work + '/network-arm.json', 'utf8')); }
+    catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+}
+ExtensionBridge.prototype.getNetworkRequests = async function (options) {
+    const control = await armed();
+    if (control) {
+        await writeFile(work + '/network-ready.json', JSON.stringify({ token: control.token,
+            stage: 'after network_enable; before network_get', options, at: Date.now() }), { mode: 0o600 });
+        const end = Date.now() + 5000;
+        while ((await armed())?.token === control.token) {
+            if (Date.now() >= end) throw Error('原生取消阶段未在 5000 ms 内释放');
+            await delay(10);
+        }
+    }
+    return Reflect.apply(original, this, [options]);
+};
+await import(pathToFileURL(root + '/dist/index.js').href);
+```
+
+1. 在 worker 原生安装 `chrome.debugger.onDetach` 监听器，记录 `{source,reason}`；为每次普通 network 读取写入唯一 `{token}` 到 `network-arm.json`，再发公开 `logs {targetId:T,type:"network",...}`，立即处理 Promise 的完成与拒绝
+2. 等待 `network-ready.json` 的 token 与本次相同，确认原生调试提示条已绘制且 Cancel 按钮位置稳定
+   读取独立显示的桌面画面（可用 `xwd -root -silent -out "$TEST_WORK/cancel.xwd"`），按当前画面中的原生 Cancel 中心执行 `xdotool mousemove --sync X Y click 1`，坐标来自本次独立窗口
+   在 5000 ms 控制期限内取得当前 tab 的真实 `reason="canceled_by_user"`，再在候选 worker 中调用 `chrome.debugger.sendCommand({tabId:Number(T)},"Page.getFrameTree")`，确认原生只读证明失败
+3. 删除本次 `network-arm.json` 释放读取，等待公开 logs 原结果，核对请求 `source="performance"`；每次 performance 普通读取重复此阶段控制
+   条件失败时保留原生记录，释放控制并等待请求结算；手工调用 onDetach listener、API detach 或伪造 sendCommand 错误分别归受控测试
+4. 在原生页面先依次 `fetch('/mcp_missing_resource?cf-perf-safe-a')`、两次同 URL `?cf-perf-match`、`?cf-perf-safe-b`，每次 `await response.text()` 后才继续
+   读取 `urlPattern:"*cf-perf-*"` 应有四项；保存两个 safe 项的顺序与 sequence，再以 `urlPattern:"*cf-perf-match",limit:1` 读取，确认 `count=1`、`totalBuffered=2`
+5. 同过滤加 `clear:true` 后仍返回 `count=1`、`totalBuffered=2`，后续全部读取只剩两个 safe 项，原顺序和 sequence 保持
+   页面 `performance.getEntriesByType('resource')` 中四项仍在；再次完整消费一个同 URL match fetch 后，新条目可读，重复读取条数及已有 sequence 保持，最后用无过滤 `clear:true` 验证全部清空
+6. 来源转换先移除本次 arm，执行正常 `logs {targetId:T,type:"network",clear:true}`，等待成功建立 debugger 网络观测后，再依次生成 safe、match、match 三个请求，每次完整消费响应体
+   正常 debugger 来源下以 match 过滤、`limit:1,clear:true` 清除两项，再按上述真实 Cancel 转为 performance；safe 保留，已清 match 均保持不可见，网页三个 resource entries 保留
+7. 在 `finally` 中移除本次 arm、等待在途读取结束、移除本次 onDetach 监听器并释放原生 sessions，按 0.4 清理；下一组恢复原 stdio 入口
+
+原生外部拒绝还需同时满足候选 Extension 的 attach 被拒和原生只读证明失败，适用于
+`logs-console-05-identical-fallback-events`、`logs-network-01`、`manage-releasePage-01`、`win-read-grant-01` 的对应子项
+Chrome 159 允许多个调试客户端时，外部连接、第二个 Extension 或真实 DevTools 的存在均按实际原生返回记录；同一 Extension 重复 attach 报错后仍可读取时，拒绝前提仍未成立
+上述 Cancel 流程验证 performance 数据行为，四个外部拒绝子项保留具体未验证条件，既有普通与受控回归证据继续复用
 
 ### logs-network-03-failed-request
 
@@ -2814,6 +3095,15 @@ bundle 身份，确认响应中的实际 backend
 - 操作：`manage { action:"cdp", cdpMethod:"Runtime.evaluate", cdpParams:{expression:"1+1"} }`
 - 断言：返回 `{ result: { type:"number", value:2 } }`
 
+### manage-cdp-02-screenshot-output
+
+- 在独立浏览器上执行 `manage { action:"cdp", cdpMethod:"Page.captureScreenshot", cdpParams:{format:"png"}, targetId, output:"tmp:page.png" }`
+- 读取 `output` 指向的图片，确认图案属于目标页，格式、实际尺寸及字节数与 `metadata` 一致，响应不含 Base64；省略 `output` 时返回 `result.data`
+- 大图对照：使用静态纹理页，让 PNG 的 Base64 长度超过客户端内联显示上限；用 SDK 读取原始响应，分别对比 PNG、JPEG、WebP 解码后的字节与同参数输出文件，内容应一致
+- 在受控 `about:blank` 页对比原始截图和文件内容；Extension 仍拒绝未受控页及其他受限页面
+- 反例：其他方法携带 `output`、路径越界、页面条件不匹配均应在截图前拒绝；图片无效、文档变化或保存前取消时保留原文件，已收到截图的回执保留 `actionStatus=completed` 和 `failureStage=output`
+- 图像不完整对照：分别返回仅有 IHDR 的 PNG、缺失 IEND 的 PNG、仅到 SOF 的 JPEG、缺失 EOI 的 JPEG 和仅有 VP8X 的 WebP，检查 `manage` 文件输出与 `extract` 内联及文件输出均拒绝发布
+
 ---
 
 ### 7.1 devtools 隔离 Chrome 验收
@@ -2824,6 +3114,7 @@ bundle 身份，确认响应中的实际 backend
 - `devtools-browser-01`：在隔离浏览器新建本机页面，操作导航、定位、输入、上传、弹窗、视口和设备模拟；读取 DOM、控制台、网络、CSS、源码 logpoint 和截图。用回环收件和页面状态验证效果，日常工具仍只能看到自己的浏览器
 - `devtools-extension-01`：安装、列出、重载和卸载隔离测试扩展，触发其默认操作，通过返回的 Service Worker ID 执行脚本并读取日志，确认这些操作只影响本次独立 Chrome
 - `devtools-artifact-01`：执行 Lighthouse、性能 Trace 和洞察、堆快照和录屏的采集和结束流程；使用授权测试路径，分别检查报告、Trace、快照和视频文件的打开或解析结果；显式输出的父目录须已存在，真实父目录在授权范围内
+  在录制期间用 `performance.measure` 记录带名称的自定义轨道，结束后用摘要中的轨道名调用 `performance_analyze_custom_track`，检查返回的条目名与记录一致
 - `devtools-lifecycle-01`：显式关闭后原诊断页面失效；再次调用只创建新的诊断浏览器。检查超时、取消和服务退出时原连接及工作结果，确认同一未知写入不被自动派发第二次，日常浏览器和已有产物保持不变；Linux 检查短套接字目录已清理，同时仍能读取默认产物
 - Windows 的目录只读检查在 stdio 初始化完成后、首次 `devtools list` 前记录合成 HOME，比较诊断关闭后的目录内容
 
@@ -2894,9 +3185,243 @@ bundle 身份，确认响应中的实际 backend
 
 ### Cloudflare 实测约束
 
-真实站点只作补充观察，不加入发版门禁，进入 Cloudflare 站点前，先用 `browse { action: "list" }` 确认
-`mode="extension"`，不传 `port`，也不传
-`diagnostics=true`，CDP 模式超时只能记录为 CDP 路径未完成，不能写成网站或用户真实 Chrome 无法通过
+| 范围                                      | 载体与执行条件                                                                    | 验收内容                                                                                  |
+| ----------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 本地合同，原必验范围保持                  | 仓内 test-page、现有 CH／C31／M16 回归                                            | 标题与可见标记、被动等待、动作次数、错误状态、取消及恢复；API 过期的合成条件单独标明      |
+| 官方测试模式，条件验收 `capability-cf-01` | 独立真实 Chrome、候选 Server／Extension、loopback 页面可访问官方脚本及跨域 iframe | 下列成功、失败、同容器 reset、公开读取、取消与后继请求，两后端分别执行；截图另需可用画面  |
+| 生产站点，补充观察                        | 已授权的独立测试页与真实站点条件                                                  | 记录该站点、该后端实际观察到的结果；生产 token、Siteverify 与真实保护策略各按实际覆盖记录 |
+
+生产站点观察先用 `browse { action:"list" }` 核对目标及 `mode="extension"`，连接省略 `port`，普通调用省略 `diagnostics`
+官方测试模式另执行 Extension 与 CDP 两组，CDP 明确使用自有端口并设置 `stealth:"off"`
+本节使用官方 dummy key 与自有宿主按钮调用公开 API，生产站点的挑战求解和保护规避不在此流程内
+
+#### 官方测试页的重建
+
+官方依据为 [测试 key](https://developers.cloudflare.com/turnstile/troubleshooting/testing/)、
+[客户端 API](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/) 和
+[控件配置](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/widget-configurations/)
+成功 key 为 `1x00000000000000000000AA`，失败 key 为 `2x00000000000000000000AB`，二者是官方公开测试值
+将以下完整页面保存为 0.8 的 `$TEST_WORK/cf-fixture.html`，由其 HTTP 服务分别提供 `/pass`、`/fail`、`/recovery`
+`/recovery` 是无控件普通页，供取消后的队列恢复使用；页面只记录响应是否存在和类型，不保存 token 值
+
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Official test widget</title>
+<style>
+body { font: 16px system-ui; margin: 32px; color: #17212b; background: white; }
+button { padding: 8px 14px; margin: 12px 8px 12px 0; }
+#widget { min-height: 80px; }
+pre { background: #f2f4f6; padding: 16px; white-space: pre-wrap; }
+</style>
+<main>
+<h1>Official Turnstile test mode</h1>
+<div id="widget"></div>
+<button id="start" disabled>Execute test widget</button>
+<button id="reset" disabled>Reset test widget</button>
+<button id="after">Ordinary action</button>
+<pre id="state" aria-live="polite"></pre>
+</main>
+<script>
+const mode = location.pathname.slice(1);
+let widgetId;
+const record = { mode, loaded: mode === 'recovery', callbacks: 0, errors: [], expired: 0,
+    resets: [], events: [], ordinaryActions: 0, actionDispatches: 0, documentClicks: [] };
+const event = (type, extra = {}) => record.events.push({ type, at: performance.now(), wall: Date.now(), ...extra });
+window.getStatus = () => {
+    const ready = widgetId !== undefined && !!window.turnstile;
+    const response = ready ? turnstile.getResponse(widgetId) : undefined;
+    return { ...record, widgetId, responsePresent: !!response, responseType: typeof response,
+        hiddenResponsePresent: !!document.querySelector('[name="cf-turnstile-response"]')?.value,
+        isExpired: ready ? turnstile.isExpired(widgetId) : null, scriptLoaded: !!window.turnstile };
+};
+function paint() { document.querySelector('#state').textContent = JSON.stringify(getStatus()); }
+window.onTurnstileLoad = () => {
+    record.loaded = true; event('script-load');
+    widgetId = turnstile.render('#widget', {
+        sitekey: mode === 'fail' ? '2x00000000000000000000AB' : '1x00000000000000000000AA',
+        theme: 'light', execution: 'execute', appearance: 'always', retry: 'never', 'refresh-expired': 'never',
+        callback: token => { ++record.callbacks; event('official-completion', { tokenPresent: !!token }); paint(); },
+        'error-callback': code => { record.errors.push(code); event('official-error', { code }); paint(); },
+        'expired-callback': () => { ++record.expired; event('official-expired'); paint(); },
+    });
+    document.querySelector('#start').disabled = false;
+    document.querySelector('#reset').disabled = false;
+    paint();
+};
+document.querySelector('#start').onclick = () => { event('execute-call'); turnstile.execute(widgetId); paint(); };
+document.querySelector('#reset').onclick = () => {
+    turnstile.reset(widgetId);
+    record.resets.push({ responsePresent: !!turnstile.getResponse(widgetId), callbacks: record.callbacks });
+    event('reset-call'); paint();
+};
+document.querySelector('#after').onclick = () => { ++record.ordinaryActions; event('ordinary-action'); paint(); };
+window.dispatchOrdinaryAction = () => {
+    ++record.actionDispatches; document.querySelector('#after').click();
+    return { ordinaryActions: record.ordinaryActions, actionDispatches: record.actionDispatches };
+};
+document.addEventListener('click', e => { record.documentClicks.push({ id: e.target.id, trusted: e.isTrusted }); paint(); }, true);
+window.addEventListener('error', e => { event('page-error', { message: e.message }); paint(); });
+setInterval(paint, 250);
+if (mode !== 'recovery') {
+    document.querySelector('#widget').className = 'cf-turnstile';
+    const script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad';
+    document.head.appendChild(script);
+}
+paint();
+</script>
+</html>
+```
+
+#### 加载、成功、失败与同容器 reset
+
+在 0.8 的 REPL 中使用下列辅助读取，或按相同参数在 CC 中调用公开工具
+`P.id` 来自公开 `manage newPage` 的 `target.targetId`；`P.sid` 是独立原生连接附加到同 URL 自有页后取得的 session
+先由原生连接触发自有 `#start`／`#reset` 的 handler，再用公开 extract 读取；pending 时通过普通 input/evaluate 操作控件，会先进入产品默认 Challenge 等待
+
+```javascript
+var assert = (await import('node:assert/strict')).default;
+var status = P => r.js(P.sid, 'window.getStatus()');
+var control = (P, id) => {
+    assert.ok(['start', 'reset'].includes(id));
+    return r.js(P.sid, `document.getElementById(${JSON.stringify(id)}).click(); window.getStatus()`);
+};
+var publicStatus = async P => {
+    const value = await r.call('extract', { targetId: P.id, type: 'text', target: { css: '#state' } });
+    const observed = JSON.parse(value.content);
+    assert.deepEqual(observed, await status(P)); return observed;
+};
+```
+
+1. 创建 `var P = await r.page('/pass')`，执行 `await r.until(async () => (await status(P)).loaded, 30000)`；用 `Page.getFrameTree` 和 `Target.getTargets` 核对真实 `https://challenges.cloudflare.com/` iframe，另给 iframe 导航 10000 ms
+   保留官方脚本的 resource timing／响应、真实 frame URL 和 `responsePresent=false`、`callbacks=0`；仅有 `.cf-turnstile` 容器不满足加载条件
+2. `await control(P,'start')`，在 30000 ms 内等待 `callbacks=1`；`await publicStatus(P)` 与原生 API 一致，响应和隐藏响应均存在、`isExpired=false`、`errors=[]`
+3. 公开调用 `evaluate { targetId:P.id, mode:"precise", script:"window.dispatchOrdinaryAction()", timeout:4000 }`
+   独立读取确认 `ordinaryActions=1`、`actionDispatches=1`，主动作只执行一次
+4. 保留该页、widget ID 和容器，执行 `await control(P,'reset')`；公开／原生读取均确认响应及隐藏响应清空、`callbacks=1`、`resets.length=1`，reset 记录中的响应为空
+   再执行 `await control(P,'start')`，等待 `callbacks=2`；响应恢复、普通动作仍为 1，保存重置前、重置后和再次完成状态
+5. 新建 `var F = await r.page('/fail')`，重复脚本和 iframe 加载检查；`await control(F,'start')` 后在 30000 ms 内观察真实 error callback，`errors.length=1`、`callbacks=0`，响应与隐藏响应均为空
+6. 公开 `evaluate { targetId:F.id, mode:"precise", script:"window.dispatchOrdinaryAction()", timeout:350 }` 使用 `r.raw` 保留错误响应
+   断言 `isError=true`、`error.code="CHALLENGE_TIMEOUT"`、`actionExecuted=false`、`clickedTurnstile=false`，两项业务计数均为 0
+   全部官方模式普通调用若报告 `clickedTurnstile=true`，立即停止该组并保留现场，按失败调查
+
+每一步保存公开响应、独立原生状态及页面归属；`getResponse` 尚无值时记录布尔值与 `typeof`，直接读 `.length` 会使测试页自身抛错
+官方脚本网络失败时保留请求错误，相关后续项按前置未满足记录；已加载后发生断言差异按 FAIL 处理
+
+#### pending 阶段的真实 SDK 取消
+
+条件为已取得上节 `/fail` 官方失败状态的独立页、真实 SDK stdio 入口和可观测的生产 pending 检查
+先安装下列透明观测，再启动取消请求；观测只记录原请求／原回执，原参数和返回的 Promise 保持，候选 dist 保持原文件
+
+Extension 组通过 `var W = await r.worker()` 获取本次 worker session，将以下函数以 `r.js(W, '(' + observeExtension.toString() + ')()')` 执行
+
+```javascript
+function observeExtension() {
+    globalThis.cfTrace = [];
+    globalThis.cfExecute = chrome.scripting.executeScript;
+    globalThis.cfSend = chrome.debugger.sendCommand;
+    const record = row => cfTrace.push({ at: Date.now(), ...row });
+    chrome.scripting.executeScript = function (options, ...rest) {
+        const inspect = !!options.args?.[0]?.challengeSelectors;
+        record({ kind: 'dispatch', inspect, tabId: options.target.tabId,
+            businessMarker: JSON.stringify(options.args ?? []).includes('CF_TEST_BUSINESS') });
+        const promise = Reflect.apply(cfExecute, this, [options, ...rest]);
+        if (inspect) promise.then(rows => record({ kind: 'inspection', tabId: options.target.tabId,
+            present: rows[0]?.result?.turnstilePresent, state: rows[0]?.result?.turnstileState }),
+            error => record({ kind: 'inspection-error', error: String(error) }));
+        return promise;
+    };
+    chrome.debugger.sendCommand = function (...args) {
+        record({ method: args[1], tabId: args[0]?.tabId }); return Reflect.apply(cfSend, this, args);
+    };
+    return true;
+}
+```
+
+CDP 组在启动 0.8 的 stdio 进程前，将其 transport 的 `args` 改为
+`['--import', join(work,'observe.mjs'), join(root,'dist/index.js')]`，`observe.mjs` 完整内容如下
+原生观测连接使用普通 rig 进程，不加载该模块
+
+```javascript
+import { appendFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { CDPClient } = await import(pathToFileURL(process.env.MCP_CHROME_ROOT + '/dist/cdp/client.js').href);
+const original = CDPClient.prototype.send;
+const record = row => appendFileSync(process.env.TEST_WORK + '/cf-trace.ndjson', JSON.stringify({ at: Date.now(), ...row }) + '\n', { mode: 0o600 });
+CDPClient.prototype.send = function (...args) {
+    record({ kind: 'dispatch', method: args[0], sessionId: args[2],
+        businessMarker: JSON.stringify(args[1] ?? {}).includes('CF_TEST_BUSINESS') });
+    const promise = Reflect.apply(original, this, args);
+    promise.then(result => {
+        const value = result?.result?.value;
+        if (value && typeof value === 'object' && Object.hasOwn(value, 'turnstileState'))
+            record({ kind: 'inspection', sessionId: args[2], present: value.turnstilePresent, state: value.turnstileState });
+    }, error => record({ kind: 'command-error', error: String(error) }));
+    return promise;
+};
+```
+
+CDP 观测模块需要在 0.8 的独立 Server 环境 `env` 中显式增加 `MCP_CHROME_ROOT:root`、`TEST_WORK:work`
+两后端在请求前执行下列记录代码，以 `tools/call` 的 ID 关联 `notifications/cancelled.params.requestId`
+
+```javascript
+var { readFile } = await import('node:fs/promises');
+var wire = [], send = r.transport.send.bind(r.transport), receive = r.transport.onmessage;
+r.transport.send = (message, ...rest) => {
+    wire.push({ direction: 'client-to-server', at: Date.now(), message }); return send(message, ...rest);
+};
+r.transport.onmessage = (message, ...rest) => {
+    wire.push({ direction: 'server-to-client', at: Date.now(), message });
+    return receive?.(message, ...rest);
+};
+var readTrace = async () => {
+    if (r.mode === 'extension') return r.js(W, 'globalThis.cfTrace');
+    try { return (await readFile(r.work + '/cf-trace.ndjson', 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)); }
+    catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+};
+```
+
+1. 记录 `/fail` 当前业务计数、document click 序列和观测基线，均须无业务执行；创建 `AbortController`，发出以下调用并立即安装 resolve／reject 处理，保留实际结束时间
+
+    ```javascript
+    var controller = new AbortController();
+    var issuedAt = Date.now(), settled = false;
+    var running = r.client.callTool({ name: 'evaluate', arguments: {
+        targetId: F.id, mode: 'precise', script: '/*CF_TEST_BUSINESS*/ window.dispatchOrdinaryAction()', timeout: 15000,
+    } }, undefined, { timeout: 20000, signal: controller.signal }).then(
+        raw => { settled = true; return { raw }; }, error => { settled = true; return { error: String(error) }; });
+    ```
+
+2. 在原生观测中等待本次目标、`at>=issuedAt`、`kind="inspection"`、`present=true`、`state="pending"`，该阶段检查的等待上限为 650 ms
+   确认请求仍在途、业务计数为 0 后立即 `controller.abort(new Error('official-test-cancel'))`，等待 `running` 结算
+   未取得阶段证据时取消并记录前置未验证，保留原调用结果；固定等待 700 ms 的场景按其原结果单列
+3. 检查 SDK rejection 含取消原因、实际通知属于该请求；SDK 对已取消请求抑制业务回包，客户端 rejection 与服务端工具错误分别记录
+4. 结算后继续观察 8200 ms；公开 extract 与原生 API 读取一致，业务计数仍为 0，document click 序列不变
+   对原目标核对无结算后的 inspection、无迟到 `Input.*`、无业务派发；累计计数与时序均保存
+5. 创建 `/recovery`，公开 evaluate 使用同一 `window.dispatchOrdinaryAction()`、`timeout:3000`，核对成功及两项计数各为 1
+   待距原请求发出至少 15200 ms 后再读取原 `/fail`，重复零业务、零迟到输入／检查与页面状态断言；原 15000 ms 预算保持
+6. 在 `finally` 中恢复 worker 的 `chrome.scripting.executeScript=cfExecute`、`chrome.debugger.sendCommand=cfSend`，释放 worker session，按 0.4／0.8 清理
+   CDP 观测随该 Server 退出，下一组使用原 dist 入口；原 pending 页和普通后继页分别保留目标归属
+
+#### 自然过期观察与可见画面
+
+- 自然过期为官方测试模式的条件观察，使用全新 `/pass`，成功回调一次后保持 `retry:"never"`、`refresh-expired:"never"`、零 reset、零再次 execute 和零业务动作
+  从成功回调后观察 360000 ms，每 5000 ms 原生读取 `getResponse` 是否存在、`isExpired`、expired callback 次数及页面 `Date.now()`／`performance.now()`／`visibilityState`，每 60000 ms 和结束时增加公开 extract 核对
+  记录实际经过时间与距 callback 的年龄；驱动总期限覆盖完整窗口及准备、清理时间，页面与浏览器自然时钟保持
+- 只有实际收到 expired callback 且 `isExpired=true` 才记自然过期已观察；窗口结束仍为 `expired=0`、`isExpired=false` 时记 `OBSERVED_NOT_EXPIRED`
+  dummy key 的这一结果、生产 token 自然过期未验证、本地合成 API 过期合同分别记录
+- 官方控件截图复用 `extract-screenshot-01-viewport` 的条件，使用自有可见页，先回读 `document.visibilityState="visible"`
+  headless 对照可复用 0.8 初始唯一 `/recovery` 页，公开 adopt／attach 后由独立原生 `Page.navigate` 导航至 `/pass`；GUI 使用独立窗口的活动自有页
+  从首次完成到 reset、再次完成均保留同页和容器；原生附加到该页所属官方 iframe，只读 `Accessibility.getFullAXTree` 等待出现 Success，随后观察至少 1000 ms 的真实 rAF 绘制并记录帧数
+- 再次回读公开与原生状态一致后，先执行公开
+  `extract { targetId:P.id, type:"screenshot", format:"png", fullPage:false, timeout:8000, output:"cwd:cf-recompleted.png" }`，再在同页原生 session 调用
+  `Page.captureScreenshot { format:"png", fromSurface:true, captureBeyondViewport:false }`，原生采集期限同为 8000 ms
+  保存并逐张查看两张 PNG，确认绿色 Success、响应存在、两次回调与一次普通动作；callback 完成与画面绘制完成分别确认
+- 后台页另外回读 hidden 状态及活动页、焦点、默认目标，沿原 8000 ms 采集预算记录实际结果；原生超时保留 TIMEOUT／unknown，已有输出文件保持
+  `metadata.capabilities.hiddenTabScreenshot=false` 继续适用，可见页成功与原 hidden 失败分别保留，后台采集的内部等待原因保持未验证
+- 结束时关闭独立观察连接、官方 iframe session、自建页、HTTP、SDK、Chrome 和独立显示环境，等待资源实际退出；仅按本次保留约定处理专用 profile 与截图，清理失败单独报告
 
 ### browse-challenge-01-js-wait
 
@@ -3046,8 +3571,53 @@ bundle 身份，确认响应中的实际 backend
 
 ### err-drag-refId-stale-01
 
-- 前置：构造 React 重渲染场景导致 refId 失效（当前外部难构造；此用例标 **KNOWN-LIMIT**，靠静态保证）
-- 断言：N/A，记录到"已知限制"
+- 状态：KNOWN-LIMIT，常规外部调用无法稳定安排 WeakRef 回收；具备下方独立原生 GC 与派发时序条件时执行真实子项，缺少条件按附录 A 保留
+- 原生前置：0.8 的独立 Extension／GUI／stdio 入口，自有页面和 worker session；源、目标两种回收各使用新页，公开 input 的总预算保持 8000 ms
+- 页面重建：在自有页执行以下原生准备脚本，使用 document 监听器，替换节点后仍能观察完整拖拽序列
+
+```javascript
+(() => {
+    document.body.innerHTML = '<div id="drag-source" draggable="true" style="padding:30px;background:lightblue">source</div>' +
+        '<div id="drag-target" style="padding:50px;background:lightgreen">target</div>';
+    globalThis.dragEvents = [];
+    for (const type of ['dragstart', 'dragenter', 'dragover', 'drop', 'dragend']) document.addEventListener(type, e => {
+        dragEvents.push({ type: e.type, id: e.target.id, trusted: e.isTrusted });
+        if (type === 'drop') document.querySelector('#drag-target').textContent = 'drop received';
+    }, true);
+    return true;
+})()
+```
+
+- 在本次 worker 中安装下方一次性派发控制；以 `r.js(W, '(' + holdDrag.toString() + ')()')` 执行，原生函数、参数及回执保持，只有首次真实 drag 脚本等待本次释放
+
+```javascript
+function holdDrag() {
+    globalThis.gcExecute = chrome.scripting.executeScript;
+    globalThis.gcCalls = []; globalThis.gcWaiting = false; globalThis.gcArmed = true;
+    chrome.scripting.executeScript = async function (options, ...rest) {
+        const drag = String(options.func ?? '').includes('REF_STALE');
+        let entry;
+        if (drag) {
+            entry = { args: options.args, tabId: options.target.tabId }; gcCalls.push(entry);
+            if (gcArmed) { gcArmed = false; gcWaiting = true; await new Promise(resolve => globalThis.gcRelease = resolve); gcWaiting = false; }
+        }
+        const response = await Reflect.apply(gcExecute, this, [options, ...rest]);
+        if (entry) entry.response = response;
+        return response;
+    };
+    return true;
+}
+```
+
+1. 发公开 `input { targetId:T, events:[{type:"drag",target:{css:"#drag-source"},to:{css:"#drag-target"}}], timeout:8000 }`，立即处理 Promise 的 resolve／reject；原生等待 worker 的 `gcWaiting=true`
+   读取 `gcCalls[0]`，核对 tab，`args[0]` 是源 ref，`args[1]` 是目标 ref；每组只选择其中一个回收
+2. 原生页面求值中将选中节点替换为 `node.cloneNode(true)`，仅返回原 refId 和映射项是否存在；该次求值结束后，在该页面 session 执行 `HeapProfiler.collectGarbage {}`
+   回读 `Object.hasOwn(window.__mcpElementMap,REF)=true`、`window.__mcpElementMap[REF].deref()===undefined`，新节点在 `__mcpElementToRefId` 中尚无 ref
+   真实 GC 前提未成立时结束该条件并保留原因；手工删除映射、改写 WeakRef 或直接返回 `REF_STALE` 另归合成测试
+3. 原生 worker 执行 `gcRelease()`，等待公开请求结束；`gcCalls` 恰好两项，第一份原生产回执 `code="REF_STALE"`，第二份 `success=true`，回收一侧的 refId 已改变
+   公开结果成功并含重新查找／重试 warning，页面只收到 `dragstart,dragenter,dragover,drop,dragend` 一组五个事件，目标文字为 `drop received`
+4. 在 `finally` 中执行 `gcRelease?.()`、恢复 `chrome.scripting.executeScript=gcExecute`，等待在途 Promise 结束再释放 worker／页面 session；按 0.4 清理
+   两种回收分别保存原 WeakRef、原生 GC、生产首次回执、公开一次重试和页面终态证据
 
 ### err-invalid-selector-01
 
@@ -3580,9 +4150,9 @@ runner/主机实际执行后才算完成
 
 ## 附录 A：已知限制 / KNOWN-LIMIT
 
-- `err-drag-refId-stale-01` — 需要 V8 GC 才能让 WeakRef deref 失败，从外部 mcp 工具无法稳定构造， 靠静态代码 review +
-  `dist` 字面量 + 正常 drag 端到端 smoke 保证
-- `input-keydown-05-commands-copy-paste` — 依赖剪贴板权限，无权限或 headless 下跳过
+- `err-drag-refId-stale-01` — 常规外部调用无法稳定控制 V8 GC，沿用静态代码 review、`dist` 字面量及正常 drag 端到端 smoke
+  具备独立 worker 派发控制、原生 `HeapProfiler.collectGarbage` 和真实 `WeakRef.deref()===undefined` 条件时，按该用例执行源／目标两种原生子项，默认条件限制保持
+- `input-keydown-05-commands-copy-paste` — 依赖剪贴板权限，无权限或 headless 下跳过；具备独立 GUI 与原生权限条件时按该用例执行两后端，系统剪贴板隔离于本次显示环境
 - `C31F8-BG` — 文档持续 `hidden` 时，[HTML 渲染更新](https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering)跳过该文档，
   [原生 scroll 事件](https://drafts.csswg.org/cssom-view/#scrolling-events)等待恢复可见后派发；持续 `hidden` 与实际滚动回调内阻断传播、移动目标的组合记为 KNOWN-LIMIT
   后台取点、输入状态和独立原生参照继续按原矩阵验收，回调内位移与传播阻断使用 `C31F8-01/02` 的可见页面条件验证

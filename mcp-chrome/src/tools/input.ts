@@ -593,6 +593,15 @@ async function handleInput(args: z.infer<typeof inputSchema>, signal?: AbortSign
                                         result.success = false
                                         result.failureStage = 'verification'
                                     }
+                                    if (
+                                        postCondition.verificationStatus === 'not_matched' &&
+                                        args.events.at(-1)?.type === 'click'
+                                    ) {
+                                        result.hint =
+                                            '点击已派发，请先用 extract(type="state") 核对结果，避免重复点击；' +
+                                            '检查元素是否消失时，在原页面和 frame 用 wait(for="element") 指定唯一 target，' +
+                                            'state="hidden" 等待隐藏或移除，state="detached" 仅等待移除'
+                                    }
                                 }
                                 failureStage = 'diagnostics'
                                 appendDiagnostics(
@@ -1755,7 +1764,7 @@ async function handleUnifiedClick(
         if (!result.success) {
             throw new StructuredToolError(
                 'ACTIONABILITY_FAILED',
-                result.error || 'Click failed',
+                result.error || (result.reason ? `点击前检查未通过：${result.reason}` : 'Click failed'),
                 result.suggestions?.[0] ??
                     '请根据 context.rect、context.clickPoint 和 context.coveringElement 调整 target',
                 result as unknown as Record<string, unknown>

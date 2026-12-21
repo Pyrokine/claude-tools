@@ -254,9 +254,13 @@ if (-not $ownerAllowed) { throw 'owner cannot read private output' }
             return
         }
     } catch (error) {
-        throw new Error(`privacy_not_enforced_on_windows: ${error instanceof Error ? error.message : String(error)}`, {
-            cause: error,
-        })
+        const reason =
+            (error as NodeJS.ErrnoException).code === 'ENOENT'
+                ? '找不到 PowerShell，无法验证私有文件权限'
+                : error instanceof Error && error.message.includes('unexpected owner')
+                  ? '输出路径的所有者与当前用户不一致'
+                  : 'PowerShell 无法设置或验证私有文件权限'
+        throw new Error(`privacy_not_enforced_on_windows: ${reason}`, { cause: error })
     }
     throw new Error('privacy_not_enforced_on_windows: 私有 DACL 未通过验证')
 }

@@ -148,6 +148,40 @@ test('C30-06 actionable Shadow host accepts nested descendants and rejects an un
     assert.equal(covered.reason, 'covered');
 });
 
+test('a synthetic single click focuses only after an uncancelled mousedown and carries detail=1', () => {
+    for (const force of [false, true]) {
+        for (const cancelDown of [false, true]) {
+            const fixture = shadowFixture();
+            const trace = [];
+            fixture.input.focus = () => trace.push('focus');
+            fixture.input.dispatchEvent = (event) => {
+                trace.push(event.type);
+                assert.equal(event.detail, 1);
+                assert.equal(event.buttons, event.type === 'mousedown' ? 1 : 0);
+                return !(cancelDown && event.type === 'mousedown');
+            };
+            assert.equal(fixture.call(performActionableClick, 'input', force).success, true);
+            assert.deepEqual(trace, ['mousedown', ...(cancelDown ? [] : ['focus']), 'mouseup', 'click']);
+        }
+    }
+});
+
+test('pointer-events:none blocks a second click and suggests checking the current page', () => {
+    const fixture = shadowFixture();
+    assert.equal(fixture.call(performActionableClick, 'input', false).success, true);
+    const style = fixture.realm.getComputedStyle;
+    fixture.realm.getComputedStyle = () => ({ ...style(), pointerEvents: 'none' });
+    const result = fixture.call(performActionableClick, 'input', false);
+    assert.equal(result.success, false);
+    assert.equal(result.reason, 'pointer-events-none');
+    assert.match(result.suggestions[0], /extract|wait/);
+    assert.doesNotMatch(result.suggestions[0], /force/);
+    assert.deepEqual(
+        fixture.dispatched.map(({ type }) => type),
+        ['mousedown', 'mouseup', 'click']
+    );
+});
+
 test('C30-07 synthetic click paths cross Shadow boundaries while mouseenter stays local', () => {
     for (const dispatch of [
         (fixture) => fixture.call(simulateMouseClick, 40, 40, 'left'),

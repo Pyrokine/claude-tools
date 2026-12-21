@@ -3997,7 +3997,17 @@ class SessionManager implements IBrowserDriver {
             const onDisconnected = () => fail(new Error('CDP 连接已关闭'))
             const timeoutId = setTimeout(() => {
                 if (!settled) {
-                    fail(this.navigationTimeout(wait, timeout, deadline))
+                    const error = this.navigationTimeout(wait, timeout, deadline)
+                    if (wait === 'networkidle') {
+                        const loadObserved =
+                            expectedFrameId !== null &&
+                            expectedLoaderId !== null &&
+                            seenLifecycle.has(lifecycleKey(expectedFrameId, expectedLoaderId, 'load'))
+                        delete error.context.url
+                        Object.assign(error.context, { waitUntil: wait, loadObserved, failureStage: 'navigation_wait' })
+                        error.message = `等待 networkidle 超时（${timeout} ms），${loadObserved ? '已' : '未'}观察到主文档 load 事件`
+                    }
+                    fail(error)
                 }
             }, timeout)
 

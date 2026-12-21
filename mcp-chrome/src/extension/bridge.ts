@@ -97,6 +97,7 @@ interface SimplePageState {
     url: string
     title: string
     managed?: boolean
+    status?: string
 }
 
 interface ExtensionTabSummary extends Omit<ListedTarget, 'id'> {
@@ -1868,6 +1869,8 @@ export class ExtensionBridge implements IBrowserDriver {
         const deadline = Date.now() + timeout
         const kind = isReadOnlyRpcAction(action) ? 'read' : 'navigation'
         const remaining = remainingNavigationTimeout(deadline, kind)
+        const scope = this.options?.requestContext?.()
+        const condition = scope ? scope.pendingPageCondition : this.pendingPageCondition
         try {
             const result = await this.httpServer.sendCommand(
                 action,
@@ -1877,6 +1880,27 @@ export class ExtensionBridge implements IBrowserDriver {
             remainingNavigationTimeout(deadline, kind)
             return result
         } catch (error) {
+            if (
+                condition &&
+                ['navigate', 'reload', 'go_back', 'go_forward'].includes(action) &&
+                error instanceof Error &&
+                !(error instanceof StructuredToolError) &&
+                error.message === 'ACTION_PRECONDITION_FAILED: 无法确认页面文档，未执行动作'
+            ) {
+                throw new StructuredToolError(
+                    'ACTION_PRECONDITION_FAILED',
+                    '无法确认当前页面的主文档，未执行导航',
+                    '用 browse(action="list") 核对目标；若状态为 unloaded，待页面加载后重新核对 URL 和 revision',
+                    {
+                        targetId: condition.targetId,
+                        reason: 'document_unavailable',
+                        actionExecuted: false,
+                        actionStatus: 'not_started',
+                        failureStage: 'precondition',
+                        retryable: false,
+                    }
+                )
+            }
             if (
                 error instanceof Error &&
                 !(error instanceof StructuredToolError) &&
@@ -1953,7 +1977,7 @@ export class ExtensionBridge implements IBrowserDriver {
         }
     }
 
-    private updateState(page: { url: string; title: string; managed?: boolean }): void {
-        this.state = { url: page.url, title: page.title, managed: page.managed }
+    private updateState({ url, title, managed, status }: SimplePageState): void {
+        this.state = { url, title, managed, status }
     }
 }

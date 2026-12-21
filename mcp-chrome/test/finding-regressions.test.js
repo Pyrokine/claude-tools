@@ -710,7 +710,8 @@ test('CF navigation keeps origin-response pending while returning the current pa
 test('CF navigation preserves completed state when final metadata fails or exhausts the budget', async (t) => {
     for (const mode of ['extension', 'cdp']) {
         for (const failure of ['timeout', 'missing', 'pending']) {
-            await t.test(`${mode} ${failure}`, async () => {
+            await t.test(`${mode} ${failure}`, async (context) => {
+                context.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
                 await withPageFixture(mode, async ({ unified, state }) => {
                     let navigations = 0;
                     let metadataTimeout;
@@ -731,6 +732,7 @@ test('CF navigation preserves completed state when final metadata fails or exhau
                                 state.targets.delete('202');
                                 return null;
                             }
+                            context.mock.timers.tick(80);
                             return new Promise(() => {});
                         },
                         evaluate: async () => ({ title: 'Owned page', inspected: true }),
@@ -1611,20 +1613,18 @@ test('F3 wait preserves observed diagnostics at deadline without replacing early
     }
 });
 
-test('F3 diagnostic failures preserve primary errors, privacy, and the original deadline', async () => {
+test('F3 diagnostic failures preserve primary errors, privacy, and the original deadline', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
     for (const outcome of ['ok', 'rejected', 'stalled', 'expired']) {
         await withPageFixture('cdp', async ({ unified, state }) => {
             let reads = 0;
             const target = { css: 'button', nth: 30 };
-            const secret = 'sentinel-sensitive-input';
-            const now = Date.now;
-            let deadlineOffset = 0;
-            const restoreClock = patchProperties(Date, { now: () => now() + deadlineOffset });
+            const secret = randomUUID();
             const restoreSession = patchProperties(getSession(), {
                 createLocator: (_target, options) => ({
                     find: async () => {
                         if (outcome === 'expired') {
-                            deadlineOffset = 85;
+                            t.mock.timers.tick(85);
                         }
                         throw new ElementNotFoundError(
                             target,
@@ -1644,7 +1644,7 @@ test('F3 diagnostic failures preserve primary errors, privacy, and the original 
                     assert.ok(timeout > 0 && timeout <= 80);
                     assert.doesNotMatch(source, /\.value\b/);
                     if (outcome === 'stalled') {
-                        deadlineOffset = 85;
+                        t.mock.timers.tick(80);
                         return new Promise(() => {});
                     }
                     if (outcome === 'rejected') {
@@ -1684,7 +1684,6 @@ test('F3 diagnostic failures preserve primary errors, privacy, and the original 
             } finally {
                 restore();
                 restoreSession();
-                restoreClock();
             }
         });
     }
@@ -3384,8 +3383,9 @@ test('DOC-C01 manage only accepts activate on movePage and keeps explicit backgr
 
 test(
     'Chrome public repeated screenshot timeouts preserve errors and allow a ' + 'later current-context evaluation',
-    async () => {
-        await withPageFixture('extension', async ({ unified }) => {
+    async (t) => {
+        t.mock.timers.enable({ apis: ['Date'] });
+        await withPageFixture('extension', async ({ unified, state }) => {
             let screenshots = 0;
             let evaluations = 0;
             const restore = patchProperties(unified, {
@@ -3393,6 +3393,7 @@ test(
                 getLiveState: async () => null,
                 screenshot: async () => {
                     ++screenshots;
+                    t.mock.timers.tick(30_001);
                     throw new StructuredToolError('TIMEOUT', 'screenshot RPC timeout', 'read current state', {
                         actionStatus: 'unknown',
                         retryable: false,
@@ -3413,7 +3414,10 @@ test(
                     const body = JSON.parse(response.content[0].text);
                     assert.equal(response.isError, true);
                     assert.equal(body.error.code, 'TIMEOUT');
+                    assert.equal(body.error.context.actionStatus, 'unknown');
                     assert.equal(body.pageContext.targetId, '202');
+                    assert.equal(body.pageContext.targetRestoration.status, 'restored');
+                    assert.equal(state.current, '101');
                 }
                 const response = await registeredTool(registerEvaluateTool)({
                     targetId: '202',
@@ -3572,6 +3576,14 @@ test('ER-06 native result serialization survives Extension transport and action 
     });
     assert.deepEqual(classifyEvaluateFailure(frameFailure), executed);
     assert.deepEqual(classifyEvaluateFailure(setErrorSource(frameFailure, 'context')), executed);
+    const output = { actionExecuted: true, actionStatus: 'completed', failureStage: 'output', retryable: false };
+    const lostOutput = new CDPError('Runtime.callFunctionOn: Execution context was destroyed', {
+        ...detail.error.context,
+        method: 'Runtime.callFunctionOn',
+        reason: 'target_unavailable',
+        ...output,
+    });
+    assert.deepEqual(classifyEvaluateFailure(setErrorSource(lostOutput, 'context')), output);
     const staleFrame = setErrorSource(
         new CDPError('Runtime.evaluate: Execution context was destroyed', {
             ...detail.error.context,
@@ -10549,12 +10561,15 @@ test('window bounds errors preserve the native cause without suggesting page act
     assert.equal(payload.hint, undefined);
 });
 
-test('screenshot visibility errors keep page activation guidance', () => {
-    for (const message of ['screenshot needs a visible tab', 'Cannot capture a hidden tab', 'No active tab']) {
+test('screenshot visibility errors suggest reading the page without activating it', () => {
+    for (const message of ['screenshot needs a visible tab', 'Cannot capture a hidden tab', 'HIDDEN_TAB_SCREENSHOT']) {
         const payload = JSON.parse(formatErrorResponse(new Error(message)).content[0].text);
-        assert.match(payload.hint, /activatePage/);
-        assert.match(payload.hint, /focusWindow/);
+        assert.match(payload.hint, /extract/);
+        assert.doesNotMatch(payload.hint, /activatePage|focusWindow/);
     }
+    const other = JSON.parse(formatErrorResponse(new Error('No active tab')).content[0].text);
+    assert.match(other.hint, /activatePage/);
+    assert.match(other.hint, /focusWindow/);
 });
 
 test('structured page errors redact URL conditions and preserve the original error context', () => {
@@ -13383,7 +13398,7 @@ test('C7 screenshot resolves points and uses the current frame layout after a sa
         let schema;
         registerExtractTool({
             registerTool(_name, options, callback) {
-                assert.match(options.description, /Extension 截图要求页面可见/);
+                assert.match(options.description, /后台页.*可用画面.*不激活标签页/);
                 handler = callback;
                 schema = options.inputSchema;
             },
@@ -13411,6 +13426,89 @@ test('C7 screenshot resolves points and uses the current frame layout after a sa
     }
 });
 
+test('manage saves only requested CDP screenshots and checks the document before publication', async () => {
+    await withPageFixture('extension', async ({ driver, state }) => {
+        const client = new Client({ name: 'cdp-output', version: '1.0.0' });
+        const server = new McpServer({ name: 'cdp-output', version: '1.0.0' });
+        registerManageTool(server);
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        const output = `tmp:cdp-${randomUUID()}.png`;
+        const { absolutePath } = await resolveScopedOutputPath(output, 'mcp-chrome');
+        const png = makeRgbaPng(Buffer.from([0, 1, 2, 3, 255]));
+        const params = { format: 'png', fromSurface: true, captureBeyondViewport: false };
+        const args = { action: 'cdp', cdpMethod: 'Page.captureScreenshot', cdpParams: params, targetId: '202' };
+        const call = (extra) => client.callTool({ name: 'manage', arguments: { ...args, ...extra } });
+        let captures = 0;
+        let data = png.toString('base64');
+        driver.debuggerSend = async (method, options) => {
+            assert.equal(state.current, '202');
+            assert.equal(method, args.cdpMethod);
+            assert.deepEqual(options, params);
+            ++captures;
+            return { data };
+        };
+        try {
+            await server.connect(serverTransport);
+            await client.connect(clientTransport);
+            assert.ok((await client.listTools()).tools[0].inputSchema.properties.output);
+            for (const invalid of [
+                { action: 'viewport', output },
+                { cdpMethod: 'Runtime.evaluate', output },
+                { expectedUrl: 'https://example.com/other', output },
+                { output: 'tmp:../escape.png' },
+                { output, cdpParams: { clip: { x: 0, y: 0, width: 20000, height: 10, scale: 1 } } },
+            ]) {
+                assert.equal((await call(invalid)).isError, true);
+            }
+            assert.equal(captures, 0);
+            const raw = await call({});
+            assert.deepEqual(JSON.parse(raw.content[0].text).result, { data });
+            const saved = await call({ output, expectedRevision: 'r202' });
+            assert.notEqual(saved.isError, true, saved.content[0].text);
+            const body = JSON.parse(saved.content[0].text);
+            assert.equal(body.output, absolutePath);
+            assert.equal(body.result, undefined);
+            assert.ok(body.retention);
+            assert.deepEqual(body.metadata, { format: 'png', width: 1, height: 1, byteSize: png.length });
+            assert.deepEqual(await readFile(absolutePath), png);
+            assert.equal(state.current, '101');
+            await writePrivateFile(absolutePath, 'original');
+            data = 'AA==';
+            const invalid = JSON.parse((await call({ output })).content[0].text);
+            assert.equal(invalid.error.code, 'SCREENSHOT_DIMENSIONS_UNAVAILABLE');
+            assert.equal(invalid.failureStage, 'output');
+            assert.equal(invalid.actionExecuted, true);
+            data = png.toString('base64');
+            driver.getScreenshotDocument = async () => ({ root: `doc-${captures}` });
+            const changed = JSON.parse((await call({ output })).content[0].text);
+            assert.equal(changed.error.code, 'SCREENSHOT_DOCUMENT_CHANGED');
+            assert.equal(changed.retryable, false);
+            const controller = new AbortController();
+            driver.getScreenshotDocument = async () => {
+                if (captures === 5) {
+                    controller.abort();
+                }
+                return { root: 'same-document' };
+            };
+            const cancelled = await registeredTool(registerManageTool)(
+                { ...args, output },
+                { signal: controller.signal }
+            );
+            assert.equal(cancelled.isError, true);
+            const cancelledBody = JSON.parse(cancelled.content[0].text);
+            assert.equal(cancelledBody.failureStage, 'output');
+            assert.equal(cancelledBody.pageContext.targetRestoration.status, 'restored');
+            assert.equal(state.current, '101');
+            assert.equal(captures, 5);
+            assert.equal(await readFile(absolutePath, 'utf8'), 'original');
+        } finally {
+            await client.close();
+            await server.close();
+            await rm(absolutePath, { force: true });
+        }
+    });
+});
+
 test('M23-C01 extract validates encoded dimensions before returning or saving an image', async () => {
     await withPageFixture('extension', async ({ driver }) => {
         const png = makeRgbaPng(Buffer.alloc(26), 3, 2).toString('base64');
@@ -13421,6 +13519,7 @@ test('M23-C01 extract validates encoded dimensions before returning or saving an
         const client = new Client({ name: 'screenshot-budget-test-client', version: '1.0.0' });
         const server = new McpServer({ name: 'screenshot-budget-test', version: '1.0.0' });
         registerExtractTool(server);
+        registerManageTool(server);
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
         const file = `tmp:screenshot-budget-${randomUUID()}.webp`;
         const { absolutePath } = await resolveScopedOutputPath(file, 'mcp-chrome');
@@ -13450,13 +13549,37 @@ test('M23-C01 extract validates encoded dimensions before returning or saving an
             await writePrivateFile(absolutePath, 'original output');
             const width = 16_385;
             const overBudget = makeRgbaPng(Buffer.alloc(1 + 4 * width), width, 1).toString('base64');
-            const truncatedWebp = Buffer.from(tinyWebp, 'base64').subarray(0, -1).toString('base64');
+            const truncated = (image, end) => Buffer.from(image, 'base64').subarray(0, end).toString('base64');
+            const webpHeader = Buffer.from('524946461600000057454250565038580a00000000000000000000000000', 'hex');
             for (const [format, data, code] of [
                 ['png', overBudget, 'SCREENSHOT_BUDGET_EXCEEDED'],
                 ['png', 'AA==', 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
-                ['webp', truncatedWebp, 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['png', truncated(png, 33), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['png', truncated(png, -12), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['jpeg', truncated(jpeg, 177), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['jpeg', truncated(jpeg, -2), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['webp', truncated(tinyWebp, -1), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
+                ['webp', webpHeader.toString('base64'), 'SCREENSHOT_DIMENSIONS_UNAVAILABLE'],
             ]) {
                 driver.screenshot = async () => ({ data, format });
+                driver.debuggerSend = async () => ({ data });
+                const savedCdp = await client.callTool({
+                    name: 'manage',
+                    arguments: {
+                        action: 'cdp',
+                        cdpMethod: 'Page.captureScreenshot',
+                        cdpParams: { format },
+                        output: file,
+                    },
+                });
+                assert.equal(savedCdp.isError, true, format);
+                const failed = JSON.parse(savedCdp.content[0].text);
+                assert.equal(failed.error.code, code);
+                assert.equal(failed.actionExecuted, true);
+                assert.equal(failed.actionStatus, 'completed');
+                assert.equal(failed.failureStage, 'output');
+                assert.equal(failed.retryable, false);
+                assert.equal(await readFile(absolutePath, 'utf8'), 'original output');
                 for (const output of [undefined, file]) {
                     const response = await call({ format, output });
                     assert.equal(response.isError, true);
@@ -13779,6 +13902,21 @@ import { writePrivateFile } from ${JSON.stringify(utilsUrl)};
 await writePrivateFile(${JSON.stringify(output)}, 'owned private output', 'utf8');
 `;
         await execFileAsync(process.execPath, ['--input-type=module', '-e', script], { env, timeout: 30_000 });
+        assert.equal(await readFile(output, 'utf8'), 'owned private output');
+        const missingPowerShell = `
+import assert from 'node:assert/strict';
+import { writePrivateFile } from ${JSON.stringify(utilsUrl)};
+process.env.PATH = ${JSON.stringify(root)};
+await assert.rejects(writePrivateFile(${JSON.stringify(output)}, 'replacement'), (error) => {
+    assert.match(error.message, /^privacy_not_enforced_on_windows: 找不到 PowerShell/);
+    assert.doesNotMatch(error.message, /EncodedCommand|Command failed/);
+    assert.equal(error.cause.code, 'ENOENT');
+    return true;
+});`;
+        await execFileAsync(process.execPath, ['--input-type=module', '-e', missingPowerShell], {
+            env,
+            timeout: 30_000,
+        });
         assert.equal(await readFile(output, 'utf8'), 'owned private output');
     }
 );

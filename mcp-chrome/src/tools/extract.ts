@@ -32,13 +32,12 @@ import { sanitizePageUrls, sanitizeUrlRecord, sanitizeUrlRecords } from './netwo
 import { withPageContext } from './page-context.js'
 import {
     assertPngFileBudget,
-    assertScreenshotBase64Budget,
     assertScreenshotBudget,
     assertScreenshotDocument,
     comparePngImages,
+    decodeScreenshot,
     MAX_COMPARE_PIXELS,
     MAX_COMPARE_PNG_BYTES,
-    readPngHeader,
 } from './png.js'
 import {
     frameZodSchema,
@@ -633,30 +632,20 @@ async function handleScreenshotExtract(
     if (clip) {
         assertScreenshotBudget(clip.width, clip.height, scale)
     }
+    unifiedSession.preserveTargetAfterLookup()
     const screenshot = await unifiedSession.screenshot(
         { fullPage, scale: args.scale, format: args.format, quality: args.quality, clip, document },
         remaining()
     )
     unifiedSession.assertRequestActive()
-    assertScreenshotBase64Budget(screenshot.data)
-    const screenshotBuffer = Buffer.from(screenshot.data, 'base64')
-    const dimensions = readImageDimensions(screenshotBuffer, screenshot.format)
-    if (!dimensions) {
-        throw new StructuredToolError(
-            'SCREENSHOT_DIMENSIONS_UNAVAILABLE',
-            '截图已采集，但无法读取图像的实际尺寸，未发布图像',
-            '确认浏览器支持所选截图格式后重新截图',
-            { actionExecuted: true, actionStatus: 'completed', failureStage: 'output' }
-        )
-    }
-    assertScreenshotBudget(dimensions.width, dimensions.height, 1, 'output')
+    const { buffer: screenshotBuffer, width, height } = decodeScreenshot(screenshot.data, screenshot.format)
     const metadata: Record<string, unknown> = {
         format: screenshot.format,
         ...(screenshot.degraded !== undefined ? { degraded: screenshot.degraded } : {}),
         ...(screenshot.fallback !== undefined ? { fallback: screenshot.fallback } : {}),
         ...(screenshot.limitations !== undefined ? { limitations: screenshot.limitations } : {}),
-        width: dimensions.width,
-        height: dimensions.height,
+        width,
+        height,
         dimensionSource: 'encoded',
         scale,
         fullPage,
@@ -958,102 +947,6 @@ function screenshotCapabilities(): Record<string, unknown> {
             maxPixels: MAX_COMPARE_PIXELS,
         },
     }
-}
-
-function readImageDimensions(buffer: Buffer, format: string): { width: number; height: number } | undefined {
-    try {
-        if (format === 'png') {
-            return readPngHeader(buffer)
-        }
-        if (format === 'jpeg') {
-            return readJpegDimensions(buffer)
-        }
-        if (format === 'webp') {
-            return readWebpDimensions(buffer)
-        }
-    } catch {
-        return undefined
-    }
-    return undefined
-}
-
-function readJpegDimensions(buffer: Buffer): { width: number; height: number } | undefined {
-    if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) {
-        return undefined
-    }
-    let offset = 2
-    while (offset + 9 < buffer.length) {
-        if (buffer[offset] !== 0xff) {
-            offset++
-            continue
-        }
-        while (buffer[offset] === 0xff) {
-            offset++
-        }
-        const marker = buffer[offset++]
-        if (marker === 0xd9 || marker === 0xda) {
-            return undefined
-        }
-        const segmentLength = buffer.readUInt16BE(offset)
-        if (segmentLength < 2 || offset + segmentLength > buffer.length) {
-            return undefined
-        }
-        if (
-            (marker >= 0xc0 && marker <= 0xc3) ||
-            (marker >= 0xc5 && marker <= 0xc7) ||
-            (marker >= 0xc9 && marker <= 0xcb) ||
-            (marker >= 0xcd && marker <= 0xcf)
-        ) {
-            return {
-                height: buffer.readUInt16BE(offset + 3),
-                width: buffer.readUInt16BE(offset + 5),
-            }
-        }
-        offset += segmentLength
-    }
-    return undefined
-}
-
-function readWebpDimensions(buffer: Buffer): { width: number; height: number } | undefined {
-    if (buffer.length < 12 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WEBP') {
-        return undefined
-    }
-    let offset = 12
-    while (offset + 8 <= buffer.length) {
-        const chunkType = buffer.toString('ascii', offset, offset + 4)
-        const chunkSize = buffer.readUInt32LE(offset + 4)
-        const data = offset + 8
-        if (data + chunkSize > buffer.length) {
-            return undefined
-        }
-        if (chunkType === 'VP8X' && chunkSize >= 10) {
-            return {
-                width: 1 + buffer.readUIntLE(data + 4, 3),
-                height: 1 + buffer.readUIntLE(data + 7, 3),
-            }
-        }
-        if (chunkType === 'VP8L' && chunkSize >= 5 && buffer[data] === 0x2f) {
-            const bits = buffer.readUInt32LE(data + 1)
-            return {
-                width: (bits & 0x3fff) + 1,
-                height: ((bits >> 14) & 0x3fff) + 1,
-            }
-        }
-        if (
-            chunkType === 'VP8 ' &&
-            chunkSize >= 10 &&
-            buffer[data + 3] === 0x9d &&
-            buffer[data + 4] === 0x01 &&
-            buffer[data + 5] === 0x2a
-        ) {
-            return {
-                width: buffer.readUInt16LE(data + 6) & 0x3fff,
-                height: buffer.readUInt16LE(data + 8) & 0x3fff,
-            }
-        }
-        offset += 8 + chunkSize + (chunkSize % 2)
-    }
-    return undefined
 }
 
 /**
@@ -1813,7 +1706,7 @@ export function registerExtractTool(server: McpServer): void {
         {
             description:
                 '提取页面内容：文本、HTML（可附带图片）、iframe HTML、属性、截图、状态、页面元信息；' +
-                'Extension 截图要求页面可见，工具不会自动激活标签页',
+                '后台页有可用画面时可直接截图，不激活标签页；用 output 将图片保存为文件',
             inputSchema: extractSchema,
         },
         (args, extra) => handleExtract(args, extra?.signal)

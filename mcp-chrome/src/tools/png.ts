@@ -1,4 +1,4 @@
-import { deflateSync, inflateSync } from 'zlib'
+import { crc32, deflateSync, inflateSync } from 'zlib'
 import type { ScreenshotDocument } from '../core/browser-driver.js'
 import { StructuredToolError } from '../core/errors.js'
 
@@ -147,7 +147,7 @@ export function readPngHeader(buffer: Buffer): { width: number; height: number }
     if (!buffer.subarray(0, 8).equals(signature)) {
         throw new Error('screenshot compare 需要 PNG 文件')
     }
-    if (buffer.length < 33 || buffer.readUInt32BE(8) !== 13 || buffer.toString('ascii', 12, 16) !== 'IHDR') {
+    if (buffer.length < 33 || buffer.readUInt32BE(8) !== 13 || buffer.toString('latin1', 12, 16) !== 'IHDR') {
         throw new Error('screenshot compare 需要有效 PNG IHDR')
     }
     const width = buffer.readUInt32BE(16)
@@ -158,6 +158,118 @@ export function readPngHeader(buffer: Buffer): { width: number; height: number }
     return { width, height }
 }
 
+export function decodeScreenshot(data: unknown, format: string): { buffer: Buffer; width: number; height: number } {
+    const encoded = typeof data === 'string' ? data : ''
+    assertScreenshotBase64Budget(encoded)
+    const buffer = Buffer.from(encoded, 'base64')
+    const dimensions =
+        buffer.length === Buffer.byteLength(encoded, 'base64') ? readImageDimensions(buffer, format) : undefined
+    if (!dimensions) {
+        throw new StructuredToolError(
+            'SCREENSHOT_DIMENSIONS_UNAVAILABLE',
+            '截图已采集，但图像结构不完整或无法读取实际尺寸，未返回或保存图像',
+            '确认浏览器支持所选截图格式后重新截图',
+            { actionExecuted: true, actionStatus: 'completed', failureStage: 'output' }
+        )
+    }
+    assertScreenshotBudget(dimensions.width, dimensions.height, 1, 'output')
+    return { buffer, ...dimensions }
+}
+
+function readImageDimensions(buffer: Buffer, format: string): { width: number; height: number } | undefined {
+    try {
+        if (format === 'png') {
+            return readPngStructure(buffer)
+        }
+        if (format === 'jpeg') {
+            return readJpegDimensions(buffer)
+        }
+        if (format === 'webp') {
+            return readWebpDimensions(buffer)
+        }
+    } catch {
+        return undefined
+    }
+    return undefined
+}
+
+function readJpegDimensions(buffer: Buffer): { width: number; height: number } | undefined {
+    const end = buffer.length - 2
+    if (end < 2 || buffer.readUInt16BE(0) !== 0xffd8 || buffer.readUInt16BE(end) !== 0xffd9) {
+        return undefined
+    }
+    let dimensions: { width: number; height: number } | undefined
+    let offset = 2
+    while (offset + 4 <= end && buffer[offset] === 0xff) {
+        while (buffer[offset] === 0xff) {
+            offset++
+        }
+        const marker = buffer[offset++]
+        const length = buffer.readUInt16BE(offset)
+        if (length < 2 || offset + length > end || marker === 0xd9) {
+            return undefined
+        }
+        // SOF 给出尺寸，SOS 之后还必须有扫描数据
+        if (marker === 0xda) {
+            return length >= 8 && length === 6 + 2 * buffer[offset + 2] && offset + length < end
+                ? dimensions
+                : undefined
+        }
+        if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+            if (length < 11 || length !== 8 + 3 * buffer[offset + 7]) {
+                return undefined
+            }
+            dimensions = { height: buffer.readUInt16BE(offset + 3), width: buffer.readUInt16BE(offset + 5) }
+        }
+        offset += length
+    }
+    return undefined
+}
+
+function readWebpDimensions(buffer: Buffer): { width: number; height: number } | undefined {
+    if (
+        buffer.length < 12 ||
+        buffer.toString('latin1', 0, 4) !== 'RIFF' ||
+        buffer.readUInt32LE(4) !== buffer.length - 8 ||
+        buffer.toString('latin1', 8, 12) !== 'WEBP'
+    ) {
+        return undefined
+    }
+    let canvas: { width: number; height: number } | undefined
+    let image: { width: number; height: number } | undefined
+    let offset = 12
+    while (offset + 8 <= buffer.length) {
+        const type = buffer.toString('latin1', offset, offset + 4)
+        const size = buffer.readUInt32LE(offset + 4)
+        const data = offset + 8
+        offset = data + size + (size % 2)
+        if (offset > buffer.length) {
+            return undefined
+        }
+        if (type === 'VP8X') {
+            if (size !== 10 || canvas || image) {
+                return undefined
+            }
+            canvas = { width: 1 + buffer.readUIntLE(data + 4, 3), height: 1 + buffer.readUIntLE(data + 7, 3) }
+        } else if (type === 'VP8L') {
+            if (image || size <= 5 || buffer[data] !== 0x2f) {
+                return undefined
+            }
+            const bits = buffer.readUInt32LE(data + 1)
+            image = { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }
+        } else if (type === 'VP8 ') {
+            if (image || size <= 10 || buffer.readUIntBE(data + 3, 3) !== 0x9d012a) {
+                return undefined
+            }
+            image = { width: buffer.readUInt16LE(data + 6) & 0x3fff, height: buffer.readUInt16LE(data + 8) & 0x3fff }
+        }
+    }
+    if (canvas && (canvas.width !== image?.width || canvas.height !== image.height)) {
+        return undefined
+    }
+    return offset === buffer.length ? image : undefined
+}
+
 function assertPngCompareWithinLimits(buffer: Buffer, label: string): void {
     if (buffer.length > MAX_COMPARE_PNG_BYTES) {
         throw new Error(`${label} PNG 超过 ${MAX_COMPARE_PNG_BYTES} 字节，请使用 clip 或 scale 缩小截图`)
@@ -166,62 +278,50 @@ function assertPngCompareWithinLimits(buffer: Buffer, label: string): void {
     assertScreenshotBudget(header.width, header.height)
 }
 
-function decodePng(buffer: Buffer): DecodedPng {
+function readPngStructure(buffer: Buffer, idat?: Buffer[]): { width: number; height: number } {
     const header = readPngHeader(buffer)
-
+    let imageBytes = 0
     let offset = 8
-    let colorType = 0
-    let sawIhdr = false
-    let sawIdat = false
-    let sawIend = false
-    const idat: Buffer[] = []
-    while (offset < buffer.length) {
-        if (offset + 12 > buffer.length) {
-            throw new Error('screenshot compare PNG chunk 数据不完整')
-        }
+    while (offset + 12 <= buffer.length) {
         const length = buffer.readUInt32BE(offset)
-        const type = buffer.toString('ascii', offset + 4, offset + 8)
+        const type = buffer.toString('latin1', offset + 4, offset + 8)
         const chunkEnd = offset + 12 + length
         if (chunkEnd > buffer.length) {
-            throw new Error(`screenshot compare PNG ${type || 'unknown'} chunk 数据不完整`)
+            throw new Error('screenshot compare PNG chunk 数据不完整')
         }
-        const data = buffer.subarray(offset + 8, offset + 8 + length)
-        if (type === 'IHDR') {
-            if (sawIhdr || offset !== 8 || length !== 13) {
-                throw new Error('screenshot compare PNG 只能包含一个首块 IHDR')
+        if (crc32(buffer.subarray(offset + 4, chunkEnd - 4)) !== buffer.readUInt32BE(chunkEnd - 4)) {
+            throw new Error('screenshot compare PNG chunk 校验失败')
+        }
+        if (type === 'IHDR' && offset !== 8) {
+            throw new Error('screenshot compare PNG 只能包含一个首块 IHDR')
+        }
+        if (type === 'IDAT' && length > 0) {
+            imageBytes += length
+            idat?.push(buffer.subarray(offset + 8, chunkEnd - 4))
+        }
+        if (type === 'IEND') {
+            if (length !== 0 || !imageBytes) {
+                throw new Error('screenshot compare PNG 缺少图像数据或 IEND chunk 无效')
             }
-            sawIhdr = true
-            if (data.readUInt32BE(0) !== header.width || data.readUInt32BE(4) !== header.height) {
-                throw new Error('screenshot compare PNG IHDR 尺寸不一致')
+            if (chunkEnd !== buffer.length) {
+                throw new Error('screenshot compare PNG IEND 必须是最后一个 chunk')
             }
-            const bitDepth = data[8]
-            colorType = data[9]
-            const interlace = data[12]
-            if (bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) {
-                throw new Error('screenshot compare 仅支持 8-bit non-interlaced RGB/RGBA PNG')
-            }
-        } else if (!sawIhdr) {
-            throw new Error('screenshot compare PNG IHDR 必须是首个 chunk')
-        } else if (type === 'IDAT') {
-            sawIdat = true
-            idat.push(data)
-        } else if (type === 'IEND') {
-            if (length !== 0) {
-                throw new Error('screenshot compare PNG IEND chunk 无效')
-            }
-            sawIend = true
-            offset = chunkEnd
-            break
+            return header
         }
         offset = chunkEnd
     }
-    if (!sawIhdr || !sawIdat || !sawIend) {
-        throw new Error('screenshot compare PNG 缺少必要 chunk')
-    }
-    if (offset !== buffer.length) {
-        throw new Error('screenshot compare PNG IEND 必须是最后一个 chunk')
-    }
+    throw new Error('screenshot compare PNG 缺少必要 chunk')
+}
 
+function decodePng(buffer: Buffer): DecodedPng {
+    const idat: Buffer[] = []
+    const header = readPngStructure(buffer, idat)
+    const bitDepth = buffer[24]
+    const colorType = buffer[25]
+    const interlace = buffer[28]
+    if (bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) {
+        throw new Error('screenshot compare 仅支持 8-bit non-interlaced RGB/RGBA PNG')
+    }
     const pixels = header.width * header.height
     if (pixels > MAX_COMPARE_PIXELS) {
         throw new Error(`screenshot compare PNG 像素数 ${pixels} 超过 ${MAX_COMPARE_PIXELS}`)
@@ -313,23 +413,4 @@ function pngChunk(type: string, data: Buffer): Buffer {
     const crc = Buffer.alloc(4)
     crc.writeUInt32BE(crc32(Buffer.concat([name, data])))
     return Buffer.concat([length, name, data, crc])
-}
-
-const CRC_POLYNOMIAL = 3_988_292_384
-const UINT32_MASK = 4_294_967_295
-
-const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
-    let c = n
-    for (let k = 0; k < 8; k++) {
-        c = c & 1 ? CRC_POLYNOMIAL ^ (c >>> 1) : c >>> 1
-    }
-    return c >>> 0
-})
-
-function crc32(buffer: Buffer): number {
-    let c = UINT32_MASK
-    for (const byte of buffer) {
-        c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8)
-    }
-    return (c ^ UINT32_MASK) >>> 0
 }
