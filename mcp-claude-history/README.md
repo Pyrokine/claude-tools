@@ -4,7 +4,7 @@ English | [中文](README_zh.md)
 
 A conversation history search tool for Claude Code
 
-Module version: 2.4.0
+Module version: 2.4.1
 
 Session lists show custom titles alongside UUIDs. Large-history searches preserve exact match counts, filtering and
 pagination.
