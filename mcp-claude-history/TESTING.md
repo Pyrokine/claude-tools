@@ -15,17 +15,218 @@ Windows 合成项目创建在本任务测试账户的原生 profile 下，查询
 
 正式发布前，非发布候选工作流在四个目标环境构建并执行 `build-info`，成功制品按同一 SHA 与实际 artifact ID 供 tag 发布复用
 
-**前置条件**：
+### 执行层次与复用条件
 
-- 本地 `~/.claude/projects/` 下至少有 1 个 project，且 project 根目录下至少 1 个主会话 jsonl 文件
-- 如验证 sidechain，project 下需存在 `<session>/subagents/*.jsonl` 或 `<session>/remote-agents/*.jsonl`
-- jsonl 中至少含 user 与 assistant 消息，部分消息含中文，部分含 markdown 代码块
-- 测试用临时输出目录：`tmp:mcp-history-test/`
+| 层次                   | 执行范围                                                                                                                          | 判定与记录                                                                                                     |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| 每次发版必验           | 共用自动检查、下文未标条件的用例、四项显式 ignored 资源／性能用例、合成 normal／scan 对照、公开读取与计算阶段取消、导出与资源终态 | 按原用例断言验收，保存实际入口、参数、构建身份和原始响应；源码、输入、工具、参数与环境未变化的有效证据继续复用 |
+| 条件验收               | Windows 原生路径／DACL／共享别名、平台链接能力、已获授权的真实历史查询、发布阶段的构建身份与资产                                  | 在对应平台或数据授权成立时执行；缺少条件时写明具体未验证项，其他检查继续，长期限制登记附录 A                   |
+| 追加性能测量与故障调查 | 请求期 RSS 采样、24 个独立 MCP 进程的峰值对照、旧／近期 mtime 的 syscall 读取量、进一步的阶段定位                                 | 性能专项、相关行为变化或现有结果需解释时执行；保留测量方法供复用，每次发版继续满足原用例合同                   |
+
+`search-22` 的真实 SDK 取消与预算／序列化受控测试分别验收，精确阶段的观测方法见该用例
+本地 dirty 候选按真实状态记录，正式成品再核对 clean commit 与发布身份
+
+### 隔离目录与输入
+
+所有合成数据写入本次自建目录，历史根由被测进程的 HOME 决定，来源为该 HOME 下的 `.claude/projects/`
+Linux 使用独立非 root 环境，Windows 使用专用测试账户的原生 profile，并同时隔离 HOME、USERPROFILE、TMP 和 TEMP；先核对进程实际读取的历史根，再执行查询
+现有日用 MCP、真实历史和导出目录保持原状
+
+以下 Bash 示例在仓库根目录执行，`BASELINE_BIN`、`CANDIDATE_BIN` 分别指向已按共用入口构建的两个 release 二进制的绝对路径；两个构建采用相同工具链、target 和构建参数
+
+```bash
+umask 077
+export HISTORY_RUN=$(mktemp -d "${TMPDIR:-/tmp}/history-validation.XXXXXXXX")
+export HISTORY_HOME="$HISTORY_RUN/perf-home"
+mkdir -p "$HISTORY_HOME" "$HISTORY_RUN/tmp" "$HISTORY_RUN/work" "$HISTORY_RUN/tools" "$HISTORY_RUN/evidence"
+: "${BASELINE_BIN:?set the baseline release binary}"
+: "${CANDIDATE_BIN:?set the candidate release binary}"
+"$BASELINE_BIN" build-info > "$HISTORY_RUN/evidence/baseline-build-info.json"
+"$CANDIDATE_BIN" build-info > "$HISTORY_RUN/evidence/candidate-build-info.json"
+```
+
+CLI 与独立 stdio 客户端的子进程均显式传入 HOME、TMPDIR、PATH 和 LANG，工作目录设为 `$HISTORY_RUN/work`
+下面是单次 CLI 入口，调用其他命令时沿用同一组环境；构建阶段继续使用共用入口准备的 Cargo／Rust 环境
+
+```bash
+env -i HOME="$HISTORY_HOME" TMPDIR="$HISTORY_RUN/tmp" PATH="$PATH" LANG=C.UTF-8 \
+  "$CANDIDATE_BIN" projects
+```
+
+stdio 初始化按 `initialize` → `notifications/initialized` → `tools/list` → `history_build_info` 顺序执行，SDK 的 `client.connect(transport)` 完成前两步
+将 `history_build_info` 与本次实际二进制的 CLI `build-info` 比较，包含 `package_version`、`commit`、`target`、`profile`、`build_timestamp_utc`、`source_fingerprint`、`dirty` 和 `reproducible`
+版本相同、源码指纹不同或 dirty 状态不同的成品分别记录
+
+### 显式 release 用例入口
+
+共用入口的 `cargo test --locked` 执行普通测试，以下四项带 `#[ignore]`，需在已准备的模块源码副本 `mcp-claude-history/` 中显式执行
+保持 release、锁文件与单线程测量参数，逐条保存日志和退出状态，独立检查继续执行
+
+```bash
+(
+  set +e
+  failed=0
+  for name in \
+    search::tests::normal_summary_phase_measurement \
+    search::tests::normal_search_phase_measurement \
+    utils::tests::raw_record_parser_phase_measurement \
+    stream_scan::tests::sources_catalog_exceeds_old_metadata_scope_without_buffering_paths
+  do
+    log="$HISTORY_RUN/evidence/${name##*::}"
+    cargo test --release --locked "$name" -- --ignored --exact --nocapture --test-threads=1 > "$log.log" 2>&1
+    status=$?
+    printf '%s\n' "$status" > "$log.status"
+    if [ "$status" -ne 0 ]; then failed=1; fi
+  done
+  exit "$failed"
+)
+```
+
+完整执行可选用一次 `cargo test --release --locked -- --ignored --nocapture --test-threads=1` 代替以上四条，核对实际执行了这四个用例
+`normal_summary_phase_measurement` 自建 200、1000、5000 对调用／结果，打印读取、解析、脱敏、收集、汇总、完整序列化、预算及请求耗时
+`normal_search_phase_measurement` 对 text、tool_use、两种内部缓存及窗口外记录各处理 2000 条；parser 用例比较相同缓存的 Value 与消息解析
+来源目录用例自建 65,000 个长名称文件，核对默认 128 条来源页、完整 coverage、32 MiB metadata 记账和目录释放
+这些独立 pass 的计时存在重叠，各项原值分别保留
+
+### 合成 normal／scan 对照数据
+
+下列生成器使用标准库，创建 4 个项目、12 个物理来源和 60 行记录，供 `search-normal-performance`、`scan-01a` 及追加性能测量使用
+每个来源的第 1 行为合法内部缓存，第 2 行为窗口外旧命中，第 3 行为工具调用，第 4 行为窗口内目标，第 5 行为非命中
+其中 6 条目标通过无关 `cache-padding` 扩大到超过 8 MiB，逻辑正文保持短文本；逻辑正文超限的 regex 合同另按 `search-24` 验收
+
+```text
+$HISTORY_HOME/.claude/projects/
+  fixture-perf-0/
+    40000000-case.jsonl
+    40000000-case/subagents/agent-20000000000a.jsonl
+    40000000-case/subagents/workflows/run-0/agent-30000000000a.jsonl
+  fixture-perf-1/ ...
+  fixture-perf-2/ ...
+  fixture-perf-3/ ...
+```
+
+在全新 `perf-home` 执行一次，生成器拒绝复用已有历史根，并记录每份输入的 SHA-256 和字节数
+
+```bash
+python3 -I - "$HISTORY_HOME" "$HISTORY_RUN/evidence/sources.json" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def record(body, number, date, ordinal, kind="assistant"):
+    return {"type": kind, "uuid": f"session-{ordinal}-{number}",
+            "timestamp": date, "message": {"content": body}}
+
+
+def records(ordinal):
+    date = f"2026-10-01T00:00:{59-ordinal:02d}Z"
+    marker = f"BENCH-REQ-{ordinal:02d}"
+    operation = f"fixture-op-{ordinal:02d}"
+    kind = "user" if ordinal % 4 == 3 else "assistant"
+    if kind == "user":
+        body = [{"type": "tool_result", "tool_use_id": f"synthetic-call-{ordinal}",
+                 "content": json.dumps({"status": "ok", "operationId": operation, "note": marker})}]
+    elif ordinal % 4 == 1:
+        body = [{"type": "tool_use", "name": "mcp__fixture__query", "id": f"call-{ordinal}",
+                 "input": {"operationId": operation, "note": marker}}]
+    else:
+        body = f"开始 operationId={operation} {marker} done"
+    target = record(body, 4, date, ordinal, kind)
+    if ordinal % 2 == 1:
+        target["cache-padding"] = "y" * (8 * 1024 * 1024 + 4131)
+    return [
+        {"type": "api-request-blob", "message": {"uuid": "internal", "content": " ".join(["synthetic cache"] * 20000)}},
+        record(f"{marker} too old", 2, "2025-10-01T00:00:00Z", ordinal),
+        record([{"type": "tool_use", "name": "mcp__fixture__prepare", "id": f"synthetic-call-{ordinal}",
+                 "input": {"note": "prepare fixture"}}], 3, date, ordinal),
+        target,
+        record("synthetic noise", 5, date, ordinal),
+    ]
+
+
+root = Path(sys.argv[1]) / ".claude/projects"
+root.mkdir(parents=True, exist_ok=False)
+manifest = []
+for project in range(4):
+    directory = root / f"fixture-perf-{project}"
+    sid = f"400000{project:02d}-case"
+    paths = [directory / f"{sid}.jsonl",
+             directory / sid / "subagents" / f"agent-200000{project:02d}000a.jsonl",
+             directory / sid / "subagents/workflows" / f"run-{project}" / f"agent-300000{project:02d}000a.jsonl"]
+    for index, path in enumerate(paths):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = b"".join(compact(row) + b"\n" for row in records(3 * project + index))
+        with path.open("xb") as stream:
+            stream.write(data)
+        manifest.append({"source": str(path.relative_to(root)), "line": 4,
+                         "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+assert len(manifest) == 12 and sum(row["bytes"] for row in manifest) == 54205136
+with Path(sys.argv[2]).open("xb") as stream:
+    stream.write(compact(manifest) + b"\n")
+PY
+```
+
+各入口的专用 fixture 继续由仓内测试生成，例如 `src/search.rs` 的 summary 和取消用例、`src/stream_scan.rs` 的大记录／来源目录用例及 `src/mcp_rmcp.rs` 的跨项目用例
+需要项目真实路径的 `projects-01` 使用自建的现存工作目录生成 project ID，映射规则为 ASCII 字母数字保留、其他字符转 `-`，对应 `config::project_path_to_id`
+将含连字符、下划线、点号和空格的自建目录作为输入，另保留一个不存在的目录 ID 验证 `path_approximate`
+通用功能 fixture 含 user、assistant、中文、Markdown 代码块，以及对应的 tool_use／tool_result；与性能数据放在不同 HOME，保证 `all=true` 的来源集合固定
+
+### 合成查询、分页与完成判据
+
+两版使用下面相同参数，分别执行 normal 和 scan；每轮按基线→候选、候选→基线、基线→候选交替，共三次，保留全部原始页
+
+```json
+{
+  "all": true,
+  "subagents": true,
+  "since": "2026-07-14T00:00:00Z",
+  "until": "2026-10-12T12:33:55.391Z",
+  "types": "assistant,user",
+  "max_total": 38000,
+  "limit": 3
+}
+```
+
+| 查询           | 追加参数                                                                 | 目标记录                                            |
+| -------------- | ------------------------------------------------------------------------ | --------------------------------------------------- |
+| 时间范围 regex | `pattern="\\bBENCH-REQ-[0-9]{2}\\b", regex=true`，JSON 中反斜杠写成 `\\` | 全部 12 个来源的第 4 行                             |
+| 字面对照       | `pattern="BENCH-REQ-", regex=false`                                      | 同上                                                |
+| 精确 operation | `pattern="fixture-op-07", regex=false`                                   | `fixture-perf-2` 中直接 subagent 的第 4 行，仅 1 条 |
+
+1. 在独立进程完成身份核对，再以公共参数、所选 pattern 和 `mode` 调用 `history_search`
+2. 每页先保存 `CallToolResult.content[0].text` 原文，检查 `isError`、解析后的响应和正文 UTF-8 字节数；`max_total=38000` 约束完整紧凑响应正文，JSON-RPC 外层单独保存
+3. `has_more=true` 时原样执行返回的 `next_query`，包括空 scan 页；核对续查参数前进，继续到 `has_more=false`
+4. normal 的时间顺序为目标 ordinal 11→0，精确查询只有 ordinal 7；与基线逐条比较完整记录及 `(source,line,uuid)`，验证分页无遗漏或重复
+5. 两种查询均检查最终 `files_scanned=12`、`lines_scanned=60`、`records_in_scope=36`；广域查询命中 12 条，精确查询命中 1 条，`incomplete_reasons` 为空
+6. normal 检查 `complete=true` 与 `stats.total_matches_exact=true`；scan 检查 `scan_complete=true`、`counts_exact=true`、`attribution_complete=true`
+7. scan 使用最终 `metadata_query`，首次设置 `limit=5,max_total=38000`，随后原样消费 metadata 的每个 `next_query`；files 并集须与输入清单的 12 个来源一致，每份 `status=complete,lines=5`，issues／warnings 为空，各维度满足 `total=returned+omitted`
+8. 使用该 scan 的 `metadata_query` 加 `release=true` 释放状态，要求 `released=true`，旧 cursor 随后返回 `cursor_unavailable`；normal 的完成状态直接由 normal 响应判断
+9. 正常关闭客户端和 stdin，等待被测二进制退出，再核对自有 PID、线程和来源清单临时文件；输入 SHA-256 保持不变
+
+CLI 使用相同环境与筛选重复查询，normal 另以 `--offset 0/3/6/9 --limit 3` 对照四页，scan 由同一进程自动消费正文和 metadata
+
+```bash
+env -i HOME="$HISTORY_HOME" TMPDIR="$HISTORY_RUN/tmp" PATH="$PATH" LANG=C.UTF-8 \
+  "$CANDIDATE_BIN" search '\bBENCH-REQ-[0-9]{2}\b' --regex --all --subagents \
+  --since 2026-07-14T00:00:00Z --until 2026-10-12T12:33:55.391Z \
+  --types assistant,user --mode scan --limit 3 --max-total 38000 \
+  > "$HISTORY_RUN/evidence/candidate-scan.ndjson"
+```
+
+CLI scan 按 `results` 与 `items` 区分正文和 metadata，cursor 只在产生它的进程内有效
+执行者把逐用例状态、调用入口、输出、构建身份及清理结果保存在任务证据目录；失败、未触发阶段和条件未具备分别记录
 
 **记号约定**：
 
-- `<project>`：测试 project 名
+- `<project>`：本次自建测试 project 名
 - `<session-prefix>`：8 位 session 前缀
+- `tmp:mcp-history-test/`：被测进程独立 TMPDIR 下的测试输出，读取工具返回的实际 bundle 路径
 
 ---
 
@@ -559,6 +760,160 @@ SDK 给正在读取与计算的 normal 请求发送取消，分别检查读取�
 相加为严格阶段分解预算删除维度或尾部结果时不反复序列化全部结果，返回连续前缀与可前进的 next_query，
 精确计数保持取消后实际来源读取和 CPU 工作停止，不能只验证客户端 AbortError，也不能把取消改为普通 read_error 后返回成功
 
+#### 公开计算阶段取消的重建与执行
+
+使用独立非 root Linux 环境、strace、可读的 `/proc` 和已准备的同一份 MCP TypeScript SDK
+SDK 复用候选源码副本中 `mcp-ssh/node_modules/@modelcontextprotocol/sdk`，记录其 package version；下面脚本保存在 `$HISTORY_RUN/tools/history-compute-cancel.mjs`，只使用本节给出的代码和本次临时目录
+计算用 HOME 与前述 12 来源性能 HOME 分开，5000 对记录和全部查询参数与仓内 `normal_summary_phase_measurement` 一致，不传 limit
+
+```javascript
+import assert from 'node:assert/strict';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, utimesSync, writeFileSync, writeSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+
+assert.equal(process.argv.length, 7);
+assert.notEqual(process.getuid(), 0);
+const [binary, home, tmp, out, sdk] = process.argv.slice(2).map(value => resolve(value));
+const { Client } = await import(pathToFileURL(join(sdk, 'dist/esm/client/index.js')).href);
+const { StdioClientTransport } = await import(pathToFileURL(join(sdk, 'dist/esm/client/stdio.js')).href);
+assert(!existsSync(join(home, '.claude')));
+for (const directory of [home, tmp, out]) { mkdirSync(directory, { recursive: true }); }
+assert.equal(readdirSync(out).length, 0);
+const directory = join(home, '.claude/projects/summary-compute-fixture');
+mkdirSync(directory, { recursive: true });
+const source = join(directory, 'summary0.jsonl');
+const fd = openSync(source, 'wx', 0o600);
+try {
+  for (let index = 0; index < 5000; ++index) {
+    const common = { timestamp: '2026-10-01T00:00:00Z' };
+    writeSync(fd, JSON.stringify({ ...common, uuid: `summary-${index}`, type: 'assistant', message: { content: [{ type: 'tool_use', id: `call-${index}`, name: `mcp__mcp-ssh__probe_${index}`, input: { note: 'x'.repeat(1500), password: 'synthetic-not-a-credential' } }] } }) + '\n');
+    writeSync(fd, JSON.stringify({ ...common, uuid: `result-${index}`, type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: `call-${index}`, content: 'completed' }] } }) + '\n');
+  }
+} finally { closeSync(fd); }
+const old = new Date(Date.now() - 600000);
+utimesSync(source, old, old);
+const params = { all: true, max_total: 38000, redaction: 'strict', servers: 'mcp-ssh', since: '2026-07-14T00:00:00Z', subagents: true, subtypes: 'tool_use', summary: true, types: 'assistant', until: '2026-10-12T12:33:55.391Z' };
+const sent = [], replies = [];
+const wire = (direction, message) => appendFileSync(join(out, 'wire.jsonl'), JSON.stringify({ direction, message }) + '\n', { mode: 0o600 });
+class ObservedTransport extends StdioClientTransport {
+  async send(message) { sent.push(message); wire('send', message); return super.send(message); }
+}
+const transport = new ObservedTransport({ command: '/usr/bin/strace', args: ['-ff', '-ttt', '-yy', '-s', '0', '-e', 'trace=read,pread64,readv,preadv,close', '-o', join(out, 'compute.trace'), binary, '--mcp'], cwd: home, stderr: 'pipe', env: { HOME: home, TMPDIR: tmp, PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } });
+transport.stderr.on('data', chunk => appendFileSync(join(out, 'server.stderr'), chunk, { mode: 0o600 }));
+const client = new Client({ name: 'history-synthetic-cancellation', version: '1' });
+const cpu = pid => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ').slice(11, 13).map(Number).reduce((a, b) => a + b);
+const trace = () => readdirSync(out).filter(name => name.startsWith('compute.trace.')).flatMap(name => readFileSync(join(out, name), 'utf8').split('\n')).filter(line => line.includes(`<${source}>`));
+const readBytes = () => trace().filter(line => /(?:read|pread64|readv|preadv)\(/.test(line)).reduce((sum, line) => sum + Number(line.match(/\)\s+= (\d+)$/)?.[1] ?? 0), 0);
+const closed = () => trace().some(line => /close\(.*\)\s+= 0$/.test(line));
+async function waitFor(predicate, message) {
+  const deadline = performance.now() + 4000;
+  while (performance.now() < deadline) { const value = predicate(); if (value) { return value; } await delay(2); }
+  assert.fail(message);
+}
+let pid;
+const result = { params, sourceBytes: statSync(source).size, fixturePairs: 5000, sdkVersion: JSON.parse(readFileSync(join(sdk, 'package.json'), 'utf8')).version };
+try {
+  await client.connect(transport);
+  const handler = transport.onmessage;
+  transport.onmessage = message => { replies.push(message); wire('receive', message); handler(message); };
+  assert((await client.listTools()).tools.some(tool => tool.name === 'history_search'));
+  const identity = await client.callTool({ name: 'history_build_info', arguments: {} });
+  assert(!identity.isError);
+  result.identity = JSON.parse(identity.content[0].text);
+  assert.equal(result.identity.profile, 'release');
+  pid = await waitFor(() => Number(readFileSync(`/proc/${transport.pid}/task/${transport.pid}/children`, 'utf8').trim()), 'missing target PID');
+  assert.equal(realpathSync(`/proc/${pid}/exe`), realpathSync(binary));
+  result.pid = pid;
+  assert.equal(readBytes(), 0);
+  const controller = new AbortController();
+  let settled = false;
+  const start = performance.now();
+  const pending = client.callTool({ name: 'history_search', arguments: params }, undefined, { signal: controller.signal, timeout: 10000 }).then(value => { settled = true; return { value }; }, error => { settled = true; return { error }; });
+  const request = sent.filter(message => message.method === 'tools/call').at(-1);
+  await waitFor(() => !settled && closed() && readBytes() >= result.sourceBytes, 'complete source read and close not observed while pending');
+  const afterReadCpu = cpu(pid);
+  await waitFor(() => !settled && cpu(pid) > afterReadCpu, 'pending CPU work after source close not observed');
+  result.readBytesAtCancel = readBytes();
+  result.sourceClosedBeforeCancel = closed();
+  result.cpuTicksAfterSourceClosed = cpu(pid) - afterReadCpu;
+  result.cancelAfterMs = performance.now() - start;
+  controller.abort(new Error('fixture post-read compute cancellation'));
+  const cancelled = await pending;
+  assert.match(String(cancelled.error), /fixture post-read compute cancellation/);
+  await waitFor(() => sent.some(message => message.method === 'notifications/cancelled' && message.params.requestId === request.id), 'missing SDK cancellation notification');
+  await client.ping();
+  await delay(120);
+  const stoppedReads = readBytes(), idleCpu = cpu(pid);
+  await delay(160);
+  assert.equal(readBytes(), stoppedReads);
+  assert.equal(stoppedReads, result.readBytesAtCancel);
+  result.idleCpuTicks = cpu(pid) - idleCpu;
+  assert(result.idleCpuTicks <= 3);
+  assert(!replies.some(message => message.id === request.id));
+  const controlReply = await client.callTool({ name: 'history_search', arguments: params }, undefined, { timeout: 10000 });
+  assert(!controlReply.isError);
+  const control = JSON.parse(controlReply.content[0].text);
+  assert.equal(control.stats.total_matches, 5000);
+  assert(control.stats.total_matches_exact && control.has_more);
+  assert(control.results.length > 0);
+  assert.deepEqual(control.results.map(row => row.uuid), control.results.map((_, index) => `summary-${index}`));
+  assert.equal(control.next_offset, control.results.length);
+  assert.equal(control.next_query.offset, control.next_offset);
+  assert(Buffer.byteLength(controlReply.content[0].text) <= 38000);
+  assert(!replies.some(message => message.id === request.id));
+  writeFileSync(join(out, 'uncancelled-control.json'), controlReply.content[0].text + '\n', { flag: 'wx', mode: 0o600 });
+  result.finalReadBytesBeforeControl = stoppedReads;
+  result.control = { matches: control.stats.total_matches, returned: control.results.length, nextOffset: control.next_offset };
+} finally { await client.close(); }
+assert(!existsSync(`/proc/${pid}`));
+const termination = readFileSync(join(out, `compute.trace.${pid}`), 'utf8').trim().split('\n').at(-1);
+assert.match(termination, /\+\+\+ exited with 0 \+\+\+$/);
+result.serverExited = true;
+result.serverExit = { code: 0, signal: null, trace: termination };
+writeFileSync(join(out, 'result.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+```
+
+设置 SDK 包根目录后执行，标准输出／错误与退出状态保存在本次证据目录
+
+```bash
+: "${HISTORY_SDK:?set the prepared MCP SDK package directory}"
+node "$HISTORY_RUN/tools/history-compute-cancel.mjs" "$CANDIDATE_BIN" \
+  "$HISTORY_RUN/compute-home" "$HISTORY_RUN/compute-tmp" \
+  "$HISTORY_RUN/evidence/compute" "$HISTORY_SDK"
+```
+
+开始取消的条件为：请求仍 pending → strace 已观察到全部来源字节及成功 close → 同一目标进程继续消耗 CPU → SDK 通过 signal 发送该 requestId 的取消通知
+取消后先等待 ping，再经过 120 ms 停止观察和 160 ms 空闲观察，来源读取量保持，CPU 增量至多 3 ticks，原 requestId 无迟到响应，正对照精确命中 5000 条并返回可续查的连续前缀
+阶段未被观测到时记录未完成，保留 trace 和原参数；正常关闭后的资源终态单独记录
+公开计算阶段按上述边界判断，预算与最终序列化的精确检查点由下方受控用例判断
+
+#### 读取期间取消与精确检查点
+
+normal 读取期间使用另一个独立 HOME，生成 1024 条 assistant 消息，每条正文为 128 KiB 的 `x`，UUID 唯一、时间为 `2026-10-01T12:00:00Z`
+查询参数为 `project="sdk-normal",pattern="nonmatching fixture",summary=true,redaction="strict",max_total=38000`
+复用上方 SDK 和 strace 的观察方式，每次请求发出前保存该来源累计读取字节数 `start`，确认请求 pending 且来源已开始读取、尚未读完一半，再发送取消
+取消后等待 ping，经过 120 ms 停止观察保存 `stopped`，再观察 160 ms，要求最终读取量等于 `stopped` 且 `stopped-start < sourceBytes/2`；CPU 增量至多 3 ticks，原 requestId 无迟到响应
+随后不取消执行同参数，要求完整读取 1024 行、精确零命中
+
+scan 读取期间使用独立 `sdk-scan` 项目：首行为 `early-needle`，随后 3 条正文各为 22 MiB 的 `a` 加 ` far-needle`
+首次查询 `project="sdk-scan",mode="scan",pattern="needle",limit=1,scan_bytes=268435456,scan_ms=10000`，拿到第 1 行与 `next_query` 后，原样使用 `next_query` 发起续查，在实际读取大记录时取消
+续查发出前重新保存 `start`，扣除首轮已读取的字节，按 normal 相同的 120 ms 和 160 ms 观察窗断言最终读量保持且本次读取仍小于来源的一半
+要求 SDK 发出对应通知、旧 cursor 和 metadata 返回 `cursor_unavailable`、`history-scan` 线程结束，读取与 CPU 停止；新建扫描仍显式选择 `project="sdk-scan"`，随后 release，验证线程退出和旧 cursor 失效
+
+以下命令在模块源码副本中执行，完整测试已覆盖且输入未变时复用其有效结果
+
+```bash
+cargo test --locked search::tests::normal_and_aggregate_cancelled_reads_stop_without_becoming_read_errors -- --exact
+cargo test --locked search::tests::budget_and_json_serialization_stop_during_cpu_work -- --exact
+cargo test --locked mcp_rmcp::tests::request_cancellation_remains_active_during_response_serialization -- --exact
+```
+
+第一项在读取字节检查点取消 normal／aggregate，要求返回 cancelled 并结束读取
+第二项在预算及 JSON 编码的 CPU 检查点取消；第三项在 rmcp 响应序列化期间触发请求取消，覆盖 compact 和 pretty 输出
+分别保留公开协议层与进程内检查点的证据
+
 ### search-normal-performance: 全文匹配与大记录索引
 
 **步骤**：使用 release 构建显式执行 ignored 的 `normal_search_phase_measurement`，分别记录相同规模非命中文本、tool input、内部缓存和正文含嵌套 `uuid` 的缓存的解析、关联与匹配耗时，基线与候选采用相同构建模式
@@ -583,11 +938,96 @@ seek、取消及实际读取字节计量
 执行 `record_lines_preserve_byte_boundaries_snapshots_and_batch_accounting`，检查所有字节值、CRLF、64 KiB 读取缓冲边界、无结尾换行、冻结终点，以及小于、等于和跨越缓冲的小批次读取计量
 执行 `bounded_jsonl_lines_preserve_chunks_utf8_errors_and_byte_accounting` 及现有超大行、读取失败控制，检查会话统计读取的分块、UTF-8 错误后续读、大小上限和字节计量
 使用同一组合成普通与超过 8 MiB 的记录，交替执行基线和候选的 normal／scan 查询，分别记录 CPU 与 wall 耗时、精确命中、行数和 metadata 完成状态
-在独立候选 MCP 中执行经授权的原全项目时间范围 regex 查询和精确 operationId 查询，保留原 project、subagents、pattern、limit 与响应预算，
+在独立候选 MCP 中按下方“真实数据查询（条件）”执行已获授权的原全项目时间范围 regex 查询和精确 operationId 查询，保留原 project、subagents、pattern、limit 与响应预算，
 分别记录返回状态、耗时、来源与行数、命中计数和完整性诊断
 
 **预期**：匹配使用完整提取正文，Unicode 字符位置和词项语义保持；索引完整验证字符串并保留真实字节跨度，批次预算与取消继续生效
 实际查询在原 120 秒期限与 32 MiB 结果缓存上限内返回；读取、解析、归因、来源变化或配额缺口继续按原字段报告，结果预览数量不充当来源覆盖范围
+
+#### 请求耗时、retained-result 计费与峰值 RSS
+
+常规合成对照使用前述固定生成器与查询顺序，记录从首次 `history_search` 发出到末个正文页收到的 body wall／CPU，再记录消费完 metadata 和 release 的 full wall／CPU
+normal 的 full 无 metadata 阶段；两版分别保留原始序列和三次中位数，先比较结果与覆盖，再比较耗时
+
+32 MiB 为 normal 保留结果的计费上限，值为 33,554,432 字节
+对本节完整、未截断的 normal 结果，按 `src/search.rs` 的计费公式重建：每条完整 `SearchResult` 的紧凑 UTF-8 JSON 字节数加 256，全部结果求和
+输入、结构或正文出现 preview 截断时，先通过足够的正常分页取得完整行，或者使用仓内容量用例检查该边界；扫描 metadata 响应的序列化大小另列为 payload bytes
+进程 RSS 单独实测，scan 的内部堆／缓存占用没有由 metadata payload 直接测得
+
+追加峰值对照只选择时间范围 regex 与精确 operation 两种查询，各执行 normal／scan，两版各三次，每个组合启动全新的 stdio MCP，共 24 个进程
+版本顺序继续交替，同一份合成来源、绝对数据根、SDK、环境、参数和测量工具保持；每个进程完成身份、全部正文、metadata、release 和正常退出
+在 SDK 中将启动命令设为 GNU time 包裹的实际二进制：
+
+```javascript
+const transport = new StdioClientTransport({
+  command: '/usr/bin/time',
+  args: ['-v', '-o', timePath, binary, '--mcp'],
+  cwd: work,
+  env: { HOME: home, TMPDIR: tmp, PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C' },
+  stderr: 'pipe',
+});
+```
+
+`timePath` 为本次独立进程的证据文件，`binary/home/tmp/work` 使用隔离准备中的绝对路径，SDK 从上节相同包根导入
+通过 `/proc/<time-pid>/task/<time-pid>/children` 找到实际 History PID，回读 `/proc/<pid>/exe`，记录二进制 SHA-256、进程 starttime 与 PID namespace
+CPU 读取该 PID 的 `/proc/<pid>/stat`，在最后一个 `) ` 之后分字段，索引 11、12 为 utime、stime；差值乘 `1000 / SC_CLK_TCK` 得到毫秒
+wall 使用单调时钟，分别覆盖 body 和 full，不把启动、初始化或关闭混入请求计时
+
+从初始化前到正常关闭，以目标间隔 2 ms 采集该 PID 的 `VmRSS`、`VmHWM`、Threads 和单调时间，记录实际最大采样间隔及请求期样本数
+响应后读取一次 VmHWM；关闭 stdin 并等待 GNU time 和二进制结束后，保存 time 文件中的 `Maximum resident set size (kbytes)` 和 `Exit status`
+GNU time 的值作为目标进程生命周期峰值，覆盖启动至关闭；请求期间的采样峰值和响应时 VmHWM 分别报告，单位为 KiB
+关闭阶段内核移除 VmRSS 等计数器时保留关闭观测；请求期间缺采样、找错 PID 或缺少生命周期峰值时，该项记录未完成
+每组报告三次中位数和最大值，保留目标进程与监测器的区分，进程 RSS 继续按独立指标展示
+
+#### syscall 读取量对照
+
+在需要复核读取成本时，使用同一份 12 来源数据，各做旧 mtime 和近期 mtime 两组
+每个版本执行前把全部合成来源的 mtime 分别设为当前时间减 600 秒、当前时间，来源正文与 SHA-256 保持
+下面只修改生成器写入的合成来源，第二参数换为 `recent` 即为近期组
+
+```bash
+python3 -I - "$HISTORY_HOME" older <<'PY'
+import os
+from pathlib import Path
+import sys
+import time
+
+assert sys.argv[2] in ("older", "recent")
+root = Path(sys.argv[1]) / ".claude/projects"
+sources = sorted(root.rglob("*.jsonl"))
+assert len(sources) == 12 and all(not path.is_symlink() for path in sources)
+stamp = time.time() - (600 if sys.argv[2] == "older" else 0)
+for source in sources:
+    os.utime(source, (stamp, stamp))
+PY
+
+env -i HOME="$HISTORY_HOME" TMPDIR="$HISTORY_RUN/tmp" PATH="$PATH" LANG=C.UTF-8 \
+  /usr/bin/strace -f -qq -ttt -yy -s 0 -e trace=read,pread64 \
+  -o "$HISTORY_RUN/evidence/candidate-older-read.trace" \
+  "$CANDIDATE_BIN" search '\bBENCH-REQ-[0-9]{2}\b' --regex --all --subagents \
+  --since 2026-07-14T00:00:00Z --until 2026-10-12T12:33:55.391Z \
+  --types assistant,user --max-total 38000 \
+  > "$HISTORY_RUN/evidence/candidate-older-read.json"
+```
+
+这里 normal 查询不传 limit，预算足以容纳全部 12 条目标；为另外三个版本／mtime 组合使用独立的输出前缀
+逐行解析 trace 的 `read`／`pread64` 成功返回值，仅累加 FD 注释路径与 `sources.json` 精确来源相同的非负字节数，保存每来源和总读取量
+检查每个输出仍为 12 个来源、60 行、36 条范围内记录、12 个精确命中，完整正文顺序与普通查询一致，退出码为零
+按相同 mtime 组比较基线与候选，近期来源为快照复核发生的重复读取单独列出；syscall 读取量可以超过源文件总字节数
+strace 运行的耗时和 CPU 另列，三次普通 MCP 计时继续使用未跟踪的进程
+
+#### 真实数据查询（条件）
+
+真实全项目时间范围 regex 和其他私有项目的精确 operationId 查询分别列项
+执行前需要当前任务授权覆盖的历史根、项目／子会话范围和原始参数对象，随后在独立候选 MCP 中原样重放，记录实际输入、状态、耗时、来源、行数、命中与完整性
+授权范围或原参数缺失时，该项写未验证，继续合成验收；真实参数保存在获准的私有任务记录中，公共指南使用本节合成标识符
+
+#### 资源终态与清理
+
+每个 scan／sources 目录使用返回的 release 请求释放，保存实际回执，关闭自己的 SDK 客户端及 stdio，等待 History 与 GNU time／strace 正常退出
+在测试清理动作之前检查自有 PID 及其 starttime、`history-scan` 线程、临时 sources 清单和写入中的导出；失败或取消的原始状态继续保留
+输入清单、逐页响应、metadata、manifest、trace、time、采样与退出状态保存在任务证据目录，分别标明复用、实际执行和未验证范围
+确认归属后清理本次合成 HOME、TMPDIR、临时驱动和自有导出，保留要求交付的证据及既有用户导出；宿主拒绝某项清理时保持私有权限，并记录具体残留和所需授权
 
 ### search-23: 公开 schema 与参数说明
 
