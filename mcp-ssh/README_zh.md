@@ -322,8 +322,10 @@ ssh_read_file(
 )
 ```
 
-`ssh_connect(agent="...")` 会将 agent socket 或 Windows OpenSSH named pipe 传给 ssh2；Windows 还支持 ssh2 的
-`agent="pageant"`；未显式设置 agent 和私钥时，SSH config 的 `IdentityAgent` 可提供路径；`IdentityAgent none` 或
+`ssh_connect(agent="...")` 支持 agent socket 和 Windows OpenSSH named pipe；Windows 上的 `agent="pageant"`
+通过正在运行的 Pageant 窗口认证，需要本机 Windows PowerShell 可执行 `Add-Type`，请求共用连接期限，连接取消后停止
+使用 Pageant 的 OpenSSH named pipe 时，显式传入实际 pipe 路径
+未显式设置 agent 和私钥时，SSH config 的 `IdentityAgent` 可提供路径；`IdentityAgent none` 或
 `agent="none"`
 明确禁用 agent 和环境 socket 回退，即使配置私钥也保留禁用状态，ProxyJump 主机同样适用；密码和密钥认证仍可使用；显式参数或模板中的
 `agent` 优先于 SSH config；重连保留该选择，外部 OpenSSH/rsync 在 `none`
@@ -473,7 +475,7 @@ OpenSSH 配置准备按请求 alias、`configHost` 或初始连接地址登记�
 准备结束与连接登记之间发生的取消同样生效，`ssh -G` 改变主机名、用户或端口后，后续请求仍可重新连接解析后的 alias
 
 `ssh_exec(..., stdin="text")` 经 ssh2 或复用的 OpenSSH 通道写入 UTF-8 内容并发送 EOF，空字符串只发送 EOF，省略时保持原输入行为，输入不写入命令字符串或输入发送错误，
-请求取消会关闭本次通道并返回远端状态 `unknown`，alias 与 master 继续可用，命令主动输出输入内容时按实际命令输出返回
+请求取消或超时后，丢弃仍在等待通道窗口额度的输入并关闭本次通道，远端进程状态仍未知，alias、master 和其他通道继续可用，命令主动输出输入内容时按实际命令输出返回
 
 宿主取消请求后，批量命令与排队中的并行任务停止派发，`stopOnError=false` 同样生效
 脚本停止后续上传、权限准备和解释器执行，迟到的 sudo 通道不再接收密码

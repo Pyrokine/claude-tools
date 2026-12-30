@@ -379,9 +379,11 @@ ssh_read_file(
 )
 ```
 
-`ssh_connect(agent="...")` passes the socket or pipe to ssh2, including OpenSSH named pipes and ssh2's
-`agent="pageant"`
-on Windows. SSH config `IdentityAgent` supplies a socket when there is no explicit agent or private key.
+`ssh_connect(agent="...")` supports agent sockets and OpenSSH named pipes. On Windows,
+`agent="pageant"` authenticates through the running Pageant window and requires local Windows PowerShell
+with `Add-Type` available. Pageant requests share the connection deadline and stop when the connection is canceled.
+Pass Pageant's OpenSSH named pipe as its actual pipe path to use that transport.
+SSH config `IdentityAgent` supplies a socket when there is no explicit agent or private key.
 `IdentityAgent none` (or `agent="none"` ) disables agent authentication and environment socket fallback, including
 with a
 private key and on ProxyJump hosts; password and key authentication remain available. An explicit argument or template
@@ -1262,8 +1264,9 @@ also include
 
 `ssh_exec(..., stdin="text")` sends UTF-8 input followed by EOF through ssh2 or the reused OpenSSH channel. Empty
 input sends EOF; omitting `stdin` retains existing behavior. Input stays out of the command string and
-input-delivery errors. A canceled request closes its own channel and returns remote state `unknown`, while the
-alias and master remain available. Commands that intentionally print their input still control their own output.
+input-delivery errors. Cancellation or timeout discards input that is still waiting for channel window credit
+and closes that request's channel. The remote process state remains unknown; the alias, master and other channels
+remain available. Commands that intentionally print their input still control their own output.
 
 | Option          | Type    | Default       | Description                                |
 | --------------- | ------- | ------------- | ------------------------------------------ |

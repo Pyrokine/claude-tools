@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import childProcess from 'node:child_process'
 import crypto from 'node:crypto'
+import ssh2 from 'ssh2'
 import { syncBuiltinESMExports } from 'node:module'
 import { registerFileTools } from '../dist/tools/file.js'
 import fs from 'node:fs'
@@ -16,6 +17,7 @@ import test from 'node:test'
 import { clearTimeout } from 'node:timers'
 import { OperationManager } from '../dist/operation-manager.js'
 import { PtyManager } from '../dist/pty-manager.js'
+import { ForwardManager } from '../dist/forward-manager.js'
 import { SessionChangedError, SessionManager, sessionManager } from '../dist/session-manager.js'
 import {
     clearRsyncCache,
@@ -43,6 +45,287 @@ import { formatFilePermissions } from '../dist/file-mode.js'
 import { OpenSshConnection } from '../dist/openssh.js'
 // noinspection JSFileReferences -- the protocol fixtures instantiate the pinned SSH2 SFTP class
 import sftpProtocol from 'ssh2/lib/protocol/SFTP.js'
+// noinspection JSFileReferences -- exercise the installed SSH2 flow-control implementation
+import channelProtocol from 'ssh2/lib/Channel.js'
+
+function windowedChannel(window = 4, id = 1) {
+    const packets = []
+    const channel = new channelProtocol.Channel(
+        {
+            _protocol: {
+                channelData: (_id, data) => packets.push(['data', Buffer.from(data).toString()]),
+                channelEOF: () => packets.push(['eof']),
+                channelClose: () => packets.push(['close']),
+            },
+        },
+        {
+            type: 'session',
+            incoming: { id, state: 'open', window: 2 * 1024 * 1024, packetSize: 32768 },
+            outgoing: { id, state: 'open', window, packetSize: 32768 },
+        }
+    )
+    const adjustWindow = () => {
+        channel.outgoing.window += 32768
+        if (channel._waitWindow) {
+            channel._waitWindow = false
+            if (channel._chunk) {
+                channel._write(channel._chunk, null, channel._chunkcb)
+            } else if (channel._chunkcb) {
+                channel._chunkcb()
+            }
+        }
+    }
+    return { channel, packets, adjustWindow }
+}
+
+test('SSH-DEP-002 real Channel stops pending stdin on cancellation and timeout', async (t) => {
+    for (const stop of ['cancel', 'timeout']) {
+        await t.test(stop, async (t) => {
+            const manager = new SessionManager(path.join(temporary(t), 'sessions.json'))
+            const first = windowedChannel()
+            const second = windowedChannel(32768, 2)
+            let opens = 0
+            manager.sessions.set('fixture', {
+                connected: true,
+                config: { host: 'example.com', username: 'fixture', port: 22 },
+                client: {
+                    exec: (_command, _options, callback) =>
+                        callback(null, ++opens === 1 ? first.channel : second.channel),
+                },
+            })
+            const controller = new AbortController()
+            const input = 'SYNTHETIC INPUT MUST STOP'
+            const pending = manager.exec('fixture', 'cat', {
+                stdin: input,
+                signal: controller.signal,
+                timeout: stop === 'timeout' ? 30 : 5000,
+            })
+            assert.deepEqual(first.packets, [['data', 'SYNT']])
+            assert.ok(first.channel._chunk?.length > 0)
+            const other = manager.exec('fixture', 'true', { stdin: 'OTHER', timeout: 5000 })
+            const rejected = assert.rejects(pending, (error) => {
+                if (stop === 'cancel') {
+                    assert.equal(error.details.retryable, false)
+                    assert.equal(error.details.operationStatus, 'unknown')
+                } else {
+                    assert.equal(error.details.remoteProcessKnown, false)
+                    assert.equal(error.details.failureKind, 'timeout')
+                }
+                assert.equal(error.message.includes(input), false)
+                return true
+            })
+            if (stop === 'cancel') {
+                controller.abort()
+            }
+            await rejected
+            first.adjustWindow()
+            await new Promise(setImmediate)
+            second.channel.emit('close', 0)
+            assert.equal((await other).success, true)
+            assert.deepEqual(
+                first.packets.filter(([kind]) => kind === 'data'),
+                [['data', 'SYNT']]
+            )
+            assert.equal(first.packets.filter(([kind]) => kind === 'close').length, 1)
+            assert.equal(first.channel._chunk, undefined)
+            assert.equal(first.channel._chunkcb, undefined)
+            assert.equal(first.channel.destroyed, true)
+            assert.deepEqual(
+                second.packets.filter(([kind]) => kind === 'data'),
+                [['data', 'OTHER']]
+            )
+        })
+    }
+})
+
+test('SSH-DEP-002 real Channel completes normal stdin after window credit', async (t) => {
+    const manager = new SessionManager(path.join(temporary(t), 'sessions.json'))
+    const { channel, packets, adjustWindow } = windowedChannel()
+    manager.sessions.set('fixture', {
+        connected: true,
+        config: { host: 'example.com', username: 'fixture', port: 22 },
+        client: { exec: (_command, _options, callback) => callback(null, channel) },
+    })
+    const pending = manager.exec('fixture', 'cat', { stdin: 'SYNTHETIC', timeout: 5000 })
+    adjustWindow()
+    await new Promise(setImmediate)
+    channel.emit('close', 0)
+    assert.equal((await pending).success, true)
+    assert.equal(
+        packets
+            .filter(([kind]) => kind === 'data')
+            .map(([, text]) => text)
+            .join(''),
+        'SYNTHETIC'
+    )
+    assert.equal(packets.filter(([kind]) => kind === 'eof').length, 1)
+})
+
+test('SSH-DEP-002 force forward, PTY close and failed operation discard real Channel input', async (t) => {
+    for (const consumer of ['forward', 'pty', 'operation']) {
+        await t.test(consumer, async () => {
+            const { channel, packets, adjustWindow } = windowedChannel()
+            if (consumer === 'forward') {
+                const manager = new ForwardManager()
+                const client = new EventEmitter()
+                client.forwardIn = (_host, port, callback) => callback(null, port)
+                client.unforwardIn = (_host, _port, callback) => callback(null)
+                const deps = { getClient: () => client }
+                const { forwardId } = await manager.forwardRemote(deps, 'fixture', 4567, '127.0.0.1', 4568)
+                manager.sessions.get(forwardId).connections.add(channel)
+                channel.end('SYNTHETIC')
+                assert.equal((await manager.close(forwardId, deps, { mode: 'force', timeoutMs: 500 })).success, true)
+            } else if (consumer === 'pty') {
+                const manager = new PtyManager()
+                const id = await manager.start({ execPty: async () => channel }, 'fixture', 'cat')
+                manager.write(id, 'SYNTHETIC')
+                assert.equal(manager.close(id).success, true)
+            } else {
+                const manager = new OperationManager({
+                    openStream: async (_alias, _command, _marker, _options, adopt) => {
+                        adopt(channel)
+                        channel.end('SYNTHETIC')
+                        throw new Error('synthetic operation setup failure')
+                    },
+                })
+                await assert.rejects(manager.start('fixture', 'cat'), /synthetic operation setup failure/)
+            }
+            adjustWindow()
+            await new Promise(setImmediate)
+            assert.deepEqual(
+                packets.filter(([kind]) => kind === 'data'),
+                [['data', 'SYNT']]
+            )
+            assert.equal(packets.filter(([kind]) => kind === 'close').length, 1)
+            assert.equal(channel._chunk, undefined)
+            assert.equal(channel.destroyed, true)
+        })
+    }
+})
+
+test(
+    'SSH-DEP-002 loopback public exec stops stdin before late WINDOW_ADJUST and keeps its connection',
+    { timeout: 10000 },
+    async (t) => {
+        const hostKey = crypto
+            .generateKeyPairSync('rsa', { modulusLength: 2048 })
+            .privateKey.export({ type: 'pkcs1', format: 'pem' })
+        for (const stop of ['cancel', 'timeout']) {
+            await t.test(stop, async (t) => {
+                const manager = new SessionManager(path.join(temporary(t), 'sessions.json'))
+                manager.persistSessions = () => {}
+                manager.knownHosts = {
+                    verify: async () => ({ keyType: 'ssh-rsa', fingerprint: 'synthetic' }),
+                    getHostKeyAlgorithms: () => [],
+                }
+                const firstInput = deferred()
+                const peerClosed = deferred()
+                let received = ''
+                let adjustWindow
+                const peers = new Set()
+                const server = new ssh2.Server({ hostKeys: [hostKey] }, (peer) => {
+                    peers.add(peer)
+                    peer.on('error', () => {})
+                    peer.on('authentication', (context) =>
+                        context.method === 'password' && context.password === 'synthetic'
+                            ? context.accept()
+                            : context.reject()
+                    )
+                    peer.on('ready', () => {
+                        const protocol = peer._protocol
+                        const confirm = protocol.channelOpenConfirm.bind(protocol)
+                        const adjust = protocol.channelWindowAdjust.bind(protocol)
+                        protocol.channelOpenConfirm = (remote, local, _window, packet) =>
+                            confirm(remote, local, 4, packet)
+                        protocol.channelWindowAdjust = () => {}
+                        peer.on('session', (accept) => {
+                            const session = accept()
+                            session.on('exec', (acceptCommand, _reject, info) => {
+                                const stream = acceptCommand()
+                                stream.incoming.window = 4
+                                if (info.command === 'cat') {
+                                    adjustWindow = () => {
+                                        stream.incoming.window += 32768
+                                        adjust(stream.outgoing.id, 32768)
+                                    }
+                                    stream.on('data', (data) => {
+                                        received += data.toString()
+                                        firstInput.resolve()
+                                    })
+                                    stream.on('close', () => peerClosed.resolve())
+                                } else {
+                                    stream.exit(0)
+                                    stream.end('unaffected')
+                                }
+                            })
+                        })
+                    })
+                })
+                await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+                t.after(async () => {
+                    await manager.disconnectAll()
+                    for (const peer of peers) {
+                        peer.end()
+                    }
+                    await new Promise((resolve) => server.close(resolve))
+                })
+                await manager.connect({
+                    host: '127.0.0.1',
+                    port: server.address().port,
+                    username: 'fixture',
+                    password: 'synthetic',
+                    agent: 'none',
+                    alias: 'fixture',
+                })
+                patch(t, sessionManager, 'exec', manager.exec.bind(manager))
+                const completed = deferred()
+                const call = await connectTools(t, (server) => {
+                    registerExecTools({
+                        registerTool(name, schema, handler) {
+                            return server.registerTool(name, schema, async (args, extra) => {
+                                const result = await handler(args, extra)
+                                if (name === 'ssh_exec' && args.command === 'cat') {
+                                    completed.resolve(content(result))
+                                }
+                                return result
+                            })
+                        },
+                    })
+                })
+                const controller = new AbortController()
+                const request = call(
+                    'ssh_exec',
+                    {
+                        alias: 'fixture',
+                        command: 'cat',
+                        stdin: 'SYNTHETIC INPUT',
+                        timeout: stop === 'timeout' ? 150 : 5000,
+                    },
+                    { signal: controller.signal }
+                )
+                const handled = stop === 'cancel' ? assert.rejects(request, /fixture cancellation/) : request
+                await firstInput.promise
+                assert.equal(received, 'SYNT')
+                if (stop === 'cancel') {
+                    controller.abort(new Error('fixture cancellation'))
+                }
+                await handled
+                const result = await completed.promise
+                assert.equal(result.success, false)
+                assert.equal(
+                    stop === 'cancel' ? result.details.operationStatus : result.details.remoteProcessKnown,
+                    stop === 'cancel' ? 'unknown' : false
+                )
+                adjustWindow()
+                await peerClosed.promise
+                const other = await call('ssh_exec', { alias: 'fixture', command: 'true' })
+                assert.equal(other.success, true)
+                assert.equal(other.stdout, 'unaffected')
+                assert.equal(received, 'SYNT')
+            })
+        }
+    }
+)
 
 function temporary(t) {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-findings-')))
@@ -1929,6 +2212,12 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
                     pair[side] = new SFTP(
                         {
                             _protocol: {
+                                exitStatus(channel, code) {
+                                    trace.push({ event: 'exit-status', wrapper: id, side, channel, code })
+                                },
+                                channelEOF(channel) {
+                                    trace.push({ event: 'eof', wrapper: id, side, channel })
+                                },
                                 channelData(_channel, bytes) {
                                     const packet = Buffer.from(bytes)
                                     trace.push({
@@ -2057,6 +2346,14 @@ test('MKDIR-METADATA: SDK results preserve acknowledged creation across later SF
                     } else {
                         assert.equal(result.retryable, false)
                         assert.match(result.error, /No response from server/)
+                        assert.deepEqual(
+                            trace.filter((event) => event.side === 'server' && event.event !== 'packet'),
+                            [
+                                { event: 'exit-status', wrapper: 0, side: 'server', channel: 0, code: 0 },
+                                { event: 'eof', wrapper: 0, side: 'server', channel: 0 },
+                                { event: 'close', wrapper: 0, side: 'server' },
+                            ]
+                        )
                     }
                 }
                 return
@@ -3731,6 +4028,8 @@ test('N254 cancelling a background sync with OPEN in flight preserves an unknown
     const { SFTP } = sftpProtocol
     sftpSession(t, {
         ...sftpFixture(),
+        incoming: { state: 'open' },
+        outgoing: { state: 'open' },
         open(_name, _flags, _attributes, callback) {
             openStarted(callback)
         },

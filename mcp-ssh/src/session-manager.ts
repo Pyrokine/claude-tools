@@ -20,7 +20,9 @@ import { ForwardManager } from './forward-manager.js'
 import { HostKeyError, type HostKeyTrust, KnownHosts } from './known-hosts.js'
 import { OpenSshConnection, OpenSshError } from './openssh.js'
 import { OperationManager } from './operation-manager.js'
+import { PageantAgent } from './pageant-agent.js'
 import { PtyManager } from './pty-manager.js'
+import { abortSshChannel } from './ssh-channel.js'
 import {
     buildRemoteCommand,
     encodedPowershell,
@@ -883,11 +885,7 @@ export class SessionManager {
                 settled = true
                 clearTimer()
                 endDecoders()
-                try {
-                    streamRef?.close()
-                } catch {
-                    // ignore
-                }
+                this.closeClientChannel(streamRef ?? undefined)
                 reject(this.createCommandTimeoutError(alias, timeout, context, outputPreview()))
             }, timeout)
 
@@ -1638,7 +1636,7 @@ export class SessionManager {
                 settled = true
                 endDecoders()
                 clearTimer()
-                activeStream?.close()
+                this.closeClientChannel(activeStream ?? undefined)
                 reject(error)
             }
 
@@ -1841,6 +1839,7 @@ export class SessionManager {
         const verificationController = new AbortController()
         const verificationSignal = AbortSignal.any([pendingConnection.signal, verificationController.signal])
         let verificationDeadline: number | undefined
+        let authAgent: string | undefined
         let hostKey: HostKeyTrust | undefined
         let hostPublicKey: string | undefined
         let hostKeyError: unknown
@@ -1949,7 +1948,18 @@ export class SessionManager {
                     // noinspection ExceptionCaughtLocallyJS -- agent 校验错误通过连接阶段统一返回
                     throw new Error('SSH agent socket or pipe is unavailable')
                 }
-                connectConfig.agent = agent
+                authAgent = agent
+                connectConfig.agent =
+                    agent === 'pageant'
+                        ? new PageantAgent(
+                              verificationSignal,
+                              () => verificationDeadline ?? Date.now() + readyTimeout,
+                              (child) =>
+                                  this.trackLocalResource(child, () => {
+                                      child.kill()
+                                  })
+                          )
+                        : agent
             }
         } catch (error) {
             throw this.createConnectionError(error, config, readyTimeout, 'key_read')
@@ -2072,7 +2082,7 @@ export class SessionManager {
                     rsyncTarget: address && isIP(address) && hostPublicKey ? { address, hostPublicKey } : undefined,
                     jumpClient: jumpSession?.client,
                     config,
-                    authAgent: typeof connectConfig.agent === 'string' ? connectConfig.agent : undefined,
+                    authAgent,
                     hostKey,
                     hostKeys: [...jumpHostKeys, { ...hostKey, host: config.host, port: config.port ?? 22 }],
                     connectedAt: Date.now(),
@@ -2347,14 +2357,9 @@ export class SessionManager {
 
     private closeClientChannel(stream: CommandChannel | undefined): void {
         try {
-            stream?.destroy()
-        } catch {
-            // ignore
-        }
-        try {
-            stream?.close()
-        } catch {
-            // ignore
+            abortSshChannel(stream)
+        } catch (error) {
+            console.warn('SSH channel cleanup failed:', error instanceof Error ? error.name : 'UnknownError')
         }
     }
 

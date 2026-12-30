@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { abortSshChannel } from './ssh-channel.js'
 import type {
     CommandChannel,
     OperationCancelResult,
@@ -129,11 +130,11 @@ export class OperationManager {
 
         const opening = this.dependencies.openStream(alias, command, marker, record.options, (stream) => {
             if (record.stream) {
-                stream.destroy()
+                abortSshChannel(stream)
                 throw new Error('Operation stream was adopted more than once')
             }
             if (record.finishedAt !== null) {
-                stream.destroy()
+                abortSshChannel(stream)
                 throw new Error('Operation stream arrived after operation start finished')
             }
             record.stream = stream
@@ -171,7 +172,7 @@ export class OperationManager {
                 record.error = error instanceof Error ? error.message : String(error)
                 this.finish(record)
             }
-            record.stream?.destroy()
+            abortSshChannel(record.stream)
             if (error instanceof OperationStartError) {
                 throw error
             }
@@ -699,7 +700,7 @@ export class OperationManager {
         record.status = 'failed'
         record.error = error
         this.finish(record)
-        record.stream?.destroy()
+        abortSshChannel(record.stream)
     }
 
     private flushMarkerBuffer(record: OperationRecord): void {

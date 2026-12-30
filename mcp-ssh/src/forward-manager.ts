@@ -6,6 +6,7 @@
 
 import * as net from 'net'
 import type { Client, ClientChannel } from 'ssh2'
+import { abortSshChannel } from './ssh-channel.js'
 import type { ForwardCloseOptions, ForwardCloseResult, ForwardLifecycle, PortForwardInfo } from './types.js'
 
 /** 端口转发所需的外部依赖 */
@@ -147,7 +148,7 @@ export class ForwardManager {
                 if (stream) {
                     session.connections.delete(stream)
                     if (!stream.destroyed) {
-                        stream.destroy()
+                        abortSshChannel(stream)
                     }
                 }
                 if (!socket.destroyed) {
@@ -183,7 +184,7 @@ export class ForwardManager {
                             session.lifecycle !== 'active' ||
                             !session.active
                         ) {
-                            connectedStream?.destroy()
+                            abortSshChannel(connectedStream)
                             closeConnection()
                             return
                         }
@@ -356,7 +357,7 @@ export class ForwardManager {
 
         if (mode === 'force') {
             for (const connection of fwd.connections) {
-                connection.destroy()
+                abortSshChannel(connection)
             }
         }
 
@@ -442,7 +443,7 @@ export class ForwardManager {
             fwd.active = false
             fwd.lifecycle = 'closed'
             for (const connection of fwd.connections) {
-                connection.destroy()
+                abortSshChannel(connection)
             }
             fwd.connections.clear()
             fwd.activeConnections = 0
@@ -778,7 +779,7 @@ export class ForwardManager {
                         this.recordConnectionClosed(fwd)
                     }
                     socket.pipe(stream).pipe(socket)
-                    socket.on('error', () => stream.close())
+                    socket.on('error', () => abortSshChannel(stream))
                     socket.once('close', onClose)
                     stream.on('error', () => socket.destroy())
                     stream.once('close', onClose)

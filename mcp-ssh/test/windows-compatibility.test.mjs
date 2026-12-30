@@ -3,11 +3,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import childProcess, { spawnSync } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
+import { syncBuiltinESMExports } from 'node:module'
+import { PageantAgent } from '../dist/pageant-agent.js'
 import { EventEmitter } from 'node:events'
 import { PassThrough, Readable, Writable } from 'node:stream'
 import test from 'node:test'
-import { Client } from 'ssh2'
+import ssh2, { Client } from 'ssh2'
 import { KnownHosts } from '../dist/known-hosts.js'
 
 import { classifyCommandRisk } from '../dist/command-risk.js'
@@ -180,6 +183,193 @@ test(
         assert.ok(connect.schema.inputSchema.shape.commandShell)
     }
 )
+
+test('SSH-DEP-001 Pageant selects a real custom agent for target, jump and environment authentication', async (t) => {
+    const dir = fixture(t, () => manager)
+    const manager = new SessionManager(path.join(dir, 'sessions.json'))
+    manager.persistSessions = () => {}
+    manager.knownHosts = {
+        verify: async () => ({ keyType: 'ssh-ed25519', fingerprint: 'synthetic' }),
+        getHostKeyAlgorithms: () => [],
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+    const oldSocket = process.env.SSH_AUTH_SOCK
+    const original = Client.prototype.connect
+    const originalForward = Client.prototype.forwardOut
+    const selected = []
+    Client.prototype.connect = function (config) {
+        const agent = typeof config.agent === 'string' ? ssh2.createAgent(config.agent) : config.agent
+        selected.push({ agent, config })
+        this._sock = new PassThrough()
+        this._protocol = { disconnect() {} }
+        config.hostVerifier(fixtureHostKey, (accepted) =>
+            this.emit(accepted ? 'ready' : 'error', new Error('host rejected'))
+        )
+        return this
+    }
+    Client.prototype.forwardOut = (_src, _port, _host, _targetPort, callback) =>
+        callback(null, Object.assign(new PassThrough(), { close() {} }))
+    t.after(() => {
+        Object.defineProperty(process, 'platform', descriptor)
+        Client.prototype.connect = original
+        Client.prototype.forwardOut = originalForward
+        if (oldSocket === undefined) {
+            delete process.env.SSH_AUTH_SOCK
+        } else {
+            process.env.SSH_AUTH_SOCK = oldSocket
+        }
+    })
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' })
+    process.env.SSH_AUTH_SOCK = 'pageant'
+    const config = { host: 'example.com', port: 22, username: 'fixture' }
+    await manager.connect({ ...config, alias: 'explicit', agent: 'pageant' })
+    await manager.connect({ ...config, alias: 'environment' })
+    await manager.connect({
+        ...config,
+        alias: 'jump-target',
+        agent: 'pageant',
+        jumpHost: { ...config, host: 'jump.example.com', agent: 'pageant' },
+    })
+    assert.equal(selected.length, 4)
+    for (const { agent } of selected) {
+        assert.equal(agent.constructor.name, 'PageantAgent')
+        assert.ok(agent instanceof ssh2.BaseAgent)
+        assert.equal(typeof agent.getStream, 'function')
+    }
+    assert.equal(manager.sessions.get('environment').authAgent, 'pageant')
+    for (const [alias, auth] of [
+        ['password', { password: 'synthetic' }],
+        ['inline', { privateKey: 'synthetic-key' }],
+        ['disabled', { agent: 'none' }],
+    ]) {
+        await manager.connect({ ...config, alias, ...auth })
+        assert.equal(selected.at(-1).agent, undefined)
+    }
+    await manager.connect({ ...config, alias: 'pipe', agent: '\\\\.\\pipe\\synthetic-agent' })
+    assert.ok(selected.at(-1).agent instanceof ssh2.OpenSSHAgent)
+    assert.equal(selected.at(-1).agent instanceof ssh2.CygwinAgent, false)
+})
+
+test('SSH-DEP-001 Pageant retains agent protocol, request bounds and cancellation', async (t) => {
+    const original = childProcess.execFile
+    t.after(() => {
+        childProcess.execFile = original
+        syncBuiltinESMExports()
+    })
+    const key = ssh2.utils.parseKey(
+        generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' })
+    )
+    let starts = 0
+    let closed = 0
+    let hold = false
+    let lastOptions
+    let startedHeld
+    const heldStarted = new Promise((resolve) => {
+        startedHeld = resolve
+    })
+    childProcess.execFile = (_file, args, options, callback) => {
+        ++starts
+        lastOptions = options
+        assert.equal(options.windowsHide, true)
+        assert.ok(options.timeout > 0 && options.timeout <= 5000)
+        assert.equal(options.maxBuffer, 8192)
+        assert.equal(
+            Object.keys(options.env).some((name) => name.toLowerCase() === 'psmodulepath'),
+            false
+        )
+        const script = Buffer.from(args.at(-1), 'base64').toString('utf16le')
+        assert.match(script, /FindWindow\("Pageant", "Pageant"\)/)
+        assert.match(script, /SendMessageTimeout/)
+        assert.equal(script.includes('TIMEOUT_MS'), false)
+        const child = new EventEmitter()
+        const protocol = new ssh2.AgentProtocol(false)
+        const replies = []
+        protocol.on('data', (data) => replies.push(data))
+        protocol.on('identities', (request) => protocol.getIdentitiesReply(request, [key]))
+        protocol.on('sign', (request, _pubKey, data, flags) => protocol.signReply(request, key.sign(data, flags.hash)))
+        child.stdin = new Writable({
+            write(data, _encoding, done) {
+                protocol.write(data)
+                done()
+            },
+            final(done) {
+                if (!hold) {
+                    setImmediate(() => {
+                        callback(null, Buffer.concat(replies))
+                        ++closed
+                        child.emit('close', 0)
+                    })
+                }
+                done()
+            },
+        })
+        options.signal.addEventListener(
+            'abort',
+            () => {
+                if (hold) {
+                    callback(new Error('synthetic secret payload must stay private'))
+                    ++closed
+                    child.emit('close', 1)
+                }
+            },
+            { once: true }
+        )
+        if (hold) {
+            startedHeld()
+        }
+        return child
+    }
+    syncBuiltinESMExports()
+    const controller = new AbortController()
+    let tracked = 0
+    const agent = new PageantAgent(
+        controller.signal,
+        () => Date.now() + 5000,
+        () => {
+            ++tracked
+        }
+    )
+    const identities = await new Promise((resolve, reject) =>
+        agent.getIdentities((error, keys) => (error ? reject(error) : resolve(keys)))
+    )
+    assert.equal(identities.length, 1)
+    const data = Buffer.from('synthetic authentication challenge')
+    const signature = await new Promise((resolve, reject) =>
+        agent.sign(identities[0], data, { hash: 'sha512' }, (error, value) => (error ? reject(error) : resolve(value)))
+    )
+    assert.equal(key.verify(data, signature, 'sha512'), true)
+    assert.equal(tracked, 2)
+    assert.equal(closed, 2)
+    hold = true
+    const pending = new Promise((resolve) => agent.getIdentities((error) => resolve(error)))
+    await heldStarted
+    controller.abort()
+    assert.match((await pending).message, /Pageant window authentication failed/)
+    assert.equal(lastOptions.signal.aborted, true)
+    assert.equal(closed, 3)
+    const stopped = await new Promise((resolve) => agent.getIdentities((error) => resolve(error)))
+    assert.match(stopped.message, /cancelled or timed out/)
+    assert.equal(starts, 3)
+    const expired = new PageantAgent(
+        new AbortController().signal,
+        () => Date.now() - 1,
+        () => {}
+    )
+    assert.match(
+        (await new Promise((resolve) => expired.getIdentities((error) => resolve(error)))).message,
+        /timed out/
+    )
+    const fresh = new PageantAgent(
+        new AbortController().signal,
+        () => Date.now() + 5000,
+        () => {}
+    )
+    const stream = await new Promise((resolve) => fresh.getStream((_error, socket) => resolve(socket)))
+    const invalid = new Promise((resolve) => stream.once('error', resolve))
+    stream.end(Buffer.alloc(8193))
+    assert.match((await invalid).message, /packet limit/)
+    assert.equal(starts, 3)
+})
 
 test('S2/S3: POSIX, PowerShell, cmd grouping and privilege restrictions come from remote config', async (t) => {
     const ps = buildRemoteCommand('Write-Output $env:VAR', 'powershell', 'C:\\Program Files\\Case', { VAR: "a'b" })

@@ -711,9 +711,10 @@ Windows 原生验证
 
 **前置条件**：自有 Linux/POSIX Shell 环境；普通进程和会话首进程场景需要支持等待退出的 `setsid`
 
-**步骤**：使用公开 `ssh_operation_start/status/read`，分别启动零退出、非零退出、带诊断 stderr 的零退出、 `sh` 不支持的
-`set -euo pipefail` 以及显式 `bash -lc` 对照；在自有 SSH
-fixture 中，让原 wrapper 分别从普通进程和会话首进程启动，再限制自有 PATH 使 `setsid` 不可见，重复零/非零退出
+**步骤**：使用公开 `ssh_operation_start/status/read`，分别启动零退出、非零退出、带诊断 stderr 的零退出、`sh` 执行
+`set -euo pipefail` 以及显式 `bash -lc` 对照；先以同一用户和同一路径的 `sh` 直接执行相同命令，记录原生 stdout、stderr 和退出码
+`sh` 支持 `pipefail` 时按正常结果对照，不支持时核对实际非零退出；错误分支在具备该外壳的独立环境执行，记录具体条件
+在自有 SSH fixture 中，让原 wrapper 分别从普通进程和会话首进程启动，再限制自有 PATH 使 `setsid` 不可见，重复零/非零退出
 
 **预期**：status/read 的终态和退出码与实际命令一致，非零退出为 `failed`，零退出为
 `completed`，stderr 非空不单独表示失败；marker、stdout/stderr 与 retention 元数据保留，不能将 `setsid`
@@ -1491,7 +1492,7 @@ const env = { ...process.env }
 for (const name of Object.keys(env)) {
     if (name.endsWith('_POSIX_FD_STATE')) delete env[name]
 }
-const powershell = path.join(env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+const powershell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
 const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive',
     '-File', ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
 if (result.error) throw result.error
@@ -1550,6 +1551,8 @@ SetEnv "TEMP=<fixture>/remote-temp" "TMP=<fixture>/remote-temp"
 
 ### Windows agent 的实际认证链路
 
+Pageant 窗口 API 需要本机 Windows PowerShell 可执行 `Add-Type`；保持 Windows PowerShell 5.1 的模块搜索环境，Pageant 请求与连接建立共用 `readyTimeout`
+
 对应 `win-connect-shell-01`，每种 agent 均执行完整链路：独立 provider 就绪 → 公开 `ssh_connect(agent=...)` → sshd 实际公钥认证 → `ssh_exec(command="echo synthetic-agent-authenticated")` → `ssh_sync` SFTP 上传 → 独立读取目标内容 → disconnect
 agent 子项不设置 rsyncProfile，预期 `method="sftp"`；连接成功、进程存在或 named pipe 存在均须继续取得命令和传输结果
 
@@ -1564,11 +1567,37 @@ agent 子项不设置 rsyncProfile，预期 `method="sftp"`；连接成功、进
 使用前后核对 `HKCU:\Software\OpenSSH\Agent\Keys` 等原有状态，只删除本次创建且已空的项；`HKLM:\SOFTWARE\OpenSSH\Agent` 的 ProcessID 仅在等于本次 provider PID 时清理，其他注册表项保留
 provider 的单连接合同按实际版本的微软源码 `con_accept`／`agent_start` 核对，版本行为变化时重新检查；共用 pipe 或既有 key store 被占用时，保留该具体条件状态并继续其他 agent 子项
 
+窗口 API、named pipe 及 `jumpHost.agent="pageant"` 分别使用独立 alias，均取得实际公钥认证、命令输出和独立文件内容
+关闭本次 provider 后，以新 alias 再次请求 `agent="pageant"`，预期连接失败且不产生成功会话；原 alias 的密码、key、`agent="none"` 和普通 pipe 选择继续按原合同验收
+
+### ssh2 agent 与输入背压回归
+
+在本次候选模块目录和私有 HOME 中执行，Windows 继续使用上文的 PowerShell 7 → Git Bash → Node 父环境
+
+```bash
+node --test --test-name-pattern=SSH-DEP-001 test/windows-compatibility.test.mjs
+node --test --test-name-pattern=SSH-DEP-002 test/finding-regressions.test.mjs
+```
+
+`SSH-DEP-001` 检查实装 ssh2 工厂与自定义 agent，覆盖目标、跳板、环境选择、RSA-SHA2 签名、请求上限、取消和期限；Windows 原生认证继续执行上文 provider 全链路
+`SSH-DEP-002` 使用实装 Channel 的 4 字节发送窗口及自有 loopback SSH Server，公开 SDK 在输入背压已出现后取消请求或等原请求期限结束，再发送迟到的 `WINDOW_ADJUST`
+验收要求：服务端仅收到停止前的 4 字节、本次通道完成关闭、待发送缓冲释放、失败回执保留未知远端状态，同连接的另一条命令成功；正常请求恢复窗口后完整发送并取得成功结果
+强制 forward、PTY 关闭和 operation 失败清理覆盖相同实装 Channel，正常转发的 graceful 行为继续按原 forward 用例执行
+
 ### NTFS 自身权限拒绝
 
 对应 `win-connect-shell-01` 的 key ACL 与 `win-script-operation-01` 的脚本准备拒绝
 将「Get-Acl 不可读」「DACL 可读但文件内容不可读」「Set-Acl 被真实 NTFS 拒绝」分别记录
-前两项保留 key_acl_unverified、原文件和 DACL；脚本项按下面的真实拒绝条件执行，保留注册测试对受控失败的覆盖
+密钥的 Get-Acl 或内容不可读时，保留 key_acl_unverified、原文件和 DACL；脚本项按下面的真实拒绝条件执行，保留注册测试对受控失败的覆盖
+
+**密钥 ACL 拒绝**：
+
+每种状态使用独立合成私钥副本，保存原字节和 DACL；安全副本完成正常连接对照，Everyone 可读时要求 key_acl_insecure，显式拒绝当前身份 ReadData 时要求 key_acl_unverified
+Get-Acl 不可读子项复用下述独立 worker 方法，仅在该 worker 的 PrivilegesToDelete 中移除 `SeBackupPrivilege`、`SeRestorePrivilege` 和 `SeTakeOwnershipPrivilege`，保留原 TokenUser 和组 SID；对自有副本的 OWNER_RIGHTS 与当前用户加入 ReadPermissions Deny
+先由该 worker 直接执行 Get-Acl，取得实际拒绝，再通过其公开客户端执行 `ssh_connect`，要求 key_acl_unverified、failureStage=preflight、connectionStep=key_read，随后 `ssh_list_sessions` 为空
+清理由保留管理权限的父进程执行：等待自有 worker、sshd 与 MCP 结束，核对副本仍保留本次拒绝规则，恢复副本原权限，确认原字节相同后删除副本；分别记录公开拒绝和清理结果
+
+**脚本临时文件拒绝**：
 
 1. 在自有 Windows 环境创建独立 worker，使用 `OpenProcessToken` 取得父 token，`LookupPrivilegeValue` 取得 `SeRestorePrivilege` 和 `SeTakeOwnershipPrivilege` 两个 LUID，调用 `CreateRestrictedToken`，仅通过 PrivilegesToDelete 删除这两个权限，DisableSidCount 和 RestrictedSidCount 均为 0，再用 `CreateProcessAsUser` 启动自己的 PowerShell 7 worker；保留原 TokenUser、组 SID 和环境，原账户、系统服务与其他进程的 token 保持
 2. worker 及其派生的私有 sshd、Node、Windows PowerShell 5.1 必须继承该 token；先记录 `whoami /user`、`whoami /groups`、`whoami /priv`，确认 SID 未变、两个恢复权限已移除；`whoami /priv` 仍列出权限时停止该子项，disabled 权限仍须按原生行为判断
@@ -1642,7 +1671,7 @@ ssh_sync(alias=<transfer-alias>, localPath=<source>, remotePath=<target>, direct
 ssh_operation_status(operationId=<returned-id>, waitMs=1000)
 ```
 
-5. 循环观察原期限内的真实数据阶段：本地 rsync 与直接 SSH 子进程已启动，远端命令含 `--server` 且非 `--version` 的真实 rsync 存活，远端 PowerShell 父进程已取得，目标旁临时普通文件长度大于 0；每个进程保存正 PID、ParentProcessId、创建时间、程序路径和命令，临时文件保存路径和长度
+5. 循环观察原期限内的真实数据阶段：本地 rsync 与 SSH 传输进程已启动，并按下节的方法验证父子关系，远端命令含 `--server` 且非 `--version` 的真实 rsync 存活，远端 PowerShell 父进程已取得，目标旁临时普通文件长度大于 0；每个进程保存正 PID、ParentProcessId、创建时间、程序路径和命令，临时文件保存路径和长度
 6. 期限分支在上述阶段已成立后，等待同一次请求原 45000 ms 自然到期；取消分支在同样阶段成立后，调用 `ssh_operation_cancel(operationId=...)`，要求 cancellationStatus=requested，再查询终态；start 响应、running 状态或单纯程序启动均须继续等真实 server 和非零 partial
 7. 若直到自然期限仍无数据派发证据，保留「准备阶段／未派发」及实际结果，停止子项未完成；目录取消未派发与单文件取消已派发分别记录，可按既有共用停止链采用单文件控制证据，目录特有名称预检继续独立验证
 
@@ -1693,8 +1722,11 @@ ConvertTo-Json -InputObject $rows -Depth 4 -Compress
 ```
 
 先在干净 fixture 对 `$Watched=@()` 自检，要求无 PID 0、无匹配运行进程且输出 `[]`
-对远端 rsync，沿 `$all` 中的 ParentProcessId 取得实际 PowerShell 父链，直到本次 sshd，保存各父进程创建时间；native-win32 的本地与远端副本可置于两个自有目录，以精确路径区分
-MSYS2／Cygwin 保留各自原 runtime 路径，通过 `--server`、SSH 的本地 rsync 直接父关系和远端 sshd 父链区分角色，观察器同时保留各自的程序版本、路径和创建时间
+对远端 rsync，沿 `$all` 中的 ParentProcessId 取得实际 PowerShell 父链，直到本次 sshd，保存各父进程创建时间；每步核对父进程的创建时间不晚于子进程，父 PID 被更晚创建的进程复用或原父进程已退出时结束该关系，真实循环继续报错；用有效父链、复用父 PID、父进程已退出和真实循环对照验证观察脚本
+native-win32 的本地与远端副本可置于两个自有目录，以精确路径区分
+MSYS2／Cygwin 保留各自原 runtime 路径，通过 `--server`、本地 rsync／SSH 的实际父子关系和远端 sshd 父链区分角色，观察器同时保留各自的程序版本、路径和创建时间
+本地关系使用同一 runtime 的 `ps.exe -W -l`：用 SSH 行的 `WINPID` 匹配 CIM 中已核实的 SSH 身份，再以其 `PPID` 找到 POSIX 父行，要求该行的 `WINPID` 等于已核实的本地 rsync Windows PID，同时保存原始输出及映射
+Windows 的 fork／exec 过渡父进程已经退出时，保留该状态，按上述 POSIX 关系验证当前 rsync／SSH；进程终态及清理仍按 Windows PID 与创建时间核对
 清理前再次按 PID 查询，创建时间匹配才终止自有残留；同 PID 创建时间变化时保留新进程，原身份已结束
 
 SFTP 和 spawn 记录沿仓内现有测试的 `syncBuiltinESMExports` 方式，在本次 MCP 的 Node `--import <observer-file-URL>` 中观察，完整进程替身与故障注入结果单独保存
@@ -1752,7 +1784,10 @@ log({ event: 'observer-ready', pid: process.pid })
 
 该片段记录实际调用，完整的进程身份及数据阶段仍由 CIM、父子关系和非零 partial 确认；停止后 SFTP write／fastPut／createWriteStream 计数为 0，并与正向对照一起保存
 
-资源脚本已经生成 JSON，但其控制进程尚未退出时，先按 PID／创建时间检查，再只结束本次控制进程；保留该管理请求原退出状态，并用新的独立 terminal 查询验证已登记身份和自有资源终态
+通过 `ssh` 执行不消费标准输入的 `pwsh.exe -File` 管理命令时，使用 `ssh -n -T` 提前结束输入；通过标准输入发送脚本或数据的调用保持原输入通道，写入完成后显式发送 EOF
+验收时让父客户端的标准输入保持打开，分别执行完整成功和资源检查失败对照，核对结果 JSON、管理进程退出、stdout／stderr EOF、`tee` 管道状态及退出码文件；成功返回 0，检查失败保留非零退出状态
+
+资源脚本已经生成 JSON，但其控制进程尚未退出时，先按 PID／创建时间及输入状态检查，记录输出完成、进程状态和管道 EOF；需要清理时只结束本次控制进程，保留该管理请求原退出状态，并用新的独立 terminal 查询验证已登记身份和自有资源终态
 管理请求退出 255 与后继 terminal 查询退出 0 分别记录，JSON 写入完成与进程正常退出分别判断
 
 ### Windows PTY 字节的条件判断

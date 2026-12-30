@@ -7,6 +7,7 @@
 import xterm from '@xterm/headless'
 import type { ClientChannel } from 'ssh2'
 import { StringDecoder } from 'string_decoder'
+import { abortSshChannel } from './ssh-channel.js'
 import type { PtyCloseResult, PtyOptions, PtyReadResult, PtySessionInfo, PtyWriteResult } from './types.js'
 
 const Terminal = xterm.Terminal as typeof import('@xterm/headless').Terminal
@@ -217,7 +218,7 @@ export class PtyManager {
 
         if (session.active) {
             try {
-                session.stream.close()
+                abortSshChannel(session.stream)
             } catch (error) {
                 return {
                     success: false,
@@ -262,7 +263,7 @@ export class PtyManager {
                 continue
             }
             try {
-                session.stream.destroy()
+                abortSshChannel(session.stream)
             } catch {
                 // SSH 连接已失效，继续释放本地状态
             }
@@ -337,7 +338,7 @@ export class PtyManager {
                 session.active = false
                 session.closedAt = Date.now()
                 session.detach()
-                session.stream.destroy()
+                abortSshChannel(session.stream)
                 for (const complete of session.parseWaiters) {
                     complete()
                 }
