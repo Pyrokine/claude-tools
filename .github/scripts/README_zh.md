@@ -74,6 +74,14 @@ Windows CI 从 PowerShell 7 启动 Git Bash，并把 `CHROME_PATH` 指向 runner
 检查覆盖生产代码对 Windows PowerShell 5.1 的隔离、受控模块路径冲突，以及原生 History 权限与导出
 Node 和 Python 使用 Windows profile 的版本，Unix profile 可以使用不同的 Python patch 版本
 
+共用入口按传入环境选择 npm，优先使用合法的 `npm_execpath` 或直接选定的 `npm-cli.js`
+Node 提供的启动脚本声明 `NPM_PREFIX_JS` 时，共用入口使用相邻 `npm-prefix.js` 返回的全局 prefix 选择 npm CLI；固定目标启动脚本保留其相邻 CLI
+按 prefix 查找的全局 CLI 缺失时继续使用相邻 CLI，helper 执行失败或 prefix 输出非法时停止验证
+
+所有 npm 步骤均由当前 Node 执行选定的 JavaScript CLI，并保留配置中的版本检查
+子进程 `PATH` 依次加入本次临时 npm 启动入口、当前 Node 目录和继承目录，安装、构建与测试生命周期中的裸 npm 命令使用同一选定 CLI 和 Node
+验收完成、失败或取消后清理本次启动入口，准备与清理出错时命令以失败结束，传入的 `PATH` 及 `PSModulePath` 等其他继承环境值保持不变
+
 Linux 容器共享宿主内核，每次记录实际 OS、编译器与已安装工具；macOS 原生覆盖由配置的云端主机执行
 agent 驱动的 MCP 与浏览器验收继续按各模块 `TESTING.md` 执行，核对实际加载的构建身份和最终结果
 

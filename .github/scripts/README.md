@@ -83,6 +83,17 @@ parent `PSModulePath`. The suite exercises production isolation of Windows Power
 conflicts, and native History permission/export tests. Match the selected Node and Python versions to the Windows
 profile; Unix profiles can use different Python patch versions.
 
+The runner selects npm from the incoming environment. A valid `npm_execpath` or directly selected `npm-cli.js` takes
+precedence. A Node-provided launcher that declares `NPM_PREFIX_JS` uses its adjacent `npm-prefix.js` helper to select
+the global npm CLI. Fixed-target shims keep their adjacent CLI. If the global CLI is absent, the prefix-aware launcher
+keeps its adjacent CLI; a failed helper or invalid prefix output stops validation.
+
+Every npm step runs the selected JavaScript CLI with the current Node and retains the configured version check.
+A temporary npm launcher precedes the current Node directory and inherited directories on child `PATH`, so bare npm
+commands inside install, build and test lifecycles use the same selected CLI and Node. Validation removes its launcher
+after completion, failure or cancellation; preparation and cleanup errors stop the command. The incoming `PATH` and
+other inherited environment values, including `PSModulePath`, remain unchanged.
+
 Linux containers share their host kernel. Record the actual OS, compiler and installed tools with each run. Native macOS
 coverage runs on the configured cloud hosts. Agent-driven MCP and browser acceptance remains defined in each module's
 `TESTING.md` and includes the actual loaded build identity and end-to-end result.

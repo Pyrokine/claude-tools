@@ -20,6 +20,7 @@ import {
     resultStatus,
     runCommand,
     snapshotSource,
+    validate,
 } from './validate.mjs'
 
 const commit = '1234567890123456789012345678901234567890'
@@ -252,8 +253,13 @@ test('PATH selection preserves other native environment and canonicalizes duplic
     const env = { Path: 'original', PATH: 'duplicate', PSModulePath: 'native inherited modules', Other: 'value' }
     const result = nodeEnvironment(env)
     assert.equal(Object.keys(result).filter((key) => key.toLowerCase() === 'path').length, 1)
+    assert.equal(result.Path, `${path.dirname(process.execPath)}${path.delimiter}${env.Path}`)
     assert.equal(result.PSModulePath, env.PSModulePath)
     assert.equal(result.Other, 'value')
+    assert.equal(
+        nodeEnvironment(env, process.execPath, 'selected-npm').Path,
+        `selected-npm${path.delimiter}${result.Path}`
+    )
     assert.deepEqual(env, {
         Path: 'original',
         PATH: 'duplicate',
@@ -262,22 +268,286 @@ test('PATH selection preserves other native environment and canonicalizes duplic
     })
 })
 
-test('npm resolution selects a CLI JS file rather than executing a cmd shim', (t) => {
+test('npm resolution preserves explicit CLI sources and adjacent fallbacks', (t) => {
     const directory = fixture(t)
     const npm = path.join(directory, 'node_modules/npm/bin/npm-cli.js')
     fs.mkdirSync(path.dirname(npm), { recursive: true })
     fs.writeFileSync(npm, '// synthetic npm CLI\n')
-    fs.writeFileSync(path.join(directory, 'npm.cmd'), '@echo off\n')
+    const shim = path.join(directory, 'npm.cmd')
+    fs.writeFileSync(shim, '@echo off\n')
+    const nodePath = path.join(directory, 'node.exe')
+    for (const npmPath of [shim, npm, null]) {
+        assert.equal(resolveNpmCli({ env: {}, nodePath, npmPath }), fs.realpathSync(npm))
+    }
+    const nested = path.join(directory, 'npm/bin/npm-cli.js')
+    fs.mkdirSync(path.dirname(nested), { recursive: true })
+    fs.writeFileSync(nested, '// nested npm CLI\n')
     assert.equal(
-        resolveNpmCli({
-            env: {},
-            nodePath: path.join(directory, 'node.exe'),
-            npmPath: path.join(directory, 'npm.cmd'),
-        }),
-        fs.realpathSync(npm)
+        resolveNpmCli({ env: {}, nodePath, npmPath: path.join(directory, 'bin/npm.cmd') }),
+        fs.realpathSync(nested)
     )
+    const prefixScript = path.join(path.dirname(npm), 'npm-prefix.js')
+    fs.writeFileSync(prefixScript, 'process.exit(17)\n')
+    assert.equal(resolveNpmCli({ env: { npm_execpath: nested }, nodePath, npmPath: shim }), fs.realpathSync(nested))
+    assert.equal(resolveNpmCli({ env: {}, nodePath, npmPath: npm }), fs.realpathSync(npm))
     assert.equal(resolveNpmCli({ env: {}, nodePath: path.join(directory, 'missing/node.exe'), npmPath: null }), null)
     assert.equal(resolveExecutable('git') !== null, true)
+})
+
+test('fixed-target npm shims retain their adjacent CLI when a prefix helper is present', (t) => {
+    const directory = fixture(t)
+    const npm = path.join(directory, 'node_modules/npm/bin/npm-cli.js')
+    const shim = path.join(directory, 'npm.cmd')
+    fs.mkdirSync(path.dirname(npm), { recursive: true })
+    fs.writeFileSync(npm, '// synthetic npm CLI\n')
+    fs.writeFileSync(shim, '@echo off\nnode "%~dp0\\node_modules\\npm\\bin\\npm-cli.js" %*\n')
+    fs.writeFileSync(path.join(path.dirname(npm), 'npm-prefix.js'), 'process.exit(17)\n')
+    assert.equal(resolveNpmCli({ env: {}, npmPath: shim }), fs.realpathSync(npm))
+})
+
+test('npm shim resolution follows its global prefix through exact-version consumers', async (t) => {
+    const directory = fixture(t)
+    const bundled = path.join(directory, 'node bundle/node_modules/npm/bin/npm-cli.js')
+    const prefix = path.join(directory, 'global npm 升级')
+    const upgraded = path.join(prefix, 'node_modules/npm/bin/npm-cli.js')
+    for (const filename of [bundled, upgraded]) {
+        fs.mkdirSync(path.dirname(filename), { recursive: true })
+    }
+    fs.writeFileSync(bundled, 'console.log("11.21.3")\n')
+    fs.writeFileSync(
+        upgraded,
+        `if (process.argv[2] === '--version') {
+            console.log('${config.profiles[0].npm}')
+        } else {
+            console.log(JSON.stringify({
+                args: process.argv.slice(2), node: process.execPath,
+                path: process.env.Path ?? process.env.PATH, modules: process.env.PSModulePath
+            }))
+        }\n`
+    )
+    const prefixScript = path.join(path.dirname(bundled), 'npm-prefix.js')
+    fs.writeFileSync(
+        path.join(directory, 'node bundle/npm.cmd'),
+        '@echo off\nSET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"\n'
+    )
+    fs.writeFileSync(prefixScript, 'console.log(process.env.NPM_TEST_PREFIX)\n')
+    const env = { Path: 'inherited PATH', PSModulePath: 'inherited native modules', NPM_TEST_PREFIX: prefix }
+    const npm = resolveNpmCli({ env, npmPath: path.join(directory, 'node bundle/npm.cmd') })
+    assert.equal(npm, fs.realpathSync(upgraded))
+    const { steps } = plan(directory, { tools: { node: process.execPath, npm } })
+    const prerequisites = ['source-start', 'profile-platform', 'tool-node'].map((id) => ({ id, run() {} }))
+    const consumers = [
+        steps.find((step) => step.id === 'tool-npm'),
+        { ...steps.find((step) => step.id === 'dependencies-root'), check: (output) => JSON.parse(output.stdout) },
+    ]
+    const childEnv = nodeEnvironment(env)
+    const result = await executeSteps([...prerequisites, ...consumers], { env: childEnv })
+    assert(
+        result.every((step) => step.status === 'passed'),
+        JSON.stringify(result)
+    )
+    assert.deepEqual(result.at(-1).details, {
+        args: ['ci', '--include=optional'],
+        node: process.execPath,
+        path: childEnv.Path,
+        modules: env.PSModulePath,
+    })
+    fs.writeFileSync(upgraded, 'console.log("11.21.3")\n')
+    const mismatch = await executeSteps([...prerequisites, ...consumers], { env: childEnv })
+    assert.equal(mismatch.at(-2).status, 'failed')
+    assert.match(mismatch.at(-2).reason, /Expected npm .*; found 11\.21\.3/)
+    assert.equal(mismatch.at(-1).status, 'blocked')
+})
+
+test('npm prefix failures stay visible and an absent global install keeps the adjacent CLI', (t) => {
+    const directory = fixture(t)
+    const npm = path.join(directory, 'node_modules/npm/bin/npm-cli.js')
+    const prefixScript = path.join(path.dirname(npm), 'npm-prefix.js')
+    fs.mkdirSync(path.dirname(npm), { recursive: true })
+    fs.writeFileSync(npm, '// synthetic npm CLI\n')
+    const input = { env: {}, npmPath: path.join(directory, 'npm.cmd') }
+    fs.writeFileSync(input.npmPath, '@echo off\nSET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"\n')
+    fs.writeFileSync(prefixScript, 'process.exit(17)\n')
+    assert.throws(() => resolveNpmCli(input), /Command failed/)
+    for (const prefix of ['', 'relative-prefix', `${directory}\nextra output`]) {
+        fs.writeFileSync(prefixScript, `console.log(${JSON.stringify(prefix)})\n`)
+        assert.throws(() => resolveNpmCli(input), /absolute/)
+    }
+    const prefix = path.join(directory, 'no global npm')
+    fs.writeFileSync(prefixScript, `console.log(${JSON.stringify(prefix)})\n`)
+    assert.equal(resolveNpmCli(input), fs.realpathSync(npm))
+    fs.mkdirSync(path.join(prefix, 'node_modules/npm/bin/npm-cli.js'), { recursive: true })
+    assert.throws(() => resolveNpmCli(input), /Global npm CLI/)
+})
+
+test('validate selects npm from the original PATH before preparing child PATH', async (t) => {
+    const directory = fixture(t)
+    const source = path.join(directory, 'source')
+    const prefix = path.join(directory, 'selected npm')
+    const npm = path.join(prefix, 'node_modules/npm/bin/npm-cli.js')
+    fs.mkdirSync(source)
+    fs.mkdirSync(path.dirname(npm), { recursive: true })
+    fs.writeFileSync(npm, '// synthetic npm CLI\n')
+    fs.writeFileSync(path.join(prefix, process.platform === 'win32' ? 'npm.CMD' : 'npm'), '// unused shim\n', {
+        mode: 0o755,
+    })
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === 'path')
+    const env = { ...process.env, [pathKey]: `${prefix}${path.delimiter}${process.env[pathKey]}` }
+    delete env.npm_execpath
+    const controller = new AbortController()
+    controller.abort()
+    const result = await validate(options(directory, { profile: undefined, module: 'mcp-ssh', phase: 'setup' }), {
+        root: source,
+        env,
+        signal: controller.signal,
+    })
+    assert.equal(result.status, 'cancelled')
+    assert.equal(result.toolPaths.npm, fs.realpathSync(npm))
+    for (const id of ['tool-npm', 'dependencies-mcp-ssh']) {
+        const step = result.steps.find((entry) => entry.id === id)
+        assert.equal(step.command, process.execPath)
+        assert.equal(step.args[0], result.toolPaths.npm)
+    }
+    assert.equal(env[pathKey], `${prefix}${path.delimiter}${process.env[pathKey]}`)
+})
+
+test('validate binds real npm lifecycles and cleans launchers after completion, failure, cancellation or report errors', async (t) => {
+    const npm = resolveNpmCli()
+    assert.ok(npm, 'Validation lifecycle tests require the installed npm CLI')
+    const git = resolveExecutable('git')
+    const temporaryDirectories = () =>
+        fs
+            .readdirSync(os.tmpdir())
+            .filter((name) => name.startsWith('validation-npm-'))
+            .sort()
+    for (const mode of ['passed', 'failed', 'cancelled', 'report-error']) {
+        await t.test(mode, async (t) => {
+            const directory = fixture(t)
+            const temporaryKey = process.platform === 'win32' ? 'TEMP' : 'TMPDIR'
+            const previousTemporary = process.env[temporaryKey]
+            process.env[temporaryKey] = directory
+            t.after(() => {
+                if (previousTemporary === undefined) {
+                    delete process.env[temporaryKey]
+                } else {
+                    process.env[temporaryKey] = previousTemporary
+                }
+            })
+            const source = path.join(directory, 'source')
+            const home = path.join(directory, 'home')
+            fs.mkdirSync(home)
+            const userconfig = path.join(home, 'user.npmrc')
+            const globalconfig = path.join(home, 'global.npmrc')
+            fs.writeFileSync(userconfig, '')
+            fs.writeFileSync(globalconfig, '')
+            const env = {
+                PATH: process.env.Path ?? process.env.PATH,
+                HOME: home,
+                USERPROFILE: home,
+                PSModulePath: 'inherited native module path',
+                npm_execpath: npm,
+                npm_config_userconfig: userconfig,
+                npm_config_globalconfig: globalconfig,
+                npm_config_prefix: path.join(home, 'prefix'),
+                npm_config_cache: path.join(home, 'cache'),
+                npm_config_audit: 'false',
+                npm_config_fund: 'false',
+                npm_config_update_notifier: 'false',
+            }
+            for (const key of ['SystemRoot', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP']) {
+                if (process.env[key]) {
+                    env[key] = process.env[key]
+                }
+            }
+            const cloned = spawnSync(git, ['clone', '--quiet', '--no-checkout', '--shared', root, source], {
+                env,
+                encoding: 'utf8',
+            })
+            assert.equal(cloned.status, 0, cloned.stderr)
+            const checkout = spawnSync(git, ['rev-parse', 'HEAD'], { cwd: source, env, encoding: 'utf8' })
+            assert.equal(checkout.status, 0, checkout.stderr)
+            const version = spawnSync(process.execPath, [npm, '--version'], { env, encoding: 'utf8' })
+            assert.equal(version.status, 0, version.stderr)
+            const npmVersion = version.stdout.trim()
+            const module = path.join(source, 'mcp-ssh')
+            fs.mkdirSync(path.join(module, 'node_modules'), { recursive: true })
+            fs.mkdirSync(path.join(module, 'run-artifacts'))
+            fs.writeFileSync(path.join(source, '.gitignore'), 'node_modules/\n**/run-artifacts/\n')
+            const pkg = {
+                name: 'validation-lifecycle',
+                version: '1.0.0',
+                private: true,
+                scripts: {
+                    prepare: 'npm run build',
+                    build: 'npm run clean && node probe.cjs "argument with spaces" "目录"',
+                    clean: 'npm --version > run-artifacts/npm-version.txt',
+                },
+            }
+            fs.writeFileSync(path.join(module, 'package.json'), JSON.stringify(pkg))
+            fs.writeFileSync(
+                path.join(module, 'package-lock.json'),
+                JSON.stringify({
+                    name: pkg.name,
+                    version: pkg.version,
+                    lockfileVersion: 3,
+                    packages: { '': { name: pkg.name, version: pkg.version } },
+                })
+            )
+            const recordFile = path.join(module, 'run-artifacts/consumer.json')
+            fs.writeFileSync(
+                path.join(module, 'probe.cjs'),
+                `const fs = require('node:fs');
+fs.writeFileSync('run-artifacts/consumer.json', JSON.stringify({
+    npmVersion: fs.readFileSync('run-artifacts/npm-version.txt', 'utf8').trim(),
+    node: process.execPath, args: process.argv.slice(2),
+    PATH: process.env.Path ?? process.env.PATH, modules: process.env.PSModulePath
+}));
+${mode === 'cancelled' ? 'setInterval(() => {}, 1000)' : mode === 'failed' ? 'process.exit(17)' : ''}\n`
+            )
+            const args = options(directory, {
+                profile: undefined,
+                module: 'mcp-ssh',
+                phase: 'setup',
+                expectedCommit: checkout.stdout.trim(),
+                allowDirty: true,
+            })
+            const testConfig = { ...config, npmBuild: { node: process.versions.node, minimumNpm: npmVersion } }
+            const before = temporaryDirectories()
+            if (mode === 'report-error') {
+                fs.mkdirSync(args.output)
+                await assert.rejects(validate(args, { root: source, config: testConfig, env }), /rename/)
+                assert.equal(fs.existsSync(recordFile), false)
+            } else {
+                const controller = new AbortController()
+                const pending = validate(args, { root: source, config: testConfig, env, signal: controller.signal })
+                if (mode === 'cancelled') {
+                    try {
+                        const deadline = Date.now() + 15000
+                        while (!fs.existsSync(recordFile) && Date.now() < deadline) {
+                            await delay(10)
+                        }
+                        assert.ok(fs.existsSync(recordFile), 'Lifecycle readiness must precede cancellation')
+                    } finally {
+                        controller.abort()
+                    }
+                }
+                const result = await pending
+                assert.equal(result.status, mode === 'passed' ? 'setup_complete' : mode)
+                assert.equal(result.actualVersions.npm, npmVersion)
+                const consumer = JSON.parse(fs.readFileSync(recordFile, 'utf8'))
+                assert.equal(consumer.npmVersion, npmVersion)
+                assert.equal(consumer.node, process.execPath)
+                assert.deepEqual(consumer.args, ['argument with spaces', '目录'])
+                assert.equal(consumer.modules, env.PSModulePath)
+                const launcher = consumer.PATH.split(path.delimiter).find((entry) =>
+                    path.basename(entry).startsWith('validation-npm-')
+                )
+                assert.ok(launcher, 'Bare npm must consume the validation-owned launcher')
+                assert.equal(fs.existsSync(launcher), false)
+            }
+            assert.deepEqual(temporaryDirectories(), before)
+        })
+    }
 })
 
 test('full plan keeps original automated coverage and Windows dual shell History paths', () => {

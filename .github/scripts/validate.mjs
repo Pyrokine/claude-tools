@@ -9,16 +9,18 @@ import {
     existsSync,
     lstatSync,
     mkdirSync,
+    mkdtempSync,
     openSync,
     readFileSync,
     readlinkSync,
     realpathSync,
+    rmSync,
     statSync,
     writeFileSync,
     writeSync,
 } from 'node:fs'
 import { rename } from 'node:fs/promises'
-import { arch, platform, release } from 'node:os'
+import { arch, platform, release, tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -102,7 +104,7 @@ function environmentValue(env, name) {
     return env[Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase())]
 }
 
-export function nodeEnvironment(env, nodePath = process.execPath) {
+export function nodeEnvironment(env, nodePath = process.execPath, npmDirectory) {
     const result = { ...env }
     const keys = Object.keys(result).filter((key) => key.toLowerCase() === 'path')
     const key = keys[0] ?? 'PATH'
@@ -110,7 +112,9 @@ export function nodeEnvironment(env, nodePath = process.execPath) {
     for (const duplicate of keys.slice(1)) {
         delete result[duplicate]
     }
-    result[key] = `${path.dirname(nodePath)}${path.delimiter}${value}`
+    result[key] = [npmDirectory, path.dirname(nodePath), value]
+        .filter((entry) => entry !== undefined)
+        .join(path.delimiter)
     return result
 }
 
@@ -153,6 +157,35 @@ export function resolveNpmCli({
         if (existsSync(candidate)) {
             const resolved = realpathSync(candidate)
             if (path.basename(resolved) === 'npm-cli.js' && statSync(resolved).isFile()) {
+                const prefixScript = path.join(path.dirname(resolved), 'npm-prefix.js')
+                if (
+                    candidate !== env.npm_execpath &&
+                    candidate !== npmPath &&
+                    npmPath &&
+                    existsSync(npmPath) &&
+                    existsSync(prefixScript) &&
+                    /\bNPM_PREFIX_JS\s*=/i.test(readFileSync(npmPath, 'utf8'))
+                ) {
+                    const prefix = execFileSync(nodePath, [prefixScript], {
+                        env,
+                        encoding: 'utf8',
+                        timeout: 10000,
+                        windowsHide: true,
+                    }).trim()
+                    assert.ok(
+                        path.isAbsolute(prefix) && !/[\r\n]/.test(prefix),
+                        'npm prefix helper must return one absolute path'
+                    )
+                    const globalCli = path.join(prefix, 'node_modules/npm/bin/npm-cli.js')
+                    if (existsSync(globalCli)) {
+                        const globalResolved = realpathSync(globalCli)
+                        assert.ok(
+                            path.basename(globalResolved) === 'npm-cli.js' && statSync(globalResolved).isFile(),
+                            'Global npm CLI must be an npm-cli.js file'
+                        )
+                        return globalResolved
+                    }
+                }
                 return resolved
             }
         }
@@ -687,7 +720,7 @@ export async function validate(options, { root = ROOT, config = loadConfig(), en
     const childEnv = nodeEnvironment(env)
     const tools = {
         node: process.execPath,
-        npm: resolveNpmCli({ env: childEnv }),
+        npm: resolveNpmCli({ env }),
         git: resolveExecutable('git', childEnv),
     }
     if (!options.module) {
@@ -804,17 +837,41 @@ export async function validate(options, { root = ROOT, config = loadConfig(), en
             assert.equal(final.dirty, source.dirty, 'Source status changed during validation')
         },
     }
-    await saveResult(options.output, result)
-    await executeSteps([start, platformStep, ...steps, end], {
-        env: childEnv,
-        signal,
-        logDirectory,
-        onStep(step, completed) {
-            result.steps = [...completed]
-            console.log(`[${step.status}] ${step.id}${step.reason ? `: ${step.reason}` : ''}`)
-            return saveResult(options.output, result)
-        },
-    })
+    const npmDirectory = mkdtempSync(path.join(tmpdir(), 'validation-npm-'))
+    try {
+        const commandEnv = nodeEnvironment(env, tools.node, npmDirectory)
+        if (tools.npm) {
+            const shellArgs = [tools.node, tools.npm].map((value) => {
+                const filename = process.platform === 'win32' ? value.replaceAll('\\', '/') : value
+                return `'${filename.replaceAll("'", "'\\''")}'`
+            })
+            writeFileSync(path.join(npmDirectory, 'npm'), `#!/bin/sh\nexec ${shellArgs.join(' ')} "$@"\n`, {
+                mode: 0o700,
+            })
+            if (process.platform === 'win32') {
+                commandEnv.VALIDATION_NODE = tools.node
+                commandEnv.VALIDATION_NPM = tools.npm
+                // Environment expansion keeps Unicode paths independent of cmd.exe's code page.
+                writeFileSync(
+                    path.join(npmDirectory, 'npm.cmd'),
+                    '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%VALIDATION_NODE%" "%VALIDATION_NPM%" %*\r\n'
+                )
+            }
+        }
+        await saveResult(options.output, result)
+        await executeSteps([start, platformStep, ...steps, end], {
+            env: commandEnv,
+            signal,
+            logDirectory,
+            onStep(step, completed) {
+                result.steps = [...completed]
+                console.log(`[${step.status}] ${step.id}${step.reason ? `: ${step.reason}` : ''}`)
+                return saveResult(options.output, result)
+            },
+        })
+    } finally {
+        rmSync(npmDirectory, { recursive: true, force: true })
+    }
     result.status = resultStatus(result.steps, options.phase)
     result.complete = options.phase !== 'setup' && result.status === 'passed'
     result.completedAt = new Date().toISOString()
