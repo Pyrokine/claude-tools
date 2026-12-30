@@ -73,6 +73,11 @@ jobs:
                       mcp-chrome/extension/package-lock.json
                       mcp-ssh/package-lock.json
 
+            - name: Install fixed npm CLI
+              env:
+                  NPM_VERSION: ${{ matrix.npm }}
+              run: npm install --global "npm@$NPM_VERSION" --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org
+
             - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
               with:
                   python-version: ${{ matrix.python }}

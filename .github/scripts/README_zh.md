@@ -6,14 +6,16 @@
 
 ## 每次发版的执行顺序
 
-发版准备完成时，执行者应交付已经生成的本地候选提交和完整 SHA，随后按当次授权执行推送、远端验证与发布
+发版准备完成时，执行者交付已经生成的本地候选提交和完整 SHA；完整发版继续完成已获授权的远端验证与发布，随后安装正式成品到本机，并核对实际消费者加载的版本，用户仅要求准备或明确排除安装时，按指定范围交付
 
-1. 记录实际发布基线、完整变更和模块版本，在独立源码、HOME、依赖与构建目录中准备候选，核对 MCP 与 Extension 实际加载身份
+1. 记录实际发布基线、完整变更和模块版本，在独立源码、HOME、依赖与构建目录中准备候选，核对候选 MCP 与 Extension 实际加载身份，隔离验收期间保持日用启动入口和已安装 Extension 不变
 2. 使用下节的共用入口完成 Linux 常规、Linux 最低工具链及 Windows 原生检查，分别保留 setup 和 verify 结果
 3. 沿各模块指导的用例 ID 执行 agent 验收，检查公开回执、独立原生观察、文件或页面副作用及资源终态，保留已通过且输入与条件未变的有效证据
 4. 对条件用例先取得指导列出的前提，执行者自行准备可用的独立环境，实际前提缺失时记录具体原因；长期限制按对应附录登记，FAIL 和未解释的跳过会阻止发布
 5. 完成本次变化所需的评审、版本与双语说明、实际包内容和隐私检查，冻结候选；修复后只重验受影响项目，其他有效证据继续使用
-6. 按完整功能生成本地候选提交，核对提交前后的终态内容和文件模式，交付实际 SHA、提交清单、版本、验收摘要、未验证条件和拟执行的远端操作，在此等待对外操作确认
+6. 按完整功能生成本地候选提交，核对提交前后的终态内容和文件模式，交付实际完整 SHA、提交清单、版本、验收摘要、未验证条件和拟执行的远端操作，在此等待对外操作确认
+7. 取得该 SHA 和操作范围的授权后，推送候选，完成同 SHA 的远端验证、已批准 npm 包的发布及 registry 核对，再完成已获授权的 tag 与 Release 操作
+8. 发布成功后，按下文的安装步骤处理本次范围内的模块，保留既有启动路径和恢复副本，分别交付磁盘安装、新进程身份与当前宿主实际激活的结果
 
 | 类型               | 执行范围                                                                                             | 入口与判据                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
@@ -115,6 +117,64 @@ gh workflow run release.yml \
 
 npm 工作流保留独立的 tarball 构建检查和 OIDC 发布 job，开启任一发布开关时，要求批准 SHA 的成功 Release 候选
 两个开关均为 false 时，既有包检查和真实 OIDC 验证可独立执行；授权、registry 验证及 tag 顺序见[维护者发布指导](../../README_zh.md#维护者-npm-发布)
+
+## 安装正式成品并核对实际激活
+
+沿用完整发版请求已经覆盖的安装授权，已授权安装根目录内的新版本子目录继续按原授权执行；只有变更安装根目录、增加权限或执行已有授权以外的中断时，才确认缺少部分，隔离候选验收提供可复用的验证证据，发布阶段仍需完成下列本机安装与实际激活核对
+
+### 准备版本化安装目录
+
+1. 使用已批准模块精确版本的正式 npm tarball，核对 registry 的 `gitHead` 等于 `APPROVED_FULL_SHA`，按 registry 和发布记录核验 tarball 完整性，再核对包内名称、版本与 `gitHead`；已下载且身份仍适用的正式成品直接复用
+2. 从已批准的 `RELEASE_TAG` 选择匹配本机 OS 和架构的 History 归档，核对 tag 提交、归档摘要与原生构建身份和同 SHA 成功候选记录一致，使用这些已核验的发布二进制作为安装输入
+3. 使用已授权的仓外安装根目录 `INSTALL_ROOT`，例如 `$HOME/.local/share/claude-tools`，在 `$INSTALL_ROOT/releases/$RELEASE_TAG/$APPROVED_FULL_SHA` 创建新的空版本目录，并创建 `history` 子目录，保留旧版本安装目录与依赖锁文件用于恢复；`RELEASE_DIR` 指向该绝对路径，`CHROME_TGZ`、`SSH_TGZ` 和 `HISTORY_ARCHIVE` 指向已核验的正式成品，Linux 中安装包内 JavaScript 及运行依赖，再解压 History 二进制：
+
+```bash
+npm install --prefix "$RELEASE_DIR" --omit=dev --include=optional --ignore-scripts \
+  --registry https://registry.npmjs.org "$CHROME_TGZ" "$SSH_TGZ"
+tar -xzf "$HISTORY_ARCHIVE" -C "$RELEASE_DIR/history"
+```
+
+每份下载归档分别保存在新的独立目录中，安装命令在可信工作目录执行，Chrome Server 与 Extension 使用同一 npm 包并保持同版；替换启动入口前，核对安装后的包清单、Extension manifest 和 History `build-info`
+
+### 保留启动路径与恢复方法
+
+已有源码目录布局的安装保持以下四个入口和 MCP 启动参数，第一列为相对既有仓库的路径，目标位于已核验的版本目录中
+
+| 既有入口                                               | 版本化目标                                                      | 使用方           |
+| ------------------------------------------------------ | --------------------------------------------------------------- | ---------------- |
+| `mcp-chrome/dist`                                      | `$RELEASE_DIR/node_modules/@pyrokine/mcp-chrome/dist`           | Chrome Server    |
+| `mcp-chrome/extension/dist`                            | `$RELEASE_DIR/node_modules/@pyrokine/mcp-chrome/extension/dist` | 已安装 Extension |
+| `mcp-ssh/dist`                                         | `$RELEASE_DIR/node_modules/@pyrokine/mcp-ssh/dist`              | SSH Server       |
+| `mcp-claude-history/target/release/mcp-claude-history` | `$RELEASE_DIR/history/mcp-claude-history`                       | History Server   |
+
+替换前记录各入口的对象类型、权限、链接目标、备份位置和准确恢复命令，通过改名保留原目录、文件或链接，旧版本目录继续保留；Linux 中将 `ENTRY` 设为一个既有入口的绝对路径，`TARGET` 设为已核验目标的绝对路径，`BACKUP_ROOT` 指向已存在的仓外恢复目录，与 `ENTRY` 位于同一文件系统，改名前通过 `stat -c %d` 比较文件系统 ID，再在该目录中预留唯一目录：
+
+```bash
+SWAP_DIR=$(mktemp -d "$BACKUP_ROOT/entry.XXXXXXXX") &&
+  ln -s -- "$TARGET" "$SWAP_DIR/released" &&
+  mv -T -- "$ENTRY" "$SWAP_DIR/original" &&
+  if ! mv -T -- "$SWAP_DIR/released" "$ENTRY"; then
+    mv -T -- "$SWAP_DIR/original" "$ENTRY"
+    false
+  fi
+```
+
+每个入口分别保存自己的 `SWAP_DIR`，最后一次改名失败时，执行原入口恢复并返回失败，检查恢复结果后继续；后续安装检查失败时，逐个恢复所有已变更入口，新链接另行保留供排查：
+
+```bash
+mv -T -- "$ENTRY" "$SWAP_DIR/installed" &&
+  mv -T -- "$SWAP_DIR/original" "$ENTRY"
+```
+
+保持 Extension 原安装路径、用户页面、登录态和其他会话进程，后续构建继续使用与日用入口隔离的目录
+
+### 分别验收磁盘、新进程和当前宿主
+
+- **磁盘安装**：解析四个入口，核对包与 Extension 版本，执行已安装 History 二进制的 `build-info`，版本、完整 commit、target、release profile 和 clean 身份与已批准的正式成品一致
+- **新进程**：按原 MCP 命令与参数启动独立 stdio 进程，沿模块指导执行 `initialize`、`notifications/initialized` 和 `tools/list`，核对 Server 名称、版本与工具 schema；比较 History `history_build_info` 与已安装二进制的 CLI `build-info`，结束自有探测进程
+- **当前宿主**：单独记录当前会话已加载的身份，宿主提供受支持的 reconnect 或定向重载，且已有授权覆盖时，执行后重新核对该会话；沿受支持且已授权的路径重载 Extension，检查其自动发现并连接已安装 Server，`browse { action: "connect" }` 应返回 `extension.helloReceived=true`、`extension.bundleStatus="match"`，活动与预期 bundle hash 相同，正常重连无需 popup 授权或手动点击连接
+
+宿主无法安全重载时，保留已验证的安装，明确交付“已安装，待激活”、当前实际加载身份，以及尚需执行的具体宿主重连或重启动作；重启需要额外中断授权时，仅暂停激活步骤，完整交付列出正式 SHA 与版本、实际入口目标、恢复命令、磁盘与新进程结果，以及当前宿主／Extension 的实际结果或剩余激活条件，同候选有效回归证据继续复用，安装只增加上述定向核对
 
 ## 维护共用入口
 

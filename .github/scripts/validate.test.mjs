@@ -68,6 +68,51 @@ test('shared matrices retain four profiles, exact tools and native target aliase
     assert.throws(() => matrixFor(config, 'other'))
 })
 
+test('npm workflow reads both fixed tools from the shared build configuration', () => {
+    const workflow = fs.readFileSync(path.join(root, '.github/workflows/npm-publish.yml'), 'utf8')
+    const readers = [...workflow.matchAll(/^\s+run: node -p "(.+)" >> "\$GITHUB_OUTPUT"$/gm)]
+    assert.equal(readers.length, 2)
+    for (const [, expression] of readers) {
+        const result = spawnSync(process.execPath, ['-p', expression], { cwd: root, encoding: 'utf8' })
+        assert.equal(result.status, 0, result.stderr)
+        const values = Object.fromEntries(
+            result.stdout
+                .trim()
+                .split('\n')
+                .map((line) => line.split('='))
+        )
+        assert.deepEqual(values, config.npmBuild)
+    }
+    assert.equal(workflow.match(/NPM_VERSION: \$\{\{ steps\.toolchain\.outputs\.minimumNpm \}\}/g)?.length, 2)
+    assert.equal(workflow.match(/npm install --global "npm@\$NPM_VERSION"/g)?.length, 2)
+    const check = workflow.match(
+        /const version = execFileSync\('npm',[\s\S]+?(?=\s+for \(const key of \['NPM_TOKEN')/
+    )?.[0]
+    assert.ok(check)
+    for (const version of [config.npmBuild.minimumNpm, '11.5.1', '0.0.0', '999.0.0']) {
+        const script = `import fs from 'node:fs'; import assert from 'node:assert/strict';
+const execFileSync = () => ${JSON.stringify(version)};
+${check}`
+        const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+            cwd: root,
+            encoding: 'utf8',
+        })
+        assert.equal(result.status, version === config.npmBuild.minimumNpm ? 0 : 1, result.stderr)
+    }
+})
+
+test('native workflows and Linux images install the configured npm independently of bundled npm', () => {
+    const workflow = fs.readFileSync(path.join(root, '.github/workflows/windows-tests.yml'), 'utf8')
+    assert.match(workflow, /NPM_VERSION: \$\{\{ matrix\.npm \}\}/)
+    assert.match(workflow, /npm install --global "npm@\$NPM_VERSION"/)
+    const dockerfile = fs.readFileSync(path.join(root, '.github/scripts/Dockerfile.validation'), 'utf8')
+    assert.match(dockerfile, /npm install --global "npm@\$\{NPM_VERSION\}"/)
+    assert.match(dockerfile, /test "\$\(npm --version\)" = "\$\{NPM_VERSION\}"/)
+    const minimum = config.profiles.find((profile) => profile.id === 'linux-minimum')
+    assert.equal(minimum.node, '22.22.2')
+    assert.equal(minimum.npm, '10.9.7')
+})
+
 test('config rejects duplicates, incomplete targets and nonexact tool versions', (t) => {
     const directory = fixture(t)
     const filename = path.join(directory, 'validation.json')
@@ -426,21 +471,79 @@ test('cancellation after child readiness stops the actual child', async (t) => {
     assert.equal(result.status, 'cancelled')
 })
 
-test('package validation retains required Chrome and SSH build output', (t) => {
+test('package validation retains Chrome and SSH requirements across npm JSON formats', (t) => {
     const directory = fixture(t)
-    const module = 'mcp-chrome'
-    fs.mkdirSync(path.join(directory, module))
-    fs.writeFileSync(
-        path.join(directory, module, 'package.json'),
-        JSON.stringify({ name: '@example/chrome', version: '1.0.0' })
-    )
-    const files = ['dist/index.js', 'extension/dist/manifest.json', 'scripts/start-chrome.ps1'].map((entry) => ({
-        path: entry,
-    }))
-    const output = { stdout: JSON.stringify([{ name: '@example/chrome', version: '1.0.0', files }]) }
-    assert.equal(checkPackage(directory, module, output).requiredFiles.length, 3)
-    output.stdout = JSON.stringify([{ name: '@example/chrome', version: '1.0.0', files: files.slice(0, 1) }])
-    assert.throws(() => checkPackage(directory, module, output), /missing/)
+    for (const module of ['mcp-chrome', 'mcp-ssh']) {
+        const pkg = { name: `@example/${module}`, version: '1.0.0' }
+        fs.mkdirSync(path.join(directory, module))
+        fs.writeFileSync(path.join(directory, module, 'package.json'), JSON.stringify(pkg))
+        const files = ['dist/index.js']
+        if (module === 'mcp-chrome') {
+            files.push('extension/dist/manifest.json', 'scripts/start-chrome.ps1')
+        }
+        const pack = { ...pkg, files: files.map((entry) => ({ path: entry })) }
+        for (const wrap of [
+            (record) => [record],
+            (record) => ({ [record.name]: record }),
+            (record) => ({ 'package.tgz': record }),
+        ]) {
+            const output = { stdout: JSON.stringify(wrap(pack)) }
+            assert.equal(checkPackage(directory, module, output).requiredFiles.length, files.length)
+            for (const file of files) {
+                output.stdout = JSON.stringify(
+                    wrap({ ...pack, files: pack.files.filter((entry) => entry.path !== file) })
+                )
+                assert.throws(() => checkPackage(directory, module, output), /missing/)
+            }
+            for (const field of ['name', 'version']) {
+                output.stdout = JSON.stringify(wrap({ ...pack, [field]: 'mismatch' }))
+                assert.throws(() => checkPackage(directory, module, output), /differs from source/)
+            }
+        }
+        for (const records of [[], {}, [pack, pack], { first: pack, second: pack }]) {
+            assert.throws(
+                () => checkPackage(directory, module, { stdout: JSON.stringify(records) }),
+                /Expected one npm package/
+            )
+        }
+    }
+})
+
+test('npm workflow parses the final pack record after lifecycle output', () => {
+    const workflow = fs.readFileSync(path.join(root, '.github/workflows/npm-publish.yml'), 'utf8')
+    const parser = workflow.match(
+        /const log = fs\.readFileSync\(process\.env\.PACK_LOG, 'utf8'\);[\s\S]*?const \[pack\] = records;/
+    )?.[0]
+    assert.ok(parser, 'The test must execute the actual workflow pack parser')
+    const script = `
+        import assert from 'node:assert/strict';
+        const fs = { readFileSync: () => process.env.PACK_LOG_CONTENT };
+        ${parser}
+        process.stdout.write(JSON.stringify(pack));
+    `
+    const pack = {
+        name: '@example/chrome',
+        version: '1.0.0',
+        filename: 'package.tgz',
+        files: [{ path: 'dist/index.js' }],
+    }
+    for (const records of [[pack], { [pack.name]: pack }, { [pack.filename]: pack }]) {
+        for (const prefix of ['', '{\n  "added": 0\n}\n> synthetic prepack\n> synthetic build\n']) {
+            const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+                encoding: 'utf8',
+                env: { ...process.env, PACK_LOG_CONTENT: prefix + JSON.stringify(records, null, 2) + '\n' },
+            })
+            assert.equal(result.status, 0, result.stderr)
+            assert.deepEqual(JSON.parse(result.stdout), pack)
+        }
+    }
+    for (const records of [[], {}, [pack, pack], { first: pack, second: pack }]) {
+        const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+            encoding: 'utf8',
+            env: { ...process.env, PACK_LOG_CONTENT: JSON.stringify(records) },
+        })
+        assert.notEqual(result.status, 0, 'The workflow must reject empty and multiple packages')
+    }
 })
 
 test('final status distinguishes incomplete setup, failures and cancellations', () => {

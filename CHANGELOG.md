@@ -1,5 +1,87 @@
 # Changelog
 
+## v1.24.0 - 2026-12-30
+
+## Versions
+
+- mcp-claude-history: 2.4.1 → 2.4.2
+- mcp-chrome Server and Extension: 4.1.0 → 4.1.1
+- mcp-ssh: 4.0.1 → 4.0.2
+
+## What's Changed
+
+### mcp-claude-history
+
+- fix: Describe `context` and `trace` CLI `--max-total` as the UTF-8 byte budget for the complete compact JSON response. `--max-content` continues to measure characters
+- fix: Reduce repeated work-state checks during large-record text output
+- fix: Identify the failed path and step in Windows permission errors
+- chore: Update `rmcp` to 3.17.1, `tokio` to 1.55.1 and `libc` to 0.2.192, and refresh transitive dependencies
+
+### mcp-chrome
+
+- fix: Attempt a bounded final page read after a navigation wait times out and return the available page state with the original timeout result
+- fix: Keep page-lock queues and target preparation within the original wait deadline; reserve the extra time for target restoration and the final read
+- fix: Restore the default page and frame when explicit-target preparation is cancelled, including cancellation immediately after page selection is acknowledged
+- chore: Update `ws` to 8.23.4, `typescript-eslint` to 8.79.0, Stylelint to 18.3.0 and Vite to 8.4.6, and refresh transitive dependencies
+
+### mcp-ssh
+
+- fix: Preserve `agent="pageant"` window authentication after the ssh2 2.0 update, including jump hosts. Local Windows PowerShell must be able to run `Add-Type`
+- fix: Stop pending channel input on cancellation, timeout or forced cleanup while keeping other commands on the same SSH connection available
+- chore: Update `ssh2` to 2.0.0 and `typescript-eslint` to 8.79.0, refresh transitive dependencies, and approve the reviewed `ssh2@2.0.0` and `cpu-features@0.0.10` optional build scripts for npm 12 source installations
+- docs: Distinguish complete Windows management output from process exit and stream EOF, and check process creation times when following parent PIDs
+
+### Repository validation
+
+- chore: Update the current validation profiles to Node.js 26.15.1, npm 12.2.3, Rust 1.101.0 and Python 3.15.3; retain the minimum supported toolchain profile
+- fix: Install the configured npm version explicitly in Docker and CI, and use the same npm configuration for package building and authentication
+- fix: Keep the root-run npm installation cache in the temporary download directory so the validation account creates and owns its home
+- fix: Accept npm 10 array and npm 12 object package reports; parse the final package result after lifecycle output in the publish workflow
+- chore: Update `softprops/action-gh-release` to v3.1.1
+- docs: Document installation of published artifacts through the existing startup paths, recovery, and separate disk, process and current-host activation checks
+
+---
+
+## 版本
+
+- mcp-claude-history：2.4.1 → 2.4.2
+- mcp-chrome Server 和 Extension：4.1.0 → 4.1.1
+- mcp-ssh：4.0.1 → 4.0.2
+
+## 更新内容
+
+### mcp-claude-history
+
+- fix: `context` 和 `trace` 的 CLI 帮助将 `--max-total` 说明为完整紧凑 JSON 响应的 UTF-8 字节预算，`--max-content` 继续按字符计量
+- fix: 写出大记录正文时，减少重复的工作状态检查
+- fix: Windows 权限验证失败时指出具体路径和步骤
+- chore: 将 `rmcp` 升级到 3.17.1，`tokio` 升级到 1.55.1，`libc` 升级到 0.2.192，并更新传递依赖
+
+### mcp-chrome
+
+- fix: 导航等待超时后，在独立限时内尝试读取最终页面状态，与原超时结果一同返回
+- fix: 页面锁排队和目标准备继续使用原等待期限，额外时间用于恢复目标和最终读取
+- fix: 指定其他页面的准备阶段被取消时，恢复原默认页和 frame，覆盖页面选择刚获回执时的取消
+- chore: 将 `ws` 升级到 8.23.4，`typescript-eslint` 升级到 8.79.0，Stylelint 升级到 18.3.0，Vite 升级到 8.4.6，并更新传递依赖
+
+### mcp-ssh
+
+- fix: 升级 ssh2 2.0 后，`agent="pageant"` 继续通过 Pageant 窗口认证，包含跳板主机；本机 Windows PowerShell 需要能执行 `Add-Type`
+- fix: 请求取消、超时或强制清理时，停止发送仍在等待的通道输入，同一 SSH 连接的其他命令继续可用
+- chore: 将 `ssh2` 升级到 2.0.0，`typescript-eslint` 升级到 8.79.0，更新传递依赖，npm 12 源码安装精确批准已审查的 `ssh2@2.0.0` 和 `cpu-features@0.0.10` 可选构建脚本
+- docs: 区分 Windows 管理命令的完整输出、进程退出和流 EOF，沿父 PID 检查进程创建时间
+
+### 仓库验收
+
+- chore: 常规验收使用 Node.js 26.15.1、npm 12.2.3、Rust 1.101.0 和 Python 3.15.3，保留最低工具链组合
+- fix: Docker 和 CI 显式安装配置指定的 npm，包构建与认证使用同一份 npm 配置
+- fix: root 安装 npm 时使用下载临时目录保存缓存，由验收账户创建并拥有自己的主目录
+- fix: 包检查与发布材料解析兼容 npm 10 数组和 npm 12 对象结果，发布工作流从生命周期输出后读取最终包清单
+- chore: 将 `softprops/action-gh-release` 升级到 v3.1.1
+- docs: 写明发布后安装正式成品的步骤，保留既有启动入口和恢复方法，分别核对磁盘、新进程和当前宿主实际激活
+
+**Full Changelog**: https://github.com/Pyrokine/claude-tools/compare/v1.23.0...v1.24.0
+
 ## v1.23.0 - 2026-12-18
 
 ## Versions

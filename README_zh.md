@@ -58,11 +58,11 @@ claude mcp add mcp-claude-history -- mcp-claude-history --mcp
 
 ## 子模块版本
 
-- mcp-claude-history 2.4.1：分页查看来源目录、读取 Workflow 子会话、检查普通搜索的来源一致性
+- mcp-claude-history 2.4.2：在 CLI 帮助中明确响应预算的 UTF-8 字节单位，更新依赖
 
-- mcp-chrome 4.1.0：在后台截取受控页画面，直接保存 CDP 截图，查看等待网络空闲超时时的页面加载状态
+- mcp-chrome 4.1.1：导航等待超时后读取可用的最终页面状态，取消访问指定页时恢复默认页和 frame
 
-- mcp-ssh 4.0.1：指定远端脚本暂存目录、区分文本读取错误、在远端计算 SHA-256 进行校验
+- mcp-ssh 4.0.2：升级 ssh2 2.0 后保留 Pageant 认证，取消或超时后停止发送缓冲输入
 
 - skill-elenchus 1.2.0：差异、完整快照和设计范围，证据分级与共享评审预算
 

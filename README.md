@@ -58,11 +58,11 @@ Each subdirectory README includes source build instructions and client-specific 
 
 ## Module versions
 
-- mcp-claude-history 2.4.1: Paged source catalogs, Workflow agent sessions, and consistency checks for ordinary searches
+- mcp-claude-history 2.4.2: CLI help with explicit UTF-8 response-budget units and updated dependencies
 
-- mcp-chrome 4.1.0: Background tab capture, CDP screenshot files, and page load status on network idle timeouts
+- mcp-chrome 4.1.1: Available final page state after navigation wait timeouts and default page/frame restoration when page selection is cancelled
 
-- mcp-ssh 4.0.1: An explicit remote script staging directory, clearer text read errors, and remote SHA-256 verification
+- mcp-ssh 4.0.2: Pageant authentication with ssh2 2.0 and stopped buffered input on cancellation or timeout
 
 - skill-elenchus 1.2.0: Diff, snapshot and design scopes, evidence levels, and shared review budgets
 

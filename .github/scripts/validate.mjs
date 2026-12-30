@@ -421,7 +421,7 @@ function atLeast(version, minimum) {
 
 export function checkPackage(root, module, output) {
     const pkg = JSON.parse(readFileSync(path.join(root, module, 'package.json'), 'utf8'))
-    const records = JSON.parse(output.stdout)
+    const records = Object.values(JSON.parse(output.stdout))
     assert.equal(records.length, 1, 'Expected one npm package')
     const [pack] = records
     assert.equal(pack.name, pkg.name, 'Package name differs from source')

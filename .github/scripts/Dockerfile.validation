@@ -51,6 +51,8 @@ RUN set -eu; \
     mkdir /opt/node; \
     tar -xJf "${download}/${archive}" -C /opt/node --strip-components=1; \
     test "$(node --version)" = "v${NODE_VERSION}"; \
+    npm install --global "npm@${NPM_VERSION}" --ignore-scripts --no-audit --no-fund \
+        --cache "${download}/npm-cache" --registry https://registry.npmjs.org; \
     test "$(npm --version)" = "${NPM_VERSION}"; \
     rm -rf "$download"
 
