@@ -25,14 +25,18 @@ export async function withPageResponse<T extends ToolResponse>(
     creatingPage = false,
     deadline?: number,
     signal?: AbortSignal,
-    independentMetadata = false
+    independentMetadata = false,
+    afterTimeout?: number
 ): Promise<T> {
+    const requestDeadline = deadline === undefined ? undefined : deadline + (afterTimeout ?? 0)
     const withContext = independentMetadata
         ? session.withMetadataContext.bind(session)
         : session.withTabLock.bind(session)
     return withContext(
         async () => {
-            const remaining = () => (deadline === undefined ? undefined : remainingNavigationTimeout(deadline))
+            let contextDeadline = deadline
+            const remaining = () =>
+                contextDeadline === undefined ? undefined : remainingNavigationTimeout(contextDeadline)
             const defaultTargetIdBefore = session.getCurrentTargetId()
             const targetIdBefore = creatingPage ? null : (targetId ?? defaultTargetIdBefore)
             let before: Snapshot | null = null
@@ -42,7 +46,12 @@ export async function withPageResponse<T extends ToolResponse>(
             let beforeReadFailed = false
             try {
                 try {
-                    before = targetIdBefore ? await session.getPageSnapshot(targetIdBefore, remaining()) : null
+                    const readBefore = () => session.getPageSnapshot(targetIdBefore!, remaining())
+                    before = targetIdBefore
+                        ? afterTimeout !== undefined && deadline !== undefined
+                            ? await session.withRequestDeadline(readBefore, deadline)
+                            : await readBefore()
+                        : null
                 } catch (error) {
                     beforeReadFailed = true
                     // noinspection ExceptionCaughtLocallyJS -- 外层保留读取阶段，随后统一生成页面上下文
@@ -54,6 +63,9 @@ export async function withPageResponse<T extends ToolResponse>(
             } catch (error) {
                 failure = error
                 failed = true
+            }
+            if (afterTimeout !== undefined) {
+                contextDeadline = Math.min(requestDeadline ?? Infinity, Date.now() + afterTimeout)
             }
             const first = response?.content[0]
             const data: unknown = first?.type === 'text' ? JSON.parse(first.text) : null
@@ -83,8 +95,8 @@ export async function withPageResponse<T extends ToolResponse>(
                     signal?.throwIfAborted()
                     session.assertRequestActive?.()
                     if (
-                        (failed && getErrorSource(failure) === 'budget') ||
-                        (deadline !== undefined && Date.now() >= deadline)
+                        (afterTimeout === undefined && failed && getErrorSource(failure) === 'budget') ||
+                        (contextDeadline !== undefined && Date.now() >= contextDeadline)
                     ) {
                         contextError ??= '请求已结束，未继续读取页面状态'
                         return false
@@ -181,8 +193,9 @@ export async function withPageResponse<T extends ToolResponse>(
             }
             return response!
         },
-        deadline,
-        signal
+        requestDeadline,
+        signal,
+        deadline
     )
 }
 
@@ -192,15 +205,27 @@ export function withPageContext<T extends ToolResponse>(
     action: () => Promise<T>,
     deadline?: number,
     signal?: AbortSignal,
-    userAction?: UserActionKind
+    userAction?: UserActionKind,
+    afterTimeout?: number
 ): Promise<T> {
-    const run = () => session.withTabId(targetId, action, deadline)
+    const requestDeadline = deadline === undefined ? undefined : deadline + (afterTimeout ?? 0)
+    const run = () =>
+        session.withTabId(
+            targetId,
+            afterTimeout !== undefined && deadline !== undefined
+                ? () => session.withRequestDeadline(action, deadline)
+                : action,
+            deadline,
+            afterTimeout === undefined ? undefined : requestDeadline
+        )
     return withPageResponse(
         session,
         targetId,
         userAction ? () => session.withUserAction(userAction, run) : run,
         false,
         deadline,
-        signal
+        signal,
+        false,
+        afterTimeout
     )
 }

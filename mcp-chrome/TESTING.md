@@ -677,8 +677,8 @@ Inspector 的异常响应与真实 Chrome 结果分别记录；C31F11 的常规�
 `C31F6_GEOMETRY_DIAGNOSTIC` 混用，不支持的组合直接报错退出
 
 仅同阶段进程用 `--run-all-compositor-stages-before-draw` 启动 Chrome，让浏览器在绘制前完成各合成阶段
-每份工具、原生和重复原生输入均重新配置相同页面，配置期间推进虚拟时钟，输入前暂停时钟，结果注明
-`renderPhaseControl`，核对命中目标、事件参数与监听器触发时的初始位置，终点仍按 0.02 CSS px 容差逐项比较，事件次数、原始输入和等待预算保持；`nativeRepeat`、`nativeRepeatSteps` 和
+每份工具、原生和重复原生输入均重新配置相同页面，配置期间推进虚拟时钟，取得 `Page.captureScreenshot` 的实际绘制回执后再暂停时钟
+各份 PNG 基线保存到结果 JSON 路径加 `.frames` 的目录，`paintBaselines` 记录对应条件和文件；结果注明 `renderPhaseControl`，核对命中目标、事件参数与监听器触发时的初始位置，终点仍按 0.02 CSS px 容差逐项比较，事件次数、原始输入和等待预算保持；`nativeRepeat`、`nativeRepeatSteps` 和
 `nativeControl` 记录第二份原生序列、逐步快照及原生对原生比较，两份原生序列均计入实际派发次数
 
 同阶段条件覆盖 X／Y、auto／contain／none、内部到末端及末端到内部；工具与原生的差异保留原 FAIL，原生对原生出现差异时同时记录
@@ -933,7 +933,8 @@ export async function open(mode) {
     try {
         http.listen(0, '127.0.0.1'); await once(http, 'listening');
         const origin = `http://127.0.0.1:${http.address().port}`;
-        const env = { PATH: process.env.PATH, HOME: dirs.home, USERPROFILE: dirs.home, TMPDIR: dirs.tmp,
+        const env = { ...(process.env.DISPLAY ? { DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY } : {}),
+            PATH: process.env.PATH, HOME: dirs.home, USERPROFILE: dirs.home, TMPDIR: dirs.tmp,
             CHROME_PATH: process.env.CHROME_PATH, MCP_CHROME_DEVTOOLS_WORKSPACE: dirs.workspace };
         client = new Client({ name: 'owned-release-regression', version: '1' });
         transport = new StdioClientTransport({ command: process.execPath, args: [join(root, 'dist/index.js')],
@@ -2739,8 +2740,8 @@ await import(pathToFileURL(root + '/dist/index.js').href);
 1. 在 worker 原生安装 `chrome.debugger.onDetach` 监听器，记录 `{source,reason}`；为每次普通 network 读取写入唯一 `{token}` 到 `network-arm.json`，再发公开 `logs {targetId:T,type:"network",...}`，立即处理 Promise 的完成与拒绝
 2. 等待 `network-ready.json` 的 token 与本次相同，确认原生调试提示条已绘制且 Cancel 按钮位置稳定
    读取独立显示的桌面画面（可用 `xwd -root -silent -out "$TEST_WORK/cancel.xwd"`），按当前画面中的原生 Cancel 中心执行 `xdotool mousemove --sync X Y click 1`，坐标来自本次独立窗口
-   在 5000 ms 控制期限内取得当前 tab 的真实 `reason="canceled_by_user"`，再在候选 worker 中调用 `chrome.debugger.sendCommand({tabId:Number(T)},"Page.getFrameTree")`，确认原生只读证明失败
-3. 删除本次 `network-arm.json` 释放读取，等待公开 logs 原结果，核对请求 `source="performance"`；每次 performance 普通读取重复此阶段控制
+   在 5000 ms 控制期限内取得当前 tab 的真实 `reason="canceled_by_user"`，立即删除本次 `network-arm.json` 释放读取
+3. 在候选 worker 中调用 `chrome.debugger.sendCommand({tabId:Number(T)},"Page.getFrameTree")`，确认原生只读证明失败；等待公开 logs 原结果，核对请求 `source="performance"`，每次 performance 普通读取重复此阶段控制
    条件失败时保留原生记录，释放控制并等待请求结算；手工调用 onDetach listener、API detach 或伪造 sendCommand 错误分别归受控测试
 4. 在原生页面先依次 `fetch('/mcp_missing_resource?cf-perf-safe-a')`、两次同 URL `?cf-perf-match`、`?cf-perf-safe-b`，每次 `await response.text()` 后才继续
    读取 `urlPattern:"*cf-perf-*"` 应有四项；保存两个 safe 项的顺序与 sequence，再以 `urlPattern:"*cf-perf-match",limit:1` 读取，确认 `count=1`、`totalBuffered=2`

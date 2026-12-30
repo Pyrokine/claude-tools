@@ -1562,6 +1562,26 @@ class UnifiedSessionManager {
         this.assertRequestActive()
     }
 
+    async withRequestDeadline<T>(fn: () => Promise<T>, deadline: number): Promise<T> {
+        return this.withTabLock(async () => {
+            const parent = this.tabLockContext.getStore()!
+            const scope = { ...parent, deadline: Math.min(deadline, parent.deadline ?? Infinity) }
+            try {
+                return await this.tabLockContext.run(scope, async () => {
+                    this.assertRequestActive()
+                    return fn()
+                })
+            } finally {
+                if (scope.restoreTargetAfterPreparationFailure) {
+                    parent.restoreTargetAfterPreparationFailure = true
+                }
+                if (scope.restoreTargetAfterLookup) {
+                    parent.restoreTargetAfterLookup = true
+                }
+            }
+        }, deadline)
+    }
+
     async withMetadataContext<T>(fn: () => Promise<T>, deadline?: number, signal?: AbortSignal): Promise<T> {
         const mode = this.getMode()
         return this.tabLockContext.run(
@@ -1573,7 +1593,12 @@ class UnifiedSessionManager {
         )
     }
 
-    async withTabLock<T>(fn: () => Promise<T>, deadline?: number, signal?: AbortSignal): Promise<T> {
+    async withTabLock<T>(
+        fn: () => Promise<T>,
+        deadline?: number,
+        signal?: AbortSignal,
+        queueDeadline = deadline
+    ): Promise<T> {
         signal?.throwIfAborted()
         if (this.tabLockContext.getStore()?.session === this) {
             this.assertRequestActive()
@@ -1589,7 +1614,7 @@ class UnifiedSessionManager {
         })
         let acquired = false
         try {
-            await waitForNavigationQueue(previousLock, deadline, signal)
+            await waitForNavigationQueue(previousLock, queueDeadline, signal)
             acquired = true
             signal?.throwIfAborted()
             return await this.tabLockContext.run({ session: this, deadline, signal }, async () => {
@@ -1629,148 +1654,177 @@ class UnifiedSessionManager {
      * 即使不传 tabId，也需要加锁：fn() 内调用 bridge 方法会读取 currentTabId，
      * 不加锁则并发的 withTabId(someId, ...) 可能在 fn() 执行中途修改 currentTabId
      */
-    async withTabId<T>(targetId: string | undefined, fn: () => Promise<T>, deadline?: number): Promise<T> {
-        return this.withTabLock(async () => {
-            const remaining = () => (deadline === undefined ? undefined : remainingNavigationTimeout(deadline))
-            const mode = this.getMode()
-            const scope = this.tabLockContext.getStore()!
-            if (mode !== 'none') {
-                scope.mode = mode
-            }
-            if (!targetId) {
-                const current = this.getCurrentTargetId()
-                if (current) {
-                    this.recordPageUse(current)
+    async withTabId<T>(
+        targetId: string | undefined,
+        fn: () => Promise<T>,
+        deadline?: number,
+        restorationDeadline?: number
+    ): Promise<T> {
+        return this.withTabLock(
+            async () => {
+                const remaining = () => (deadline === undefined ? undefined : remainingNavigationTimeout(deadline))
+                const mode = this.getMode()
+                const scope = this.tabLockContext.getStore()!
+                const prepare = async <R>(operation: () => Promise<R>): Promise<R> => {
+                    if (restorationDeadline === undefined || deadline === undefined) {
+                        return operation()
+                    }
+                    try {
+                        return await this.withRequestDeadline(operation, deadline)
+                    } catch (error) {
+                        scope.restoreTargetAfterPreparationFailure = true
+                        throw setErrorPageContext(error, { contextPhase: 'preparation' })
+                    }
+                }
+                if (mode !== 'none') {
+                    scope.mode = mode
+                }
+                if (!targetId) {
+                    const current = this.getCurrentTargetId()
+                    if (current) {
+                        this.recordPageUse(current)
+                    }
+                    const previousRequireExtension = this.requireExtension
+                    const previousCdpSelection = this.cdpExplicitlySelected
+                    if (mode === 'extension') {
+                        this.requireExtension = true
+                    } else if (mode === 'cdp') {
+                        this.cdpExplicitlySelected = true
+                    }
+                    try {
+                        return await fn()
+                    } finally {
+                        this.requireExtension = previousRequireExtension
+                        this.cdpExplicitlySelected = previousCdpSelection
+                    }
+                }
+                if (mode === 'none') {
+                    throw new DriverCapabilityError('浏览器未连接，无法选择目标页面')
+                }
+                const driver = mode === 'extension' ? this.extensionBridge! : getCdpSession()
+                const targets = await prepare(() => driver.listTargets(remaining()))
+                if (!targets.some((target) => (target.targetId ?? String(target.id)) === targetId)) {
+                    throw new DriverCapabilityError(`目标页面 ${targetId} 不存在于当前 ${mode} 连接`)
+                }
+                const previousId = driver.getCurrentTargetId()
+                const previousDefaultTarget = this.temporaryDefaultTarget
+                if (targetId !== previousId && !previousDefaultTarget) {
+                    this.temporaryDefaultTarget = { mode, targetId: previousId }
                 }
                 const previousRequireExtension = this.requireExtension
                 const previousCdpSelection = this.cdpExplicitlySelected
+                const previousMode = this.activeMode
                 if (mode === 'extension') {
                     this.requireExtension = true
-                } else if (mode === 'cdp') {
+                } else {
                     this.cdpExplicitlySelected = true
                 }
                 try {
-                    return await fn()
-                } finally {
-                    this.requireExtension = previousRequireExtension
-                    this.cdpExplicitlySelected = previousCdpSelection
-                }
-            }
-            if (mode === 'none') {
-                throw new DriverCapabilityError('浏览器未连接，无法选择目标页面')
-            }
-            const driver = mode === 'extension' ? this.extensionBridge! : getCdpSession()
-            const targets = await driver.listTargets(remaining())
-            if (!targets.some((target) => (target.targetId ?? String(target.id)) === targetId)) {
-                throw new DriverCapabilityError(`目标页面 ${targetId} 不存在于当前 ${mode} 连接`)
-            }
-            const previousId = driver.getCurrentTargetId()
-            const previousDefaultTarget = this.temporaryDefaultTarget
-            if (targetId !== previousId && !previousDefaultTarget) {
-                this.temporaryDefaultTarget = { mode, targetId: previousId }
-            }
-            const previousRequireExtension = this.requireExtension
-            const previousCdpSelection = this.cdpExplicitlySelected
-            const previousMode = this.activeMode
-            if (mode === 'extension') {
-                this.requireExtension = true
-            } else {
-                this.cdpExplicitlySelected = true
-            }
-            try {
-                if (targetId !== previousId) {
-                    await driver.selectPage(targetId, remaining())
-                }
-                this.activeMode = mode
-                this.recordPageUse(targetId)
-                return await fn()
-            } finally {
-                try {
-                    this.requireExtension = previousRequireExtension
-                    this.cdpExplicitlySelected = previousCdpSelection
-                    this.activeMode = previousMode
                     if (targetId !== previousId) {
-                        const restoration: TargetRestoration = {
-                            status: previousId ? 'restored' : 'cleared',
-                            previousTargetId: previousId,
-                            temporaryTargetId: targetId,
-                            currentTargetId: null,
-                        }
-                        const independentCleanup =
-                            (scope.restoreTargetAfterPreparationFailure === true ||
-                                scope.restoreTargetAfterLookup === true) &&
-                            (scope.signal?.aborted === true ||
-                                scope.budgetError !== undefined ||
-                                (scope.deadline !== undefined && Date.now() >= scope.deadline))
-                        scope.restoreTargetAfterPreparationFailure = undefined
-                        scope.restoreTargetAfterLookup = undefined
-                        const cleanupDeadline = independentCleanup ? Date.now() + 1000 : deadline
-                        const cleanupRemaining = () =>
-                            cleanupDeadline === undefined ? undefined : remainingNavigationTimeout(cleanupDeadline)
-                        await this.tabLockContext.run(
-                            independentCleanup
-                                ? {
-                                      ...scope,
-                                      signal: undefined,
-                                      deadline: cleanupDeadline,
-                                      budgetError: undefined,
-                                      userAction: undefined,
-                                      pendingPageCondition: null,
-                                      keyboardFocus: undefined,
-                                      inputCleanup: undefined,
-                                  }
-                                : scope,
-                            async () => {
-                                let clearTarget = true
-                                try {
-                                    if (previousId) {
-                                        const targets = await driver.listTargets(cleanupRemaining())
-                                        if (
-                                            targets.some(
-                                                (target) => (target.targetId ?? String(target.id)) === previousId
-                                            )
-                                        ) {
-                                            await driver.selectPage(previousId, cleanupRemaining())
-                                            clearTarget = false
-                                        } else {
-                                            restoration.status = 'previous_target_closed'
-                                        }
-                                    }
-                                } catch (error) {
-                                    restoration.status = 'failed'
-                                    restoration.error = error instanceof Error ? error.message : String(error)
-                                }
-                                if (clearTarget) {
+                        await prepare(() => driver.selectPage(targetId, remaining()))
+                    }
+                    this.activeMode = mode
+                    this.recordPageUse(targetId)
+                    return await fn()
+                } catch (error) {
+                    if (restorationDeadline !== undefined && !scope.restoreTargetAfterLookup) {
+                        scope.restoreTargetAfterPreparationFailure = true
+                        throw setErrorPageContext(error, { contextPhase: 'preparation' })
+                    }
+                    throw error
+                } finally {
+                    try {
+                        this.requireExtension = previousRequireExtension
+                        this.cdpExplicitlySelected = previousCdpSelection
+                        this.activeMode = previousMode
+                        if (targetId !== previousId) {
+                            const restoration: TargetRestoration = {
+                                status: previousId ? 'restored' : 'cleared',
+                                previousTargetId: previousId,
+                                temporaryTargetId: targetId,
+                                currentTargetId: null,
+                            }
+                            const independentCleanup =
+                                (scope.restoreTargetAfterPreparationFailure === true ||
+                                    scope.restoreTargetAfterLookup === true) &&
+                                (scope.signal?.aborted === true ||
+                                    scope.budgetError !== undefined ||
+                                    (scope.deadline !== undefined && Date.now() >= scope.deadline))
+                            scope.restoreTargetAfterPreparationFailure = undefined
+                            scope.restoreTargetAfterLookup = undefined
+                            const cleanupDeadline = independentCleanup
+                                ? Math.min(Date.now() + 1000, restorationDeadline ?? Infinity)
+                                : (restorationDeadline ?? deadline)
+                            const cleanupRemaining = () =>
+                                cleanupDeadline === undefined ? undefined : remainingNavigationTimeout(cleanupDeadline)
+                            await this.tabLockContext.run(
+                                independentCleanup
+                                    ? {
+                                          ...scope,
+                                          signal: undefined,
+                                          deadline: cleanupDeadline,
+                                          budgetError: undefined,
+                                          userAction: undefined,
+                                          pendingPageCondition: null,
+                                          keyboardFocus: undefined,
+                                          inputCleanup: undefined,
+                                      }
+                                    : scope,
+                                async () => {
+                                    let clearTarget = true
                                     try {
-                                        if (mode === 'extension') {
-                                            driver.setCurrentTargetId(null)
-                                        } else {
-                                            await getCdpSession().deselectPage(
-                                                cleanupDeadline === undefined
-                                                    ? undefined
-                                                    : Math.max(0, cleanupDeadline - Date.now())
-                                            )
+                                        if (previousId) {
+                                            const targets = await driver.listTargets(cleanupRemaining())
+                                            if (
+                                                targets.some(
+                                                    (target) => (target.targetId ?? String(target.id)) === previousId
+                                                )
+                                            ) {
+                                                await driver.selectPage(previousId, cleanupRemaining())
+                                                clearTarget = false
+                                            } else {
+                                                restoration.status = 'previous_target_closed'
+                                            }
                                         }
                                     } catch (error) {
-                                        const message = error instanceof Error ? error.message : String(error)
-                                        if (restoration.error) {
-                                            restoration.cleanupError = message
-                                        } else {
-                                            restoration.status = 'failed'
-                                            restoration.error = message
+                                        restoration.status = 'failed'
+                                        restoration.error = error instanceof Error ? error.message : String(error)
+                                    }
+                                    if (clearTarget) {
+                                        try {
+                                            if (mode === 'extension') {
+                                                driver.setCurrentTargetId(null)
+                                            } else {
+                                                await getCdpSession().deselectPage(
+                                                    cleanupDeadline === undefined
+                                                        ? undefined
+                                                        : Math.max(0, cleanupDeadline - Date.now())
+                                                )
+                                            }
+                                        } catch (error) {
+                                            const message = error instanceof Error ? error.message : String(error)
+                                            if (restoration.error) {
+                                                restoration.cleanupError = message
+                                            } else {
+                                                restoration.status = 'failed'
+                                                restoration.error = message
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        )
-                        restoration.currentTargetId = driver.getCurrentTargetId()
-                        scope.targetRestoration = restoration
+                            )
+                            restoration.currentTargetId = driver.getCurrentTargetId()
+                            scope.targetRestoration = restoration
+                        }
+                    } finally {
+                        this.temporaryDefaultTarget = previousDefaultTarget
                     }
-                } finally {
-                    this.temporaryDefaultTarget = previousDefaultTarget
                 }
-            }
-        }, deadline)
+            },
+            restorationDeadline ?? deadline,
+            undefined,
+            deadline
+        )
     }
 
     preserveTargetAfterLookup(): void {

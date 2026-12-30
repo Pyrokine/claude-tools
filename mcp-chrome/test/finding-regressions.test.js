@@ -3144,12 +3144,12 @@ test('CH-09/20 CDP idle counts page requests and excludes Worker requests with n
                     await session.getNetworkRequests({ clear: true });
                     await new Promise((resolve) => setTimeout(resolve, 35));
                     assert.equal(settled, false);
+                    const finishedAt = Date.now();
                     emit(type === 'Fetch' ? 'Network.loadingFinished' : 'Network.loadingFailed', {
                         requestId: 'page',
                         timestamp: 3,
                         ...(type === 'Script' ? { errorText: 'net::ERR_FAILED' } : {}),
                     });
-                    const finishedAt = Date.now();
                     await waiting;
                     assert.ok(Date.now() - finishedAt >= 15);
                     assert.equal(session.requestMap.has('page'), false);

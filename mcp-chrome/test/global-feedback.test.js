@@ -503,6 +503,12 @@ test(
                     wait = handler;
                 },
             });
+            const navigationTimeout = await wait({ for: 'navigation', timeout: 100 });
+            const navigationBody = JSON.parse(navigationTimeout.content[0].text);
+            assert.equal(navigationTimeout.isError, true);
+            assert.equal(navigationBody.error.code, 'NAVIGATION_TIMEOUT');
+            assert.equal(navigationBody.pageContext.after.targetId, initial);
+            assert.equal(navigationBody.pageContext.defaultTargetChanged, false);
             const visibleText = await wait({
                 for: 'element',
                 state: 'visible',
@@ -661,6 +667,140 @@ test(
             const terminal = session.networkRequests.find((entry) => entry.url.endsWith('/slow'));
             assert.equal(terminal.status, 200);
             assert.equal(terminal.errorText, undefined);
+            await session.selectPage(other.targetId);
+            await session.navigate(base);
+            await session.selectPage(initial);
+            const navigationCases = [];
+            for (const selection of [
+                { name: 'default-frame', frame: '#owned' },
+                { name: 'explicit-current-frame', targetId: initial, frame: '#owned' },
+                { name: 'explicit-other', targetId: other.targetId },
+                { name: 'explicit-other-frame', targetId: other.targetId, frame: '#owned' },
+            ]) {
+                for (const outcome of ['timeout', 'success', 'cancel']) {
+                    const controller = new AbortController();
+                    const requests = [];
+                    const preparation = [];
+                    const native = session.cdp;
+                    const savedSend = native.send;
+                    const savedWait = session.waitForNavigation;
+                    if (selection.frame && (!selection.targetId || selection.targetId === initial)) {
+                        const previous = await session.resolveFrame('#owned');
+                        session.setCurrentFrameId(previous.frameId);
+                    }
+                    const previousFrame = session.getCurrentFrameId();
+                    let mainScope;
+                    let navigation;
+                    native.send = function (method, params, ...rest) {
+                        const scope = unified.tabLockContext.getStore();
+                        const request = {
+                            method,
+                            params,
+                            scopeDeadline: scope?.deadline,
+                            hasOriginalSignal: scope?.signal === controller.signal,
+                            phase: mainScope ? 'waiting-or-after' : 'preparation',
+                            at: Date.now(),
+                        };
+                        requests.push(request);
+                        if (!mainScope) {
+                            preparation.push(request);
+                        }
+                        return savedSend.call(this, method, params, ...rest);
+                    };
+                    session.waitForNavigation = function (...args) {
+                        mainScope = unified.tabLockContext.getStore();
+                        assert.equal(mainScope.signal, controller.signal);
+                        assert.equal(this.currentTargetId, selection.targetId ?? initial);
+                        assert.ok(args[0] > 0 && args[0] <= 300);
+                        if (selection.frame) {
+                            assert.notEqual(this.getCurrentFrameId(), 0);
+                            assert.equal(unified.currentFrameContext.backend, 'cdp');
+                        }
+                        const operation = savedWait.apply(this, args);
+                        if (outcome === 'success') {
+                            navigation = native.send(
+                                'Page.navigate',
+                                { url: `${base}/#${selection.name}` },
+                                this.sessionId
+                            );
+                            navigation.catch(() => {});
+                        } else if (outcome === 'cancel') {
+                            globalThis.queueMicrotask(() =>
+                                controller.abort(new Error('synthetic native cancellation'))
+                            );
+                        }
+                        return operation;
+                    };
+                    const { name, ...args } = selection;
+                    try {
+                        const response = await wait(
+                            { for: 'navigation', timeout: 300, ...args },
+                            { signal: controller.signal }
+                        );
+                        const body = JSON.parse(response.content[0].text);
+                        navigationCases.push({ selection: name, outcome, body, requests });
+                        assert.ok(mainScope, JSON.stringify(body));
+                        assert.ok(preparation.length > 0);
+                        for (const request of preparation) {
+                            assert.equal(request.scopeDeadline, mainScope.deadline, request.method);
+                            assert.equal(request.hasOriginalSignal, true);
+                        }
+                        assert.equal(body.pageContext.defaultTargetChanged, false);
+                        assert.equal(session.getCurrentTargetId(), initial);
+                        assert.equal(session.getCurrentFrameId(), previousFrame);
+                        assert.equal(unified.currentFrameOffset, null);
+                        assert.equal(unified.currentFrameContext, undefined);
+                        if (outcome === 'cancel') {
+                            assert.equal(response.isError, true);
+                            assert.match(body.error.message, /cancell/i);
+                            assert.equal(body.pageContext.after, null);
+                            assert.ok(
+                                !requests.some(
+                                    (request) =>
+                                        request.method === 'Target.getTargetInfo' &&
+                                        request.phase === 'waiting-or-after' &&
+                                        request.hasOriginalSignal
+                                ),
+                                'Cancellation prevents final reads under the cancelled owner'
+                            );
+                        } else {
+                            assert.equal(body.pageContext.after.targetId, selection.targetId ?? initial);
+                            const finalRead = requests
+                                .filter((request) => request.method === 'Target.getTargetInfo')
+                                .at(-1);
+                            assert.ok(finalRead.scopeDeadline > mainScope.deadline);
+                            assert.ok(finalRead.scopeDeadline <= mainScope.deadline + 1000);
+                            assert.equal(finalRead.hasOriginalSignal, true);
+                            if (outcome === 'timeout') {
+                                assert.equal(response.isError, true);
+                                assert.equal(body.error.code, 'NAVIGATION_TIMEOUT');
+                            } else {
+                                assert.equal(response.isError, undefined, JSON.stringify(body));
+                                assert.equal(body.success, true);
+                            }
+                        }
+                        if (selection.targetId && selection.targetId !== initial) {
+                            assert.equal(body.pageContext.targetRestoration.status, 'restored');
+                        }
+                        assert.equal(
+                            requests.filter((request) => request.method === 'Page.navigate').length,
+                            outcome === 'success' ? 1 : 0
+                        );
+                        if (previousFrame !== 0) {
+                            assert.equal(await session.evaluate('location.pathname'), '/frame');
+                        }
+                    } finally {
+                        session.waitForNavigation = savedWait;
+                        native.send = savedSend;
+                        await navigation;
+                        session.setCurrentFrameId(0);
+                        await writeFile(
+                            path.join(artifacts, 'navigation-phase-cases.json'),
+                            JSON.stringify(navigationCases, null, 2) + '\n'
+                        );
+                    }
+                }
+            }
             const native = session.cdp;
             const rawTarget = await native.send('Target.createTarget', { url: base + '/frame' });
             const { sessionId: rawSession } = await native.send('Target.attachToTarget', {
@@ -731,6 +871,7 @@ test(
                 path.join(artifacts, 'global-feedback-candidates.json'),
                 JSON.stringify(
                     {
+                        F1229_01: navigationBody,
                         CE_CAND01: { replayed, starts: lateStarts.length, terminals: lateEnds.length },
                         CE_CAND02: { rootPointer, childPointer, nativeOrigin, translatedOrigin },
                     },
@@ -753,6 +894,25 @@ test(
                 await new Promise((resolve) => http.close(resolve));
                 await rm(textOutputDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
                 await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+                if (requestedOutput) {
+                    await writeFile(
+                        path.join(artifacts, 'native-resource-state.json'),
+                        JSON.stringify(
+                            {
+                                browserPid: browser.pid,
+                                browserClosed: true,
+                                exitCode: browser.exitCode,
+                                signalCode: browser.signalCode,
+                                httpListening: http.listening,
+                                sessionConnected: session.isConnected(),
+                                profile: work,
+                                profileRemoved: true,
+                            },
+                            null,
+                            2
+                        ) + '\n'
+                    );
+                }
             }
         }
     }

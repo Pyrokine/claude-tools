@@ -181,6 +181,7 @@ async function handleWait(
                         }
 
                         case 'navigation': {
+                            unifiedSession.preserveTargetAfterLookup()
                             return withDiagnosticsResponse(unifiedSession, args.diagnostics, async () => {
                                 if (mode === 'extension') {
                                     const navStart = Date.now()
@@ -493,7 +494,9 @@ async function handleWait(
                 }) // withFrame
             },
             deadline,
-            signal
+            signal,
+            undefined,
+            args.for === 'navigation' ? NAVIGATION_SNAPSHOT_TIMEOUT : undefined
         ) // withTabId
     } catch (error) {
         return formatErrorResponse(error)

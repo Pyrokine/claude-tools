@@ -939,6 +939,10 @@ submit 标签保留完整文本，显式脚本、HTML 与属性读取保持原�
 
 参数：`targetId`（或旧版 `tabId`）在两种 backend 中指定页面，`frame` 在两种后端中指定子 iframe 或嵌套路径
 
+`for="navigation"` 的 `timeout` 覆盖准备与主等待，请求预留额外最多 1000 ms 用于恢复默认目标和只读的最终 `pageContext` 状态查询
+主等待超时后仍返回超时结果，成功读取最终状态也保留该结果；读取失败时 `after=null`，`contextError` 记录读取错误，缺失回执还会提供 `contextFailure`
+最终状态查询遵守请求取消和页面当前的读取权限
+
 CDP 模式的 `visible` 要求 DOM 矩形宽高非零，且 CSS 不隐藏元素（`display:none` 或 `visibility:hidden/collapse`） `hidden`
 接受这些隐藏状态或元素不存在，`attached` 和 `detached` 只检查元素是否存在
 

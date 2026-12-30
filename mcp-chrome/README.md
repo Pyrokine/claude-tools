@@ -1079,6 +1079,12 @@ script, HTML and attribute reads keep their existing behavior.
 Parameters: `targetId` (or `tabId`) selects a page in either backend; `frame` selects a child document or nested path in
 either backend.
 
+For `navigation`, `timeout` covers preparation and the condition wait. The request reserves up to another 1000 ms for
+target restoration and a read-only final `pageContext` snapshot. Reaching the wait deadline keeps the timeout result
+even when that snapshot succeeds. If the final read fails, `after` is null and `contextError` describes the read error;
+a missing acknowledgement also sets `contextFailure`. The final read respects cancellation and the page's current read
+permissions.
+
 In CDP mode, `visible` requires a nonzero DOM rectangle and CSS that does not hide the element (`display:none` or
 `visibility:hidden/collapse`). `hidden` accepts these hidden states or a missing element; `attached` and `detached` only
 check whether the element exists.

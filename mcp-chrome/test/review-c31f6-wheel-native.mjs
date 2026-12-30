@@ -268,6 +268,13 @@ try {
         }
         const layout = await wheelScript(`(${configure.toString()})(${JSON.stringify(options)})`)
         if (controlRenderPhase) {
+            const frame = await send('Page.captureScreenshot', { format: 'png', fromSurface: true }, pageSession)
+            const folder = output + '.frames'
+            fs.mkdirSync(folder, { recursive: true })
+            const frames = (result.paintBaselines ??= [])
+            const file = path.join(folder, String(frames.length).padStart(2, '0') + '-' + options.id + '.png')
+            fs.writeFileSync(file, Buffer.from(frame.data, 'base64'))
+            frames.push({ id: options.id, file })
             await send('Emulation.setVirtualTimePolicy', { policy: 'pause' }, pageSession)
         }
         return layout
