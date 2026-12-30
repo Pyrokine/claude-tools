@@ -62,10 +62,14 @@ function plan(directory, extra = {}) {
 }
 
 test('shared matrices retain four profiles, exact tools and native target aliases', () => {
-    assert.equal(matrixFor(config, 'tests').include.length, 4)
-    assert.equal(matrixFor(config, 'history').include.length, 4)
+    const tests = matrixFor(config, 'tests').include
+    const history = matrixFor(config, 'history').include
+    assert.equal(tests.length, 4)
+    assert.equal(history.length, 4)
     assert.equal(config.profiles.find((entry) => entry.id === 'linux-minimum').python, '3.8.18')
-    assert.equal(config.historyTargets.find((entry) => entry.target === 'x86_64-apple-darwin').os, 'macos-15-intel')
+    assert.equal(tests.find((entry) => entry.id === 'macos-native').os, 'macos-15')
+    assert.equal(history.find((entry) => entry.target === 'aarch64-apple-darwin').os, 'macos-15')
+    assert.equal(history.find((entry) => entry.target === 'x86_64-apple-darwin').os, 'macos-15-intel')
     assert.throws(() => matrixFor(config, 'other'))
 })
 

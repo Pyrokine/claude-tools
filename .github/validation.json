@@ -21,7 +21,7 @@
         },
         {
             "id": "macos-native",
-            "os": "macos-26",
+            "os": "macos-15",
             "platform": "darwin",
             "node": "26.15.1",
             "npm": "12.2.3",
@@ -54,7 +54,7 @@
             "rust": "1.101.0"
         },
         {
-            "os": "macos-26",
+            "os": "macos-15",
             "target": "aarch64-apple-darwin",
             "platform": "macos-aarch64",
             "artifact": "mcp-claude-history",

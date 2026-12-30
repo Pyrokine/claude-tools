@@ -94,9 +94,11 @@ commands inside install, build and test lifecycles use the same selected CLI and
 after completion, failure or cancellation; preparation and cleanup errors stop the command. The incoming `PATH` and
 other inherited environment values, including `PSModulePath`, remain unchanged.
 
-Linux containers share their host kernel. Record the actual OS, compiler and installed tools with each run. Native macOS
-coverage runs on the configured cloud hosts. Agent-driven MCP and browser acceptance remains defined in each module's
-`TESTING.md` and includes the actual loaded build identity and end-to-end result.
+Linux containers share their host kernel. Record the actual OS, compiler and installed tools with each run. The shared
+matrices use the standard `macos-15` ARM64 runner for `macos-native` validation and the `aarch64-apple-darwin` History
+build, and `macos-15-intel` for `x86_64-apple-darwin`. Each History target builds and executes its binary's `build-info`
+on a matching native host. Agent-driven MCP and browser acceptance remains defined in each module's `TESTING.md` and
+includes the actual loaded build identity and end-to-end result.
 
 ## Create and deliver local candidate commits
 

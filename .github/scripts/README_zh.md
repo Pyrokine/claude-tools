@@ -82,7 +82,9 @@ Node 提供的启动脚本声明 `NPM_PREFIX_JS` 时，共用入口使用相邻 
 子进程 `PATH` 依次加入本次临时 npm 启动入口、当前 Node 目录和继承目录，安装、构建与测试生命周期中的裸 npm 命令使用同一选定 CLI 和 Node
 验收完成、失败或取消后清理本次启动入口，准备与清理出错时命令以失败结束，传入的 `PATH` 及 `PSModulePath` 等其他继承环境值保持不变
 
-Linux 容器共享宿主内核，每次记录实际 OS、编译器与已安装工具；macOS 原生覆盖由配置的云端主机执行
+Linux 容器共享宿主内核，每次记录实际 OS、编译器与已安装工具
+共享矩阵使用标准 `macos-15` ARM64 runner 执行 `macos-native` 验收及 `aarch64-apple-darwin` History 构建，`x86_64-apple-darwin` 使用 `macos-15-intel`
+各 History 目标在匹配的原生主机构建并执行所产二进制的 `build-info`
 agent 驱动的 MCP 与浏览器验收继续按各模块 `TESTING.md` 执行，核对实际加载的构建身份和最终结果
 
 ## 生成本地候选提交并交付
