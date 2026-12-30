@@ -227,6 +227,7 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
         }
     }
 
+    let mut stage = "打开安全句柄";
     let result = (|| -> io::Result<()> {
         let mut options = OpenOptions::new();
         options
@@ -238,29 +239,34 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
             Ok(file) => (file, None),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 // 只读句柄只用于报告 owner，写权限被拒绝后仍结束本次设置
+                stage = "打开只读安全句柄";
                 let file = options.access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES).open(path)?;
                 (file, Some(error))
             }
             Err(error) => return Err(error),
         };
+        stage = "读取路径属性";
         let metadata = file
             .metadata()
             .map_err(|error| io::Error::other(format!("读取输出路径属性失败: {error}")))?;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::other("private path is a reparse point"));
         }
+        stage = "打开进程 token";
         let mut token = null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         let mut required = 0;
+        stage = "查询用户 SID 长度";
         unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut required) };
         if io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(io::Error::last_os_error());
         }
         // Token 缓冲区保持指针对齐，生命周期覆盖其中的 user SID
         let mut user = vec![0usize; (required as usize).div_ceil(size_of::<usize>())];
+        stage = "读取用户 SID";
         if unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -274,7 +280,9 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
             return Err(io::Error::last_os_error());
         }
         let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        stage = "读取原始 owner 和 DACL";
         let (_original, owner, _) = security(&file)?;
+        stage = "验证 owner 和写入权限";
         if unsafe {
             EqualSid(owner, sid) == 0
                 && IsWellKnownSid(owner, WinLocalSystemSid) == 0
@@ -293,6 +301,7 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
         } else {
             0
         };
+        stage = "构造私有 DACL";
         let length = size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>()
             + unsafe { GetLengthSid(sid) } as usize;
         let mut buffer = vec![0u32; length.div_ceil(size_of::<u32>())];
@@ -302,6 +311,7 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
         {
             return Err(io::Error::last_os_error());
         }
+        stage = "设置私有 DACL";
         let status = unsafe {
             SetSecurityInfo(
                 file.as_raw_handle(),
@@ -319,7 +329,9 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
                 io::Error::from_raw_os_error(status as i32)
             )));
         }
+        stage = "读取设置后的 owner 和 DACL";
         let (actual, actual_owner, actual_dacl) = security(&file)?;
+        stage = "验证安全描述符";
         let mut control = 0;
         let mut revision = 0;
         if unsafe { GetSecurityDescriptorControl(actual.0, &mut control, &mut revision) } == 0 {
@@ -342,6 +354,7 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
                 unsafe { EqualSid(owner, actual_owner) } != 0
             )));
         }
+        stage = "验证私有 ACE";
         let mut entry = null_mut();
         if unsafe { GetAce(actual_dacl, 0, &mut entry) } == 0 {
             return Err(io::Error::last_os_error());
@@ -365,7 +378,10 @@ pub fn set_private_permissions(path: &Path, _mode: u32) -> Result<(), ErrorRespo
     })();
     result.map_err(|error| ErrorResponse {
         error: "privacy_not_enforced_on_windows".to_string(),
-        message: format!("无法设置并验证私有 DACL: {error}"),
+        message: format!(
+            "无法设置并验证私有 DACL，阶段={stage}，路径={}：{error}",
+            path.display()
+        ),
         available: None,
     })
 }
@@ -4349,6 +4365,102 @@ mod tests {
         file.write_all(b"fixture").unwrap();
         set_private_permissions(&file_path, 0o600).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_acl_accepts_verified_directories_while_enumerated() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mcp-history-acl-enumeration-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        set_private_permissions(&root, 0o700).unwrap();
+        for name in ["first.txt", "second.txt"] {
+            fs::write(root.join(name), b"synthetic").unwrap();
+        }
+        let mut entries = fs::read_dir(&root).unwrap();
+        assert!(entries.next().unwrap().is_ok());
+        let result = set_private_permissions(&root, 0o700);
+        drop(entries);
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_acl_sharing_modes_preserve_data_and_recover_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            READ_CONTROL, WRITE_DAC,
+        };
+        use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("mcp-history-acl-sharing-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        set_private_permissions(&root, 0o700).unwrap();
+        let mut outcomes = Vec::new();
+        for directory in [true, false] {
+            let path = root.join(if directory { "directory" } else { "file.txt" });
+            let content = if directory {
+                fs::create_dir(&path).unwrap();
+                path.join("content.txt")
+            } else {
+                path.clone()
+            };
+            fs::write(&content, b"synthetic").unwrap();
+            let mode = if directory { 0o700 } else { 0o600 };
+            set_private_permissions(&path, mode).unwrap();
+            let exclusive = OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .unwrap();
+            let all = OpenOptions::new()
+                .access_mode(FILE_ALL_ACCESS)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map(|_| ());
+            let maximum = OpenOptions::new()
+                .access_mode(MAXIMUM_ALLOWED | READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_DAC)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&path)
+                .map(|_| ());
+            let private = set_private_permissions(&path, mode);
+            drop(exclusive);
+            let preserved = fs::read(&content);
+            let recovered = set_private_permissions(&path, mode);
+            eprintln!(
+                "sharing control: path={}, all={all:?}, maximum={maximum:?}, private={private:?}, recovered={recovered:?}",
+                path.display()
+            );
+            outcomes.push((path, all, maximum, private, preserved, recovered));
+        }
+        fs::remove_dir_all(&root).unwrap();
+        for (path, all, maximum, private, preserved, recovered) in outcomes {
+            assert_eq!(all.unwrap_err().raw_os_error(), Some(32));
+            if let Err(error) = maximum {
+                assert_eq!(error.raw_os_error(), Some(32), "{error:?}");
+            }
+            if let Err(error) = private {
+                assert_eq!(error.error, "privacy_not_enforced_on_windows");
+                assert!(error.message.contains("阶段="), "{error:?}");
+                assert!(
+                    error.message.contains(&format!("路径={}：", path.display())),
+                    "{error:?}"
+                );
+                assert!(error.message.contains("os error 32"), "{error:?}");
+            }
+            assert_eq!(preserved.unwrap(), b"synthetic");
+            recovered.unwrap();
+        }
     }
 
     #[cfg(windows)]

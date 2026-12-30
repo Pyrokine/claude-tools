@@ -3690,6 +3690,132 @@ mod tests {
         store.release(id).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_catalogs_share_a_private_root_across_processes() {
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "MCP_HISTORY_TEST_CATALOG_PROCESS";
+        const NAME: &str = "stream_scan::tests::windows_source_catalogs_share_a_private_root_across_processes";
+        if let Some(slot) = std::env::var_os(CHILD) {
+            assert!(slot == "0" || slot == "1");
+            let root = std::env::current_dir().unwrap();
+            assert_eq!(fs::read_to_string(root.join(".catalog-probe-owner")).unwrap(), NAME);
+            assert_eq!(
+                std::env::temp_dir().canonicalize().unwrap(),
+                root.join("tmp").canonicalize().unwrap()
+            );
+            fs::write(root.join(format!("ready-{}", slot.to_string_lossy())), b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !root.join("start").is_file() {
+                assert!(Instant::now() < deadline, "catalog probe start barrier expired");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut failures = Vec::new();
+            for index in 0..300 {
+                if let Err(error) = SourceCatalog::new(SearchParams::default()) {
+                    failures.push(format!("iteration={index}: {error:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "catalog process failures: {failures:#?}");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "mcp-history-acl-catalog-process-{}-{}",
+            std::process::id(),
+            opaque_id()
+        ));
+        fs::create_dir(&root).unwrap();
+        set_private_permissions(&root, 0o700).unwrap();
+        let temp = root.join("tmp");
+        fs::create_dir(&temp).unwrap();
+        set_private_permissions(&temp, 0o700).unwrap();
+        fs::write(root.join(".catalog-probe-owner"), NAME).unwrap();
+        let outputs = (0..2)
+            .map(|index| {
+                (
+                    fs::File::create(root.join(format!("child-{index}.stdout"))).unwrap(),
+                    fs::File::create(root.join(format!("child-{index}.stderr"))).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let executable = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        let mut failures = Vec::new();
+        for (index, (stdout, stderr)) in outputs.into_iter().enumerate() {
+            let child = Command::new(&executable)
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .current_dir(&root)
+                .env(CHILD, index.to_string())
+                .env("TMPDIR", &temp)
+                .env("TMP", &temp)
+                .env("TEMP", &temp)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn();
+            match child {
+                Ok(child) => {
+                    eprintln!("catalog probe child {index}: pid={}", child.id());
+                    children.push(child);
+                }
+                Err(error) => failures.push(format!("child {index} start failed: {error}")),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while children.len() == 2 && !["ready-0", "ready-1"].iter().all(|name| root.join(name).is_file()) {
+            if Instant::now() >= deadline || children.iter_mut().any(|child| !matches!(child.try_wait(), Ok(None))) {
+                failures.push("catalog child startup did not complete".to_string());
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if failures.is_empty()
+            && let Err(error) = fs::write(root.join("start"), b"start")
+        {
+            failures.push(format!("catalog start barrier write failed: {error}"));
+        }
+        if failures.is_empty() {
+            loop {
+                if children.iter_mut().all(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    failures.push("catalog process completion exceeded 90 seconds".to_string());
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for (index, child) in children.iter_mut().enumerate() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                if let Err(error) = child.kill() {
+                    failures.push(format!("child {index} stop failed: {error}"));
+                }
+            }
+            match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => failures.push(format!("child {index} exited {status}")),
+                Err(error) => failures.push(format!("child {index} wait failed: {error}")),
+            }
+            for suffix in ["stdout", "stderr"] {
+                match fs::read_to_string(root.join(format!("child-{index}.{suffix}"))) {
+                    Ok(text) => eprintln!("child {index} {suffix}:\n{text}"),
+                    Err(error) => failures.push(format!("child {index} {suffix} read failed: {error}")),
+                }
+            }
+        }
+        match fs::read_dir(temp.join("mcp-history-sources-v1")) {
+            Ok(entries) => {
+                for entry in entries {
+                    failures.push(format!("catalog remained after child exit: {entry:?}"));
+                }
+            }
+            Err(error) => failures.push(format!("catalog final state read failed: {error}")),
+        }
+        fs::remove_dir_all(&root).unwrap();
+        assert!(failures.is_empty(), "cross-process catalog failures: {failures:#?}");
+    }
+
     #[test]
     fn fatal_record_errors_keep_source_coordinates_and_recovery_pointers() {
         for oversized in [false, true] {

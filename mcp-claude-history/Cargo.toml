@@ -1,6 +1,6 @@
 [package]
 name = "mcp-claude-history"
-version = "2.4.1"
+version = "2.4.2"
 edition = "2024"
 rust-version = "1.89"
 description = "MCP tool for searching Claude Code conversation history"
@@ -20,13 +20,13 @@ chrono = { version = "0.4.46", features = ["serde"] }
 base64 = "0.23.1"
 dirs = "7.0.0"
 # rmcp 用于新 MCP 协议层（替换手写 JSON-RPC）
-rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "io-std"] }
+rmcp = { version = "3.17.1", features = ["server", "transport-io", "macros"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "io-std"] }
 schemars = "1.2.3"
 anyhow = "1.0.105"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101.0"

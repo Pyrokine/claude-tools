@@ -340,7 +340,7 @@ enum Commands {
         #[arg(long)]
         redaction: Option<String>,
 
-        /// Max total chars
+        /// Max UTF-8 bytes of the complete compact JSON response
         #[arg(long, default_value = "40000")]
         max_total: usize,
     },
@@ -371,7 +371,7 @@ enum Commands {
         #[arg(long, default_value = "4000")]
         max_content: usize,
 
-        /// Max total chars
+        /// Max UTF-8 bytes of the complete compact JSON response
         #[arg(long, default_value = "40000")]
         max_total: usize,
 
@@ -1188,6 +1188,21 @@ mod tests {
             panic!("expected search command");
         };
         assert_eq!(sessions.unwrap(), ["session-one", "session-two"]);
+    }
+
+    #[test]
+    fn cli_context_and_trace_help_describe_utf8_response_bytes() {
+        for command in ["context", "trace"] {
+            let help = Cli::try_parse_from(["claude-history", command, "--help"])
+                .err()
+                .unwrap();
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+            assert!(
+                help.to_string()
+                    .contains("Max UTF-8 bytes of the complete compact JSON response"),
+                "{command} --max-total must describe the complete compact JSON byte budget"
+            );
+        }
     }
 
     #[test]

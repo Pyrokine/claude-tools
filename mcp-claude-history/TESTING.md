@@ -1498,9 +1498,9 @@ bundle 保持完整；目录同步只按对应平台合同执行
 
 未配置同目录本机共享时，该原生别名子项记录实际前置，其余 Windows 检查继续
 
-逐个尝试 `tmp:sample:stream.txt`、`tmp:CON.txt`、尾随空格或点号、控制字符、非法符号路径为受控空文件添加显式 Everyone 读取 ACE，再设置私有
-DACL 并检查该 ACE 已删除；对不存在的路径设置
-DACL 并检查报错创建目录、含空格正文文件和 manifest 后检查 DACL
+逐个尝试 `tmp:sample:stream.txt`、`tmp:CON.txt`、尾随空格或点号、控制字符、非法符号路径，检查拒绝结果及文件未创建
+为受控空文件添加显式 Everyone 读取 ACE，再设置私有 DACL 并检查该 ACE 已删除
+对不存在的路径设置 DACL 并检查错误，再创建目录、含空格正文文件和 manifest，检查各自的 DACL
 
 **预期**：路径别名指向同一项目，歧义明确返回 `project_ambiguous`；非法输出路径被拒绝且不产生文件
 返回的 canonical 盘符路径（包含 `\\?\C:\...`）可再次作为 `output` 并覆盖同一个带归属标记的目录
@@ -1513,7 +1513,12 @@ Windows 临时配额扫描遇到目录消失或 Access Denied 时，按现有上
 
 `windows_private_acl_preserves_concurrent_child_protection` 使用独立临时根目录，让多个工作线程同时更新父目录权限并创建、保护和清理各自的子目录与文件
 父目录设置只作用于当前对象，新建子项继续继承目录规则，已有子项保持各自的 DACL 保护位，所有 owner、单条当前用户 ACE、继承标记和 FullControl 校验保持
-验证错误应区分安全描述符与 ACE 阶段，并包含相应的实际权限字段，函数直接返回当前校验结果
+权限错误应包含失败操作、目标路径和原始错误；安全描述符与 ACE 校验错误继续包含相应的实际权限字段，函数直接返回当前校验结果
+`windows_private_acl_accepts_verified_directories_while_enumerated` 持有已开始读取的目录枚举句柄，再设置并验证同一目录的私有权限
+另执行 `cargo test --locked stream_scan::tests::windows_source_catalogs_share_a_private_root_across_processes -- --exact --nocapture --test-threads=1`
+该用例让两个独立子进程共享自建私有 TMP，在同步开始后各构造并释放 300 个实际来源目录，检查所有构造成功、子进程退出及临时目录清理
+`windows_private_acl_sharing_modes_preserve_data_and_recover_after_release` 分别用不共享的读取句柄占用自建目录和文件，比较显式 FILE_ALL_ACCESS、现有 MAXIMUM_ALLOWED 安全句柄及权限函数的结果
+显式 FILE_ALL_ACCESS 应返回共享错误 32；权限函数遇共享拒绝时，检查 `privacy_not_enforced_on_windows`、失败操作、准确路径和原始共享错误，释放自有占用句柄后检查正文保持且完整私有权限校验成功
 原 `scalar_lowercase_queries_match_normal_indexed_and_scan` 与完整 History 回归继续验证 MCP scan 入口、来源缓存及结果分页
 
 使用独立临时 fixture，对目录和文件分别设置当前用户、SYSTEM、Administrators 和内置 Users 组 owner，读取实际 owner 后调用权限函数
@@ -1565,6 +1570,14 @@ runner 都执行 `get.rs` 的对应单元测试
 **步骤**：用基线和候选的 release 构建对同一批包含主会话、子会话、合成工具输入和结果的多个项目执行精确编号 regex，交替测量耗时
 执行 `broad_normal_and_scan_preserve_filename_pattern_and_recent_date_filters` 和 `regex_scan_preserves_cursor_filters_and_reports_unchecked_records`
 用受控期限触发普通查询或序列化超时，原样执行回执的 `available.scan_query`，消费全部 `next_query` 和 metadata，并尝试更改续查的 regex 设置
+
+Linux 可通过自有进程暂停触发原 120 秒期限，使用独立合成 HOME、stdio SDK 和 strace，客户端观察期限设为 150 秒
+生成 1024 条时间为 `2026-10-01T00:00:00Z` 的 user 消息，每条正文为 128 KiB，仅第 1、512、1024 行含四位编号 `match-0001`、`match-0512`、`match-1024`
+`pattern` 使用正则 `\bmatch-\d{4}\b`，同时设置 `regex=true`、`since="2026-01-01",until="2026-12-31"`、`subagents=true`、`limit=1` 和 `max_total=38000`，显式选择该合成项目
+请求仍 pending 且 strace 已记录该来源的成功读取、读取量未到来源一半时，向已核对可执行文件的自有 History PID 发送 `SIGSTOP`
+以该 PID 的 trace 中 `stopped by SIGSTOP` 回执确认暂停，等待 121 秒后发送 `SIGCONT`，恢复后应收到 `deadline_exceeded` 及可执行的 `available.scan_query`
+原样消费恢复查询至 1024 行全部检查完成，核对 3 条命中，再消费 metadata、release 并验证旧 cursor 失效，客户端和服务正常退出
+控制步骤异常时先恢复仍暂停的自有 PID，再关闭连接并等待退出，保留当时的响应、trace 与资源状态
 
 **预期**：normal 保留按时间排序、UUID 去重和响应字节预算，scan 按物理记录返回并保留重复 UUID，超时恢复保留 regex 和原筛选
 续查拒绝更改冻结筛选；物理行较大、逻辑正文不超过 8 MiB 的记录继续参与匹配，逻辑正文超限则保留来源与行号诊断、继续读取后续记录，并报告 `counts_exact=false`

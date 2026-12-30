@@ -3272,18 +3272,20 @@ fn write_plain(
 ) -> Result<(), ErrorResponse> {
     let mut buffer = Vec::with_capacity(BUFFER_BYTES);
     let mut position = start;
+    check_work()?;
     while position < end {
-        check_work()?;
         let (character, width) = character_at(bytes, position)?;
         let mut encoded = [0; 4];
         buffer.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
         position += width;
         if buffer.len() >= BUFFER_BYTES {
+            check_work()?;
             write(&buffer)?;
             buffer.clear();
         }
     }
     if !buffer.is_empty() {
+        check_work()?;
         write(&buffer)?;
     }
     Ok(())
@@ -3794,6 +3796,65 @@ mod tests {
         let error = control.run(|| projection.cursor(fixture.open(), span).read_text(raw.len()));
         assert_eq!(error.unwrap_err().error, "deadline_exceeded");
         assert_eq!(accounted.load(Ordering::Relaxed), BUFFER_BYTES * 2);
+    }
+
+    #[test]
+    fn plain_text_writes_bound_checkpoints_and_cancel_before_the_next_chunk() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let text = format!(
+            "{}😀{}\\\"尾部",
+            "x".repeat(BUFFER_BYTES - 1),
+            "y".repeat(BUFFER_BYTES + 1)
+        );
+        let raw = serde_json::to_string(&text).unwrap();
+        let fixture = Fixture::new(&raw);
+        let span = SourceSpan {
+            start: 0,
+            end: raw.len() as u64,
+        };
+        let indexed = index_record(fixture.open(), span, false).unwrap();
+        let mut projection = TextProjection::default();
+        projection.string(&indexed.nodes[indexed.root], false);
+        for cancel_after_first in [false, true] {
+            let checkpoints = Arc::new(AtomicUsize::new(0));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let control = WorkControl::from_checkpoint({
+                let checkpoints = Arc::clone(&checkpoints);
+                let cancelled = Arc::clone(&cancelled);
+                move |bytes| {
+                    if bytes == 0 {
+                        checkpoints.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(reader_error("cancelled", "fixture cancelled"));
+                    }
+                    Ok(())
+                }
+            });
+            let mut bytes = TextBytes::new(projection.clone().cursor(fixture.open(), span));
+            let mut output = Vec::new();
+            let result = control.run(|| {
+                write_plain(&mut bytes, 0, text.len(), &mut |chunk| {
+                    assert!(chunk.len() <= BUFFER_BYTES + 3);
+                    assert!(std::str::from_utf8(chunk).is_ok());
+                    output.extend_from_slice(chunk);
+                    cancelled.store(cancel_after_first, Ordering::Relaxed);
+                    Ok(())
+                })
+            });
+            let count = checkpoints.load(Ordering::Relaxed);
+            let chunks = text.len().div_ceil(BUFFER_BYTES);
+            assert!(count <= chunks * 2 + 2, "checkpoints={count}, chunks={chunks}");
+            if cancel_after_first {
+                assert_eq!(result.unwrap_err().error, "cancelled");
+                assert!(output.len() <= BUFFER_BYTES + 3);
+                assert!(text.as_bytes().starts_with(&output));
+                assert!(!output.is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(output, text.as_bytes());
+            }
+        }
     }
 
     #[test]
